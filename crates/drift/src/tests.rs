@@ -59,7 +59,8 @@ type OpenRequest = (PathBuf, async_channel::Sender<ActionResult>);
 
 type MenuCall = (MenuRequest, async_channel::Sender<MenuPage>);
 
-const CHILD_LABEL: &str = "하위 명령으로 선택한 파일의 이전 버전을 다른 위치에 복원하기";
+// Geometry tests must also exercise long labels on Windows images without Korean fonts.
+const CHILD_LABEL: &str = "Restore the previous version in another folder";
 
 struct TestActions(async_channel::Sender<MenuChoice>);
 impl MenuActions for TestActions {
@@ -3236,7 +3237,7 @@ fn cloud_badges_follow_the_scan_and_leave_opening_to_the_user(cx: &mut TestAppCo
         w.render_frame(cx);
         assert_eq!(
             w.find("file-availability").label(),
-            Some("이 장치에서 사용 가능")
+            Some(app.view.read(cx).locale.text(text::CLOUD_LOCAL))
         );
         w.double_click(("entry", 0_u64), cx);
         assert_eq!(app.opened.try_recv().unwrap().0, path);
@@ -4043,6 +4044,7 @@ fn popup_keeps_partial_results_and_wraps_text_beyond_the_display(cx: &mut TestAp
 
 #[gpui_kit::test]
 fn status_stays_at_bottom_and_popup_uses_the_monitor(cx: &mut TestAppContext) {
+    let monitor_width = px(1920.);
     let app = open(cx, &[LOCAL]);
     let (request, scan) = app.requests.try_recv().unwrap();
     for h in [355., 705., 387., 611., 320., 571., 415.] {
@@ -4067,14 +4069,14 @@ fn status_stays_at_bottom_and_popup_uses_the_monitor(cx: &mut TestAppContext) {
             let work_height = window.display(cx).unwrap().visible_bounds().size.height;
             window.simulate_popup_room(Some(gpui_kit::Bounds::new(
                 Default::default(),
-                size(px(1500.), work_height),
+                size(monitor_width, work_height),
             )));
             window.render_frame(cx);
             window.right_click(("contents", request.request_id), cx);
             window.render_frame(cx);
             let menu = window.find("popup-menu").bounds();
             assert!(menu.right() > window.viewport_size().width, "{menu:?}");
-            assert!(menu.right() <= px(1500.));
+            assert!(menu.right() <= monitor_width);
             let toolbar = window.find("menu-toolbar").bounds();
             let inset = toolbar.left() - menu.left();
             assert!(
@@ -4086,7 +4088,7 @@ fn status_stays_at_bottom_and_popup_uses_the_monitor(cx: &mut TestAppContext) {
         .unwrap();
     // A scan completing under the pointer must not dismiss a background menu.
     let (menu, reply) = app.menus.try_recv().unwrap();
-    let expandable = "선택한 파일을 압축하고 다른 폴더에서 확인하기";
+    let expandable = "Compress selected files and open the destination folder";
     let mut extra = page(menu.request_id, expandable, true);
     extra.items[0].submenu = true;
     extra.items.extend((2..=45).map(|token| MenuItem {
@@ -4139,7 +4141,10 @@ fn status_stays_at_bottom_and_popup_uses_the_monitor(cx: &mut TestAppContext) {
             "submenu must fit its own label: {child:?}"
         );
         assert!(child.contains(&window.find("menu-bitmap").bounds().center()));
-        assert!(child.left() > window.viewport_size().width);
+        assert!(
+            child.left() > window.viewport_size().width && child.right() <= monitor_width,
+            "{child:?}"
+        );
         window.press("escape", cx);
     })
     .unwrap();

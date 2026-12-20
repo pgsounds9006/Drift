@@ -109,7 +109,8 @@ fn rename_ignores_multiple_targets_and_respects_escape_and_extension_cancel(
     .unwrap();
     cx.run_until_parked();
     assert!(cx.has_pending_prompt() && app.transfers.is_empty());
-    cx.simulate_prompt_answer("취소");
+    let cancel = cx.update(|cx| app.view.read(cx).locale.text(text::FILE_CANCEL));
+    cx.simulate_prompt_answer(cancel);
     cx.run_until_parked();
     assert!(app.transfers.is_empty());
 }
@@ -136,7 +137,9 @@ fn rename_from_context_menu_and_tree_selects_a_whole_folder_name(cx: &mut TestAp
             cx,
         );
         w.render_frame(cx);
-        let row = w.find_by_label("이름 바꾸기").bounds();
+        let row = w
+            .find_by_label(app.view.read(cx).locale.text(text::FILE_RENAME))
+            .bounds();
         w.click_at(
             "popup-menu",
             row.center() - w.find("popup-menu").bounds().origin,
