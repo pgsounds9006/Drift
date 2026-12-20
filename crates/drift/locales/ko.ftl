@@ -1,0 +1,371 @@
+# Keep message IDs and variable names in sync with en.ftl.
+language-name = 한국어
+
+## Settings
+
+settings-language = 표시 언어
+language-selection = { settings-language }: { $language }
+
+## Window controls
+
+window-minimize = 최소화
+window-maximize = 최대화
+window-restore = 이전 크기로 복원
+window-close = 닫기
+language-system = 시스템 기본값
+settings-general = 일반
+settings-appearance = 모양
+settings-tabs = 탭
+settings-shortcuts = 단축키
+settings-history = 방문 기록
+settings-about = Drift 정보
+settings-categories = 설정 범주
+settings-open-shortcut = 설정 열기
+settings-edit-address = 주소 또는 검색어 편집
+settings-search-location = 검색 결과의 위치 열기
+settings-switch-tabs = 탭 전환
+keyboard-back = 뒤로
+keyboard-forward = 앞으로
+keyboard-edit = 파일 편집
+keyboard-reload = 다시 불러오기
+keyboard-error = config.toml을 확인하세요. { $detail }
+settings-parent-folder = 상위 폴더
+settings-replay-shortcut = 바로가기 시연 다시보기
+settings-escape = 편집 취소 또는 탐색기로 돌아가기
+settings-version = 버전
+settings-license = 라이선스
+settings-pane-widths = 탭과 폴더 트리 너비
+settings-file-columns = 파일 목록 열
+settings-file-name-extra-width = 자동 이름 열 추가 너비
+settings-show-modified = 수정한 날짜 표시
+settings-show-size = 크기 표시
+column-auto-width = 열 너비를 자동으로 맞추기
+settings-restore-defaults = 기본값 복원
+settings-panes-restored = 탐색 영역의 기본 너비를 복원했습니다
+settings-demo = 바로가기 추가와 순서 변경
+settings-replay = 시연 다시보기
+settings-color-system = 시스템
+settings-color-light = 라이트
+settings-color-dark = 다크
+settings-acrylic-strength = 아크릴 강도
+settings-app-mode = 앱 모드
+settings-accent = 강조색
+settings-windows = Windows
+settings-choose-color = 색상 선택
+settings-backdrop = 탭 배경
+settings-backdrop-solid = 불투명
+settings-backdrop-acrylic = 아크릴
+settings-backdrop-mica = Mica
+settings-backdrop-mica-alt = Mica Alt
+settings-reset-design = 디자인 기본값 복원
+settings-design = 디자인 세부 설정
+settings-preview = 미리보기
+settings-pixels = { $value }px
+settings-millis = { $value }ms
+settings-degrees = { $value }°
+settings-tab-area = 탭 영역
+settings-tab-tint = 탭 배경의 Windows 강조색
+settings-tab-border = 탭 테두리 불투명도
+settings-pane-radius = 본문과 탭 연결부 모서리
+settings-header-rule = 탭 추가 버튼 아래 구분선
+settings-rows = 목록
+settings-row-gap = 선택 행 사이 여백
+settings-row-radius = 행 모서리 반경
+settings-hint-size = 둘째 줄 글자 크기
+settings-hint-overlap = 두 줄 겹침
+settings-hint-opacity = 둘째 줄 불투명도
+settings-fields = 경로·검색
+settings-input-height = 입력칸 높이
+settings-input-rounding = 입력칸 둥글기
+settings-input-padding = 입력칸 안쪽 좌우 여백
+settings-title-inset = 제목 표시줄 좌우 여백
+settings-title-margin = 제목 표시줄 위아래 여백
+settings-drives = 드라이브
+settings-volume-label = 볼륨 이름 표시
+settings-drive-space = 트리에 사용량과 전체 용량 표시
+settings-gauge-opacity = 게이지 채움 불투명도
+settings-gauge-height = 게이지 높이
+settings-gauge-width = 테두리 포함 게이지 너비
+settings-gauge-angle = 게이지 기울기
+settings-low-space = 용량 부족 경고 기준 (남은 공간)
+settings-dividers = 구분선
+settings-divider-inset = 트리 구분선 위아래 여백
+settings-hover-tint = 마우스를 올렸을 때 강조 강도
+settings-hover-ms = 색상 전환 시간
+settings-active-width = 누르거나 끌 때 두께
+settings-pressed-opacity = 누를 때 강조색 불투명도
+settings-drag-opacity = 끌 때 강조색 불투명도
+settings-acrylic-hint = 값을 높이면 탭 배경이 더 많이 비칩니다. { $zero }에서는 불투명해집니다.
+settings-backdrop-unavailable = 배경 효과는 Windows 11 22H2 이상에서 투명 효과를 켜면 사용할 수 있습니다.
+settings-tab-numbers = 처음 아홉 개 탭에 번호 항상 표시
+settings-tab-numbers-toggle = 탭 번호 항상 표시
+settings-close-buttons = 닫기 버튼 항상 표시
+settings-read-error = 설정을 읽지 못했습니다. 다시 불러오기 전까지 변경은 이 창에만 적용됩니다.
+settings-save-conflict = 다른 창에서 설정이 바뀌어 이 창의 변경을 저장하지 못했습니다.
+settings-save-error = 설정을 저장하지 못했습니다. 변경은 이 창에만 적용됩니다.
+
+## History
+
+history-empty = 아직 방문한 폴더가 없습니다.
+history-filter = 방문 기록 검색
+history-count = { $count }개 폴더
+history-clear = 방문 기록 전체 지우기
+history-confirm = 모두 지우기
+history-error = 방문 기록을 읽거나 저장하지 못했습니다.
+history-now = 방금 전
+history-minutes = { $count }분 전
+history-hours = { $count }시간 전
+history-yesterday = 어제
+history-keys = Enter 열기     { $reveal } 위치 열기     { $delete } 기록 제거
+
+## Tabs
+
+tabs-new = 새 탭
+tabs-close = 탭 닫기
+tabs-move = 탭 이동
+tabs-back = 돌아가기
+tabs-settings = 설정
+tabs-back-tooltip = 탐색기로 돌아가기  Esc
+tabs-back-status = Esc  탐색기로 돌아가기
+
+## Cloud and sidebar
+
+cloud-online = 온라인 전용 · 열 때 다운로드
+cloud-local = 이 장치에서 사용 가능
+cloud-pinned = 이 장치에 항상 유지
+shortcut-reorder = 순서 변경
+shortcut-drop = + 바로가기
+shortcut-added = 왼쪽 목록에 추가했습니다
+shortcut-moved = 바로가기 순서를 바꿨습니다
+shortcut-removed = 왼쪽 목록에서 제거했습니다
+
+## Address and path
+
+address-label = 현재 주소
+path-label = 현재 경로
+address-copy = 주소 복사
+path-copy-full = 전체 경로 복사
+address-copy-done = 주소 복사 완료
+path-copy-done = 경로 복사 완료
+address-copied = 주소를 복사했습니다
+path-copied = 경로를 복사했습니다
+address-invalid = 알 수 없는 Drift 주소입니다.
+path-required = 경로를 입력하세요
+
+## Folder view
+
+drive-generic = 드라이브
+drive-local = 로컬 디스크
+drive-removable = 이동식 디스크
+drive-network = 네트워크 드라이브
+drive-optical = 광학 드라이브
+
+column-name = 이름
+column-modified = 수정한 날짜
+column-size = 크기
+file-size = { $value } { $unit ->
+    [b] B
+    [kb] KB
+    [mb] MB
+    [gb] GB
+    [tb] TB
+    [pb] PB
+   *[eb] EB
+    }
+status-reading = 조회 중
+status-read-failed = 조회 실패
+status-search-keys = Enter 열기     { $reveal } 위치 열기
+folder-unsupported = 이 시스템에서 열 수 없는 위치입니다.
+folder-access-denied = 폴더에 접근할 권한이 없습니다.
+folder-not-found = 폴더를 찾을 수 없습니다.
+folder-network-unavailable = 공유 폴더에 연결할 수 없습니다.
+folder-read-error = 폴더를 읽을 수 없습니다.
+folder-filtering = 필터링 중…
+folder-filter-empty = 필터와 일치하는 항목이 없습니다.
+folder-empty = 비어 있는 폴더입니다.
+folder-reading = 폴더를 읽는 중…
+folder-read-cancelled = 조회를 취소했습니다.
+tree-reading = 읽는 중…
+tree-access-denied = 접근 권한 없음
+tree-read-error = 폴더를 읽을 수 없음
+retry = 다시 시도
+retry-search-pages = 누락된 결과 다시 불러오기
+
+## Search
+
+search-global = 전체 검색
+search-filter = 현재 폴더 필터
+search-filter-placeholder = 현재 폴더에서 이름 필터링
+search-download = Everything 다운로드
+search-stopped = Everything을 실행하면 자동으로 활성화됩니다.
+search-not-installed = Everything을 연동하면 PC 전체의 파일을 즉시 검색할 수 있습니다.
+search-unresponsive = Everything에 연결할 수 없습니다. 연결되면 자동으로 활성화됩니다.
+search-disabled = 이 빌드에서는 전체 검색을 지원하지 않습니다.
+search-checking = Everything 연결을 확인하고 있습니다.
+search-close-tooltip = 닫기  Esc
+search-close = 검색 탭 닫기
+search-close-filter = 필터 닫기
+search-unavailable = Everything을 실행한 뒤 다시 시도하세요.
+search-disconnected = 검색 연결이 끊겼습니다. 다시 시도하세요.
+search-timeout = 검색 응답 시간이 초과되었습니다.
+search-invalid = 검색 결과가 변경되었거나 올바르지 않습니다.
+search-prompt = 찾을 파일이나 폴더 이름을 입력하세요.
+search-in-progress = 검색 중…
+search-no-results = 검색 결과가 없습니다.
+search-hit-missing = 이 폴더에서 검색한 항목을 찾을 수 없습니다.
+
+## Context menu
+
+menu-refresh = 새로 고침
+menu-new-folder = 새 폴더
+menu-open = 열기
+menu-open-tab = 새 탭에서 열기
+menu-reveal = 파일 위치 열기
+menu-unpin = 목록에서 제거
+menu-pin = 왼쪽 목록에 추가
+menu-open-with = 연결 프로그램 선택…
+menu-properties = 속성
+menu-unavailable = 사용 가능한 항목이 없습니다
+menu-loading = 불러오는 중…
+menu-loading-more = 추가 명령 확인 중…
+menu-partial = 일부 명령을 읽을 수 없습니다
+
+## File commands
+
+file-cut = 잘라내기
+file-copy = 복사
+file-paste = 붙여넣기
+file-copy-path = 경로 복사
+file-rename = 이름 바꾸기
+file-delete = 삭제
+file-delete-permanently = 영구 삭제
+file-cancel = 취소
+file-delete-location = 이 위치는 삭제할 수 없습니다
+file-delete-busy = 진행 중인 파일 작업이 끝난 후 삭제해 주세요
+
+## Clipboard and operation feedback
+
+clipboard-unavailable = 클립보드를 사용할 수 없습니다
+paste-unconfirmed = 클립보드 변경을 확인할 수 없어 붙여넣지 않았습니다
+cut-ready = 붙여넣을 때 항목을 이동합니다
+copy-done = 항목을 클립보드에 복사했습니다
+paste-empty = 붙여넣을 파일이나 폴더가 없습니다
+paste-clipboard-changed = 클립보드가 변경되어 붙여넣지 않았습니다
+delete-cancelled = 삭제가 취소됐습니다
+delete-done = 삭제 작업이 끝났습니다
+folder-created = 새 폴더를 만들었습니다
+move-cancelled = 이동이 취소됐습니다
+copy-cancelled = 복사가 취소됐습니다
+move-done = 이동 작업이 끝났습니다
+copy-operation-done = 복사 작업이 끝났습니다
+
+## Action and settings errors
+
+action-invalid = 올바른 경로나 명령이 아닙니다.
+action-not-found = 파일이나 폴더를 찾을 수 없습니다.
+action-denied = 이 작업을 실행할 권한이 없습니다.
+action-no-association = 연결된 앱이 없습니다. 우클릭 후 ‘연결 프로그램 선택’을 사용하세요.
+action-unavailable = 작업을 시작할 수 없습니다.
+action-expired = 메뉴가 변경되었습니다. 다시 열어 주세요.
+action-disabled = 사용할 수 없는 명령입니다.
+action-no-submenu = 하위 메뉴가 없습니다.
+action-interrupted = 작업이 중단되었습니다.
+action-failed = 선택한 작업을 실행할 수 없습니다.
+shortcuts-invalid-data = 왼쪽 목록의 형식이 올바르지 않아 원본을 유지합니다.
+shortcuts-denied = 왼쪽 목록 설정에 접근할 권한이 없습니다.
+shortcuts-conflict = 다른 창에서 왼쪽 목록을 변경해 이 창의 변경은 저장되지 않았습니다.
+shortcuts-save-failed = 왼쪽 목록을 저장하지 못했습니다.
+shortcuts-read-failed = 저장된 왼쪽 목록을 읽을 수 없습니다.
+
+## Messages with variables
+
+search-tab-label = 전체 검색 · { $query }
+item-count = { $count }개 항목
+search-result-count = 검색 결과 { $count }개
+filtered-count = { $total }개 중 { $shown }개 표시
+selected-count = { $count }개 선택
+tree-collapse = { $folder } 접기
+tree-expand = { $folder } 펼치기
+delete-question = 항목 { $count }개를 영구 삭제할까요?
+delete-extra-items = 외 { $count }개
+delete-description = 휴지통을 거치지 않고 삭제합니다.{ "\u000A\u000A" }{ $detail }
+
+rename-one = 이름을 바꿀 항목을 하나만 선택하세요
+rename-busy = 진행 중인 파일 작업이 끝난 후 이름을 바꿔 주세요
+rename-read-only = 이 이름은 편집할 수 없습니다
+rename-invalid = 사용할 수 없는 이름입니다. 다른 이름을 입력하세요
+
+rename-extension = 파일 확장자를 변경할까요?
+rename-extension-warning = 확장자를 변경하면 연결된 프로그램에서 파일을 열지 못할 수 있습니다.
+rename-change = 변경
+
+rename-conflict = 원본이 변경되었거나 같은 이름의 항목이 이미 있습니다
+delete-conflict = 선택한 항목이 변경되어 삭제하지 않았습니다
+rename-denied = 사용 중이거나 이름을 바꿀 권한이 없습니다
+rename-cancelled = 이름 변경이 취소됐습니다
+rename-done = 이름을 변경했습니다
+
+tabs-read-error = 이전 탭을 읽지 못해 저장된 파일을 유지합니다.
+tabs-save-conflict = 다른 창에서 탭을 변경해 이 창의 탭은 저장하지 않습니다.
+tabs-save-error = 열린 탭을 저장하지 못했습니다.
+
+pin-favorite-failed = Drift에 추가했지만 Windows 탐색기에 고정하지 못했습니다.
+
+favorites-imported = 즐겨찾기를 가져왔습니다
+
+demo-middle-click = 휠 클릭으로 새 탭 열기
+
+update-start-error = 업데이트 확인을 시작할 수 없습니다.
+update-current = 새 버전이 없습니다.
+update-exit = 업데이트가 준비됐습니다. Drift를 종료하면 자동으로 설치합니다.
+update-invalid = 배포 정보가 바뀌었거나 파일 검증에 실패했습니다.
+update-unavailable = 업데이트 경로와 사용 가능한 디스크 공간을 확인하세요.
+
+launch-with-keys = { $keys }로 Drift 실행
+
+settings-show-shortcuts = 단축키 보기
+update-check = 업데이트 확인
+update-title = 업데이트
+update-checking = 새 버전 확인 중…
+update-retry = 다시 확인
+settings-files-first = 파일 먼저
+settings-folders-first = 폴더 먼저
+settings-folder-order = 파일과 폴더 순서
+favorites-title = Windows 탐색기에서 즐겨찾기 가져오기
+favorites-import = 가져오기…
+favorites-pin = 새 바로가기를 Windows 탐색기에도 고정
+favorites-pin-hint = 직접 추가한 폴더에만 적용됩니다. Drift에서 제거해도 탐색기에는 남습니다.
+quick-checking = 빠른 실행 설정을 확인하고 있습니다.
+quick-error = 빠른 실행을 적용하지 못했습니다. Drift를 다시 열어 확인하세요.
+settings-installed-only = 설치한 Drift에서 사용할 수 있습니다.
+quick-conflict = 다른 시작 프로그램과 충돌하여 기존 등록을 유지합니다.
+quick-repair = 시작 정보가 바뀌었습니다. 끄면 Drift가 등록한 항목만 정리합니다.
+quick-hint = 로그인할 때 미리 실행하고 창을 닫아도 트레이에서 대기합니다.
+quick-title = 빠른 실행
+launch-checking = 실행 설정을 확인하는 중입니다.
+launch-error = 변경을 확인하지 못했습니다. 일반 설정을 다시 열어 확인하세요.
+launch-conflict = 이미 다른 프로그램이 연결되어 있습니다. 기존 연결을 유지합니다.
+launch-repair = 등록 정보가 달라졌습니다. 기존 연결을 보존하기 위해 변경을 중단했습니다.
+launch-hint = 탐색기 새 창 명령에도 적용됩니다. 열려 있는 Drift가 있으면 앞으로 가져와 새 탭을 엽니다.
+launch-title = Drift 실행
+
+rename-input = 새 이름
+
+favorites-count = { $count }개 가져오기
+select-all = 전체 선택
+
+favorites-loading = 고정된 폴더를 확인하고 있습니다…
+favorites-empty = Windows 탐색기에 고정된 폴더가 없습니다.
+favorites-failed = 고정된 폴더를 불러오지 못했습니다. 잠시 후 다시 시도하세요.
+
+favorites-welcome = Drift에 오신 것을 환영합니다.
+favorites-added = 등록됨
+favorites-default = 사용자 폴더와 다운로드는 기본으로 추가됩니다.
+favorites-demo = 숙련된 조교의 시범 보기
+favorites-skip = 건너뛰기
+favorites-preview = 시범 보기
+favorites-confirm = 확인
+
+terminal-open = 현재 폴더에서 터미널 열기
+settings-app-scale = 앱 배율
+settings-tree-paths = 트리에서 폴더 경로 표시

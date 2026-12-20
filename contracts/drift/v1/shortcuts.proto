@@ -1,0 +1,60 @@
+syntax = "proto3";
+package drift.v1;
+
+import "drift/v1/directory.proto";
+
+// A single ordered list shared by all tabs. System roots, expansion state
+// and the active selection belong to the host and are not saved here.
+message Shortcuts {
+  repeated PathValue folders = 1;
+}
+
+// The host derives opaque equality keys using its own path rules, without IO.
+// Empty keys are unavailable here. Keep the original folder even in that case.
+// These keys are inputs to replay, never part of the persisted Shortcuts file.
+message Shortcut {
+  PathValue folder = 1;
+  bytes key = 2;
+}
+
+message ShortcutState {
+  repeated Shortcut entries = 1;
+  repeated bytes fixed_keys = 2; // System roots cannot be pinned.
+}
+
+// A drag captures the original folder at pickup. An absent gap means that
+// dropping here has no effect. Positions are logical, before removal.
+message ShortcutDrag {
+  Shortcut source = 1;
+  optional uint64 gap = 2;
+  // For previews only. Recheck the key against the actual list on commit.
+  optional uint64 source_index = 3;
+}
+
+// One visible entry per available, non-fixed key, in first occurrence order.
+// put inserts or moves at a gap in that list BEFORE the edit (0..count).
+// remove forgets all occurrences of the target key.
+message ShortcutEdit {
+  Shortcut target = 1;
+  oneof operation {
+    uint64 put = 2;
+    Empty remove = 3;
+    Empty ensure = 4; // append only if missing, preserving all existing positions
+  }
+}
+
+enum ShortcutOutcome {
+  SHORTCUT_OUTCOME_UNSPECIFIED = 0;
+  SHORTCUT_OUTCOME_ADDED = 1;
+  SHORTCUT_OUTCOME_MOVED = 2;
+  SHORTCUT_OUTCOME_REMOVED = 3;
+  SHORTCUT_OUTCOME_UNCHANGED = 4;
+  SHORTCUT_OUTCOME_INVALID_EDIT = 5;
+  SHORTCUT_OUTCOME_FIXED = 6;
+}
+
+// Only added, moved and removed require the host to save a new snapshot.
+message ShortcutTransition {
+  ShortcutState state = 1;
+  ShortcutOutcome outcome = 2;
+}

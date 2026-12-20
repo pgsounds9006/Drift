@@ -1,0 +1,30 @@
+// GPUI loads icon 1 from the executable when registering the window class.
+1 ICON "resources/drift.ico"
+
+1 VERSIONINFO
+ FILEVERSION DRIFT_MAJOR,DRIFT_MINOR,DRIFT_PATCH,0
+ PRODUCTVERSION DRIFT_MAJOR,DRIFT_MINOR,DRIFT_PATCH,0
+ FILEOS 0x40004
+ FILETYPE 1
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "FileVersion", DRIFT_VERSION
+#ifdef DRIFT_LAUNCHER
+            VALUE "FileDescription", "Drift Launcher"
+            VALUE "OriginalFilename", "DriftLauncher.exe"
+#else
+            VALUE "FileDescription", "Drift"
+            VALUE "OriginalFilename", "DriftExplorer.exe"
+#endif
+            VALUE "ProductName", "Drift"
+            VALUE "ProductVersion", DRIFT_VERSION
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END

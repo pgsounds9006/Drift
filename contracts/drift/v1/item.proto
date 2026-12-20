@@ -1,0 +1,36 @@
+syntax = "proto3";
+package drift.v1;
+
+// Path and entry names share one lossless representation. Prefer text whenever
+// possible. Only the filesystem adapter interprets separators and root syntax.
+message PathValue {
+  oneof representation {
+    string text = 1;
+    bytes octets = 2;   // Uninterpreted bytes when a name is not valid UTF-8.
+    bytes units_le = 3; // Little-endian 16-bit units, including unpaired surrogates.
+  }
+}
+
+// Opaque evidence captured with an entry, scoped to this session. Distinct
+// links to an object must have distinct keys. Never reconstruct from a label.
+message EntryIdentity {
+  bytes folder_key = 1;
+  bytes entry_key = 2;
+}
+
+// Same numeric values as the file and folder kinds in older menu recordings.
+enum ItemKind {
+  ITEM_KIND_UNSPECIFIED = 0;
+  ITEM_KIND_FILE = 1;
+  ITEM_KIND_FOLDER = 2;
+}
+
+// One original absolute path. A group can span folders, drives and shares.
+message ItemTarget {
+  PathValue path = 1;
+  ItemKind kind = 2;
+  // Session evidence captured with the selected row, when available. For
+  // rename and delete, reject the whole request if it no longer matches.
+  // Never obtain this from a fresh lookup after the user made the choice.
+  EntryIdentity expected_identity = 3;
+}

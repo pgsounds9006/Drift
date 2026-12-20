@@ -1,0 +1,99 @@
+syntax = "proto3";
+package drift.v1;
+
+import "drift/v1/item.proto";
+
+// External v1 exposes only drift://current. No caller-supplied path, tab
+// or action. Product release versions are independent of this contract.
+message ReadCurrentContext {}
+
+// A single response to the outstanding read. Reject missing/mismatched IDs
+// and missing outcomes. Keep wire-incompatible changes in a new package.
+message CurrentContextReply {
+  fixed64 request_id = 1;
+  ContextResult result = 2;
+}
+
+// Internal lookup only. Never activate a window or a dormant tab to read it.
+message ReadTabContext {
+  TabRef tab = 1;
+}
+
+message TabRef {
+  string window_id = 1; // Fresh for each window lifetime, including restores.
+  uint64 tab_id = 2;    // Session ID, never a display position.
+}
+
+message ContextResult {
+  oneof outcome {
+    WorkContext context = 1;
+    NoContextReason no_context = 2;
+    ContextError error = 3;
+  }
+}
+
+// Both fields come from one committed view of the same tab.
+message WorkContext {
+  TabRef tab = 1;
+  ContextTarget target = 2;
+  ContextSelection selection = 3;
+  optional uint64 revision = 4; // Per tab, internal only. Ignore presentation changes.
+}
+
+message ContextTarget {
+  oneof kind {
+    FolderContext folder = 1;
+    SearchContext search = 2;
+    RecentContext recent = 3;
+  }
+}
+
+message FolderContext {
+  PathValue path = 1;
+  optional string filter = 2;
+}
+
+message SearchContext {
+  string provider = 1;
+  string query = 2;
+}
+
+message RecentContext {
+  optional string filter = 1;
+}
+
+message ContextSelection {
+  oneof state {
+    ResolvedSelection resolved = 1;
+    SelectionUnavailableReason unavailable = 2;
+  }
+}
+
+message ResolvedSelection {
+  // All selected items, independent of display order. Empty means confirmed empty.
+  repeated ItemTarget items = 1;
+}
+
+enum SelectionUnavailableReason {
+  SELECTION_UNAVAILABLE_REASON_UNSPECIFIED = 0;
+  SELECTION_UNAVAILABLE_REASON_PENDING = 1;
+  SELECTION_UNAVAILABLE_REASON_STALE = 2;
+  SELECTION_UNAVAILABLE_REASON_UNRESOLVED = 3;
+  SELECTION_UNAVAILABLE_REASON_TOO_LARGE = 4;
+}
+
+enum NoContextReason {
+  NO_CONTEXT_REASON_UNSPECIFIED = 0;
+  NO_CONTEXT_REASON_NO_WINDOW = 1;
+  NO_CONTEXT_REASON_SETTINGS = 2;
+  NO_CONTEXT_REASON_UNSUPPORTED_VIEW = 3;
+}
+
+enum ContextError {
+  CONTEXT_ERROR_UNSPECIFIED = 0;
+  CONTEXT_ERROR_WINDOW_NOT_FOUND = 1;
+  CONTEXT_ERROR_TAB_NOT_FOUND = 2;
+  CONTEXT_ERROR_ACCESS_DENIED = 3;
+  CONTEXT_ERROR_UNAVAILABLE = 4;
+  CONTEXT_ERROR_TIMED_OUT = 5;
+}

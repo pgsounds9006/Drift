@@ -1,0 +1,108 @@
+syntax = "proto3";
+package drift.v1;
+
+// Effective preferences. Tags 1..14 also decode the legacy preferences.pb.
+message Preferences {
+  // Earlier builds used a different theme field. Do not reuse its wire tag.
+  reserved 1;
+  reserved "theme";
+  bool always_show_tab_numbers = 2;
+  bool always_show_close_buttons = 3;
+  enum ColorMode {
+    COLOR_MODE_SYSTEM = 0;
+    COLOR_MODE_LIGHT = 1;
+    COLOR_MODE_DARK = 2;
+  }
+  ColorMode color_mode = 4;
+  // Absence selects the app default. Zero explicitly disables acrylic.
+  optional uint32 acrylic_strength = 5; // 0..100 percent.
+  // Group order is independent of the column and its sort direction.
+  bool folders_first = 6;
+  // Also add new manual shortcuts to system favorites. Never remove them.
+  bool pin_in_system_favorites = 7;
+  // First run always demonstrates the import.
+  bool skip_import_demo = 8;
+  // Absent until the first offer. False means skipped or no eligible folders.
+  optional bool favorites_import_accepted = 9;
+  // Empty follows the Windows display language. Otherwise a BCP 47 language tag.
+  string ui_language = 10;
+  // Independent visual overrides. Missing values follow the current app defaults.
+  message Design {
+    optional uint32 tab_tint = 1; // 0..20 %
+    optional uint32 tab_border = 2; // 0..24 %
+    optional uint32 pane_radius = 3; // 0..12 px
+    optional bool header_rule = 4;
+    optional uint32 row_gap = 5; // 0..2 px
+    optional uint32 row_radius = 6; // 0..10 px
+    optional uint32 hint_size = 7; // 10..11 px
+    optional uint32 hint_overlap = 8; // 0..2 px
+    optional uint32 hint_opacity = 9; // 70..100 %
+    reserved 10;
+    reserved "arrow_background";
+    optional uint32 input_height = 11; // 28..36 px
+    optional uint32 input_rounding = 12; // 0..100 %
+    optional uint32 input_padding = 13; // 6..18 px
+    optional uint32 title_inset = 14; // 6..16 px
+    optional uint32 title_margin = 15; // 4..12 px
+    optional bool volume_label = 16;
+    optional bool drive_space = 17;
+    optional uint32 gauge_opacity = 18; // 25..100 %
+    optional uint32 gauge_height = 19; // 16..22 px
+    optional uint32 gauge_width = 20; // 4..7 px
+    optional uint32 gauge_angle = 21; // 15..25 degrees
+    optional uint32 low_space = 22; // 5..20 %
+    optional uint32 divider_inset = 23; // 0..12 px
+    optional uint32 hover_tint = 24; // 10..50 %
+    optional uint32 hover_ms = 25; // 0..200 ms
+    optional uint32 active_width = 26; // 1..3 px
+    optional uint32 pressed_opacity = 27; // 35..75 %
+    optional uint32 drag_opacity = 28; // 80..100 %
+  }
+  Design design = 11;
+  message FileColumns {
+    bool hide_modified = 1;
+    bool hide_size = 2;
+    optional uint32 name_width = 3;
+    optional uint32 modified_width = 4;
+    optional uint32 size_width = 5;
+    // Reuses the numeric preference previously applied between columns.
+    optional uint32 auto_name_extra_width = 6; // Logical pixels.
+  }
+  FileColumns file_columns = 12;
+  enum TabBackdrop {
+    TAB_BACKDROP_ACRYLIC = 0; // Default for preferences saved before backdrop selection.
+    TAB_BACKDROP_SOLID = 1;
+    TAB_BACKDROP_MICA = 2;
+    TAB_BACKDROP_MICA_ALT = 3;
+  }
+  TabBackdrop tab_backdrop = 13;
+  optional uint32 accent_color = 14; // 0xRRGGBB. Absent follows Windows.
+  // [general].update_source. Absence disables standalone automatic updates.
+  // A UNC directory or a public GitHub Releases URL. Never a command.
+  optional string update_source = 15;
+  bool hide_tree_paths = 16; // Folder shortcut subtitles. Volume labels use Design.
+  optional uint32 ui_scale = 17; // 80, 90, 100 (default), 110 or 125 percent.
+}
+
+// Per-profile state, independent of the portable preferences.
+message ProfileState {
+  optional bool favorites_import_accepted = 1;
+  bool config_migrated = 2;
+}
+
+// Folder-specific overrides in last-edited order. No records for ordinary visits.
+message FolderViews {
+  message View {
+    bytes path_key = 1;
+    enum Column {
+      NAME = 0;
+      MODIFIED = 1;
+      SIZE = 2;
+    }
+    Column sort_by = 2;
+    bool descending = 3;
+    // Only the three width fields are used. Absence inherits global defaults.
+    Preferences.FileColumns widths = 4;
+  }
+  repeated View entries = 1;
+}

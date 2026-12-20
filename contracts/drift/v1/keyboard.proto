@@ -1,0 +1,57 @@
+syntax = "proto3";
+package drift.v1;
+
+// Keep existing schema imports working after separating app activation.
+import public "drift/v1/launch.proto";
+
+// Ordered aliases. The first binding of a command and tab position is the
+// primary shortcut. Matching is case-insensitive, with exact modifiers.
+message Keymap {
+  repeated ControlBinding bindings = 1;
+}
+
+// App shortcuts share a map. File commands still obey focus and selection.
+message ControlBinding {
+  enum Command {
+    COMMAND_UNSPECIFIED = 0;
+    COMMAND_NEW_TAB = 1;
+    COMMAND_SEARCH = 2;
+    COMMAND_CLOSE_TAB = 3;
+    COMMAND_ACTIVATE_TAB = 4;
+    COMMAND_TERMINAL = 5;
+    COMMAND_SETTINGS = 6;
+    COMMAND_ADDRESS = 7;
+    COMMAND_FILTER = 8;
+    COMMAND_REVEAL_RESULT = 9;
+    COMMAND_SELECT_ALL = 10;
+    COMMAND_RECENT = 11;
+    COMMAND_SHOW_SHORTCUTS = 12;
+    COMMAND_BACK = 13;
+    COMMAND_FORWARD = 14;
+    COMMAND_PARENT = 15;
+    COMMAND_REFRESH = 16;
+    COMMAND_CUT = 17;
+    COMMAND_COPY = 18;
+    COMMAND_PASTE = 19;
+    COMMAND_COPY_PATH = 20;
+    COMMAND_RENAME = 21;
+    COMMAND_DELETE = 22;
+    COMMAND_DELETE_PERMANENTLY = 23;
+  }
+  Command command = 1;
+  string key = 2; // Display spelling. Match ASCII letters case-insensitively.
+  optional uint32 tab_index = 3; // Zero-based display position for ACTIVATE_TAB only.
+  optional bool control = 4; // Missing in older Ctrl-only bindings, defaults to true.
+  bool shift = 5;
+  bool alt = 6;
+}
+
+// Resolve one leading slot. The terminal temporarily takes the active
+// folder's slot, without consuming its numeric keyboard binding.
+message TabHint {
+  uint32 index = 1;
+  bool active = 2;
+  bool can_open_terminal = 3;
+  bool control = 4;
+  bool always_show_number = 5;
+}

@@ -1,0 +1,47 @@
+syntax = "proto3";
+package drift.v1;
+
+import "drift/v1/directory.proto";
+
+// Connection state is independent of a query. Discovery is best effort:
+// not detected does not prove that a portable provider is absent.
+enum SearchAvailability {
+  SEARCH_AVAILABILITY_UNSPECIFIED = 0;
+  SEARCH_AVAILABILITY_READY = 1;
+  SEARCH_AVAILABILITY_STOPPED = 2;
+  SEARCH_AVAILABILITY_NOT_DETECTED = 3;
+  SEARCH_AVAILABILITY_UNRESPONSIVE = 4;
+  SEARCH_AVAILABILITY_DISABLED = 5;
+}
+
+// One page from an index. Each tab changes query_id on edit or refresh,
+// even when the text matches an earlier query. Never request an unlimited page.
+message SearchRequest {
+  uint64 query_id = 1;
+  string query = 2;
+  uint32 offset = 3;
+  uint32 limit = 4;
+}
+
+message SearchHit {
+  PathValue path = 1; // Absolute native path, independent of the tab's address.
+  bool directory = 2;
+  bool hidden = 3; // Presentation only. Changing visibility does not retarget a selection.
+  bool may_be_placeholder = 4; // A hint from the index, not an offline availability guarantee.
+}
+
+message SearchResult {
+  uint64 query_id = 1;
+  uint32 offset = 2;
+  uint32 total = 3;
+  repeated SearchHit hits = 4; // Contiguous provider order starting at offset.
+  optional SearchError error = 5; // No hits on failure.
+}
+
+enum SearchError {
+  SEARCH_ERROR_UNSPECIFIED = 0;
+  SEARCH_ERROR_UNAVAILABLE = 1;
+  SEARCH_ERROR_TIMED_OUT = 2;
+  SEARCH_ERROR_INVALID_RESULT = 3;
+  SEARCH_ERROR_DISCONNECTED = 4;
+}

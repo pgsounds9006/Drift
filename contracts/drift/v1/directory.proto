@@ -1,0 +1,116 @@
+syntax = "proto3";
+package drift.v1;
+
+import public "drift/v1/item.proto";
+
+message Empty {}
+
+// A filesystem path is independent of whether its target exists. Virtual
+// locations never acquire a synthetic path. Tag 1 reads early v1 recordings.
+message Location {
+  oneof kind {
+    bytes legacy_units_le = 1 [deprecated = true];
+    Empty trash = 2;
+    PathValue path = 3;
+  }
+}
+
+message ListDirectory {
+  uint64 request_id = 1;
+  Location location = 2;
+}
+
+// One Location in, one result out. Stop at the first directory or visible
+// share. Only a successful complete scan may establish that a node is a leaf.
+message ChildProbeResult {
+  oneof outcome {
+    bool has_children = 1;
+    DirectoryError failed = 2;
+    Empty cancelled = 3;
+  }
+}
+
+// A scanner emits disjoint batches in enumeration order. The host accumulates
+// them before publishing a DirectoryEvent with a cumulative SnapshotRef.
+message DirectoryBatch {
+  uint64 request_id = 1;
+  repeated DirectoryEntry entries = 2;
+  bool complete = 3;
+}
+
+message DirectoryEntry {
+  reserved 2;
+  reserved "name_utf16le";
+  uint64 ordinal = 1; // Identity within this request, independent of sorting.
+  bool directory = 3;
+  optional uint64 size_bytes = 4;
+  optional int64 modified_unix_ms = 5;
+  PathValue name = 6; // Single child name, not an absolute path.
+  bool hidden = 7; // Presentation hint. The entry remains visible and actionable.
+  bool may_be_placeholder = 8; // Check availability before asking for path-specific artwork.
+  EntryIdentity identity = 9; // Absent when the source cannot establish identity.
+}
+
+// Watch one level. The last consumer releases the subscription. Names are relative
+// to the watched location. No OS handles or filesystem IDs cross this boundary.
+message WatchDirectory {
+  uint64 subscription_id = 1;
+  Location location = 2;
+}
+
+message DirectoryChangeBatch {
+  uint64 subscription_id = 1;
+  // When detail is lost, discard the changes and obtain a fresh snapshot.
+  bool rescan = 2;
+  repeated DirectoryChange changes = 3;
+}
+
+// Final state per name. A rename removes the old name and inserts the new one.
+// Entry ordinals are assigned by the receiving listing, not the watcher.
+message DirectoryChange {
+  oneof change {
+    PathValue removed = 1;
+    DirectoryEntry inserted = 2; // Also used for a replacement at the same name.
+    DirectoryEntry modified = 3;
+  }
+}
+
+// A watch can change a completed listing in either direction. A late merge
+// may only replace the exact snapshot it read.
+message DirectoryPatch {
+  uint64 tab_id = 1;
+  uint64 base_snapshot_id = 2;
+  SnapshotRef snapshot = 3;
+}
+
+// Handle to an immutable, cumulative list in the caller's snapshot store.
+// Identifiers are nonzero and unique within one session. No process pointers.
+message SnapshotRef {
+  uint64 id = 1;
+  uint64 entry_count = 2;
+}
+
+enum DirectoryError {
+  DIRECTORY_ERROR_UNSPECIFIED = 0;
+  DIRECTORY_ERROR_NOT_FOUND = 1;
+  DIRECTORY_ERROR_ACCESS_DENIED = 2;
+  DIRECTORY_ERROR_DISCONNECTED = 3;
+  DIRECTORY_ERROR_TIMED_OUT = 4;
+  DIRECTORY_ERROR_IO = 5;
+  DIRECTORY_ERROR_UNSUPPORTED_LOCATION = 6;
+}
+
+// A worker (or its supervisor) supplies ordered updates. Each snapshot replaces
+// the previous one with a fresh ID. Within a request, entry_count never
+// decreases. A refresh starts a new request, independent of the prior list.
+// Intermediate updates may be coalesced. One terminal result.
+message DirectoryEvent {
+  uint64 request_id = 1;
+  uint64 sequence = 2; // Strictly increasing, starts above zero.
+  oneof update {
+    SnapshotRef progress = 3;
+    SnapshotRef completed = 4; // Includes a valid snapshot even when empty.
+    DirectoryError failed = 5;
+    Empty cancelled = 6;
+  }
+}

@@ -1,0 +1,164 @@
+//! Drive visibility is a shell presentation policy. Never apply it to path
+//! resolution, explicit navigation or filesystem access.
+use std::path::PathBuf;
+
+use async_channel::Sender;
+use windows::Win32::{
+    Foundation::{HWND, LPARAM, LRESULT, WPARAM},
+    Storage::FileSystem::{GetDiskFreeSpaceExW, GetDriveTypeW, GetVolumeInformationW},
+    UI::{
+        Shell::{
+            DefSubclassProc, REST_NODRIVES, RemoveWindowSubclass, SHRestricted, SetWindowSubclass,
+        },
+        WindowsAndMessaging::{
+            DBT_DEVICEARRIVAL, DBT_DEVICEREMOVECOMPLETE, WM_DEVICECHANGE, WM_NCDESTROY,
+            WM_SETTINGCHANGE,
+        },
+    },
+};
+use windows::core::PCWSTR;
+
+use windows_sys::Win32::System::{
+    Diagnostics::Debug::{GetThreadErrorMode, SEM_FAILCRITICALERRORS, SetThreadErrorMode},
+    WindowsProgramming::{DRIVE_CDROM, DRIVE_FIXED, DRIVE_RAMDISK, DRIVE_REMOTE, DRIVE_REMOVABLE},
+};
+
+use crate::{
+    localization::text,
+    places::{DriveInfo, DriveSpace, Drives},
+};
+
+// Called only on a dedicated worker. Empty readers must not open a Windows
+// "insert disk" dialog, and a disconnected mapping may block for a long time.
+pub(crate) fn drive_info(letter: u8) -> DriveInfo {
+    let root = [letter as u16, b':' as u16, b'\\' as u16, 0];
+    let root = PCWSTR(root.as_ptr());
+    let mut label = [0_u16; 261];
+    let (mut total, mut free) = (0, 0);
+    // SAFETY: the error mode is local to this short-lived thread. The root is
+    // NUL-terminated and each output buffer lives through the synchronous call.
+    unsafe {
+        SetThreadErrorMode(
+            GetThreadErrorMode() | SEM_FAILCRITICALERRORS,
+            std::ptr::null_mut(),
+        );
+        let kind = match GetDriveTypeW(root) {
+            DRIVE_FIXED | DRIVE_RAMDISK => text::DRIVE_LOCAL,
+            DRIVE_REMOVABLE => text::DRIVE_REMOVABLE,
+            DRIVE_REMOTE => text::DRIVE_NETWORK,
+            DRIVE_CDROM => text::DRIVE_OPTICAL,
+            _ => text::DRIVE_GENERIC,
+        };
+        let label = GetVolumeInformationW(root, Some(&mut label), None, None, None, None)
+            .ok()
+            .map(|_| {
+                let end = label.iter().position(|&c| c == 0).unwrap_or(label.len());
+                String::from_utf16_lossy(&label[..end])
+            })
+            .filter(|name| !name.trim().is_empty());
+
+        // Use the same caller's quota for both numbers.
+        let readable = GetDiskFreeSpaceExW(root, Some(&mut free), Some(&mut total), None).is_ok();
+        let space = (readable && total > 0 && free <= total).then(|| DriveSpace {
+            used: total - free,
+            total,
+        });
+        DriveInfo { label, kind, space }
+    }
+}
+
+pub(crate) fn drives() -> Drives {
+    // SAFETY: these return A..Z bit masks without opening individual volumes.
+    let assigned = unsafe { windows_sys::Win32::Storage::FileSystem::GetLogicalDrives() };
+    let hidden = unsafe { SHRestricted(REST_NODRIVES) };
+    drive_list(assigned, hidden)
+}
+
+fn drive_list(assigned: u32, hidden: u32) -> Drives {
+    let mut drives = Drives::default();
+    for (index, letter) in ('A'..='Z').enumerate() {
+        let bit = 1 << index;
+        if hidden & bit != 0 {
+            // A saved shortcut or provider must not put a hidden root back.
+            for path in [format!(r"{letter}:\"), format!(r"\\?\{letter}:\")] {
+                drives.reserved.push(super::path_key(path.as_ref()));
+            }
+        } else if assigned & bit != 0 {
+            drives.visible.push(PathBuf::from(format!(r"{letter}:\")));
+        }
+    }
+    drives
+}
+
+pub(crate) fn watch_drives(window: &gpui_kit::Window, send: Sender<()>) {
+    let Some(hwnd) = super::presentation::handle(window) else {
+        return;
+    };
+    let data = Box::into_raw(Box::new(send));
+    // SAFETY: installed on the owning thread. The subclass owns the sender
+    // until WM_NCDESTROY, unless installation itself fails.
+    unsafe {
+        if !SetWindowSubclass(hwnd, Some(changed), 0, data as usize).as_bool() {
+            drop(Box::from_raw(data));
+        }
+    }
+}
+
+unsafe extern "system" fn changed(
+    hwnd: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+    id: usize,
+    data: usize,
+) -> LRESULT {
+    // SAFETY: only the window thread accesses this sender. Defer the policy
+    // read until after the broadcast and coalesce bursts of notifications.
+    unsafe {
+        let sender = data as *mut Sender<()>;
+        match msg {
+            WM_SETTINGCHANGE => {
+                let _ = (*sender).try_send(());
+            }
+            WM_DEVICECHANGE
+                if matches!(wp.0 as u32, DBT_DEVICEARRIVAL | DBT_DEVICEREMOVECOMPLETE) =>
+            {
+                let _ = (*sender).try_send(());
+            }
+            WM_NCDESTROY => {
+                let _ = RemoveWindowSubclass(hwnd, Some(changed), id);
+                drop(Box::from_raw(sender));
+            }
+            _ => {}
+        }
+        DefSubclassProc(hwnd, msg, wp, lp)
+    }
+}
+
+#[test]
+#[ignore = "reads the system volume on this Windows installation"]
+fn native_system_drive_capacity() {
+    let letter = std::env::var("SystemDrive").unwrap().as_bytes()[0];
+    let info = std::thread::spawn(move || drive_info(letter))
+        .join()
+        .unwrap();
+    let space = info.space.expect("system drive should report its capacity");
+    assert!(space.used <= space.total && space.total > 0);
+}
+
+#[test]
+fn policy_filters_only_the_requested_letters_including_the_endpoints() {
+    let drives = drive_list(0x03ff_ffff, 1 | (1 << 17) | (1 << 25));
+    assert_eq!(drives.visible.len(), 23);
+    assert_eq!(drives.visible[0], std::path::Path::new(r"B:\"));
+    assert_eq!(drives.visible[22], std::path::Path::new(r"Y:\"));
+    assert!(!drives.visible.contains(&PathBuf::from(r"R:\")));
+    assert!(drives.reserved.contains(&super::path_key(r"r:\".as_ref())));
+    assert!(
+        drives
+            .reserved
+            .contains(&super::path_key(r"\\?\R:\".as_ref()))
+    );
+    assert_eq!(drive_list(1 << 17, 0).visible, [PathBuf::from(r"R:\")]);
+    assert!(drive_list(1 << 17, u32::MAX).visible.is_empty());
+}

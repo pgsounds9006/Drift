@@ -1,0 +1,32 @@
+syntax = "proto3";
+package drift.onboarding.v1;
+
+import "drift/v1/shortcuts.proto";
+import "drift/v1/directory.proto";
+
+// Demonstrate these folders in order. The host supplies any defaults.
+message Lesson {
+  reserved 1 to 5;
+  reserved "home", "downloads", "replay", "shortcut_order", "route";
+  repeated drift.v1.Shortcut folders = 6;
+}
+
+// Playback resolves folder keys against the actual tabs and directory rows.
+message Step {
+  oneof gesture {
+    drift.v1.Shortcut from_tab = 2;
+    drift.v1.Shortcut from_list = 3;
+    drift.v1.Empty add_tab = 5;
+    drift.v1.Shortcut open_root = 6;
+    drift.v1.Shortcut enter_folder = 7;
+    drift.v1.Empty close_added_tab = 8;
+    drift.v1.Shortcut open_child_tab = 10;
+    drift.v1.Shortcut switch_tab = 11;
+  }
+  reserved 1, 4, 9;
+  reserved "remove", "gap", "from_quick_access";
+}
+
+message Script {
+  repeated Step steps = 1;
+}

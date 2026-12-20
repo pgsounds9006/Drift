@@ -1,0 +1,118 @@
+syntax = "proto3";
+package drift.v1;
+
+import "drift/v1/directory.proto";
+
+// An empty session is the initial state. The host serializes events in input
+// order. Tab identities and directory requests share one monotonic allocator.
+message SessionState {
+  uint64 last_id = 1;
+  uint64 active_tab_id = 2;
+  repeated Tab tabs = 3; // Display order. Never use a tab index as an ID.
+}
+
+// tabs.pb has no live request, snapshot, selection or session identifiers.
+message SavedTabs {
+  repeated SavedTab tabs = 1; // Creation order, independently of drag order.
+  uint32 active_position = 2; // Zero-based display position.
+}
+
+message SavedTab {
+  uint32 position = 1; // A permutation of 0..tabs.length.
+  Location location = 2; // Current folder, or the source location for search and recent folders.
+  optional string search_query = 3; // Present even for an empty search tab.
+  optional uint32 return_index = 4; // Origin in creation order, if still open.
+  bool recent = 5; // At most one per window. Its filter is transient.
+}
+
+// A path is a place to revisit, not proof that a folder still exists.
+message RecentFolders {
+  repeated FolderVisit visits = 1;
+  int64 cleared_at = 2; // Ignore late scans started before Clear All.
+}
+
+message FolderVisit {
+  PathValue path = 1;
+  int64 started_at = 2; // Unix nanoseconds at navigation, not scan completion.
+}
+
+message Pending {
+  uint64 request_id = 1;
+  uint64 last_sequence = 2;
+}
+
+message Tab {
+  uint64 id = 1;
+  repeated Location history = 2;
+  uint32 cursor = 3; // history[cursor] is the only committed location.
+  SnapshotRef snapshot = 4; // Prior or partial list until ready. Absent if none.
+  oneof load {
+    Pending pending = 5;
+    Empty ready = 6;
+    DirectoryError failed = 7;
+    Empty cancelled = 8;
+    // Search retains its origin for opening folder tabs only. CopyPath
+    // returns NO_PATH. No directory snapshot or scan. The value is the return tab ID.
+    uint64 search = 9;
+    Empty dormant = 10; // Restored folder, not yet requested.
+    uint64 recent = 11; // Return tab. Same location rules as search.
+  }
+}
+
+// The gap is measured before removing the source (0..tabs.length inclusive).
+// Moving preserves the active tab and every tab's history and requests.
+message MoveTab {
+  uint64 tab_id = 1;
+  uint64 gap = 2;
+}
+
+message Event {
+  // Navigation, history, refresh and copy apply to the active tab when reduced.
+  oneof action {
+    Location open_tab = 1;
+    uint64 activate_tab = 2;
+    uint64 close_tab = 3;
+    Location navigate = 4;
+    Empty back = 5;
+    Empty forward = 6;
+    Empty refresh = 7;
+    Empty copy_path = 8;
+    DirectoryEvent directory = 9;
+    MoveTab move_tab = 10;
+    Empty open_search = 11;
+    // Reload an existing folder tab without changing focus or history.
+    uint64 refresh_tab = 12;
+    DirectoryPatch patch_directory = 13;
+    Empty open_recent = 14;
+  }
+}
+
+// Only the host executes effects. Cancellation is best effort and never a barrier.
+message Effect {
+  reserved 3;
+  reserved "write_clipboard_utf16le";
+  oneof command {
+    ListDirectory list_directory = 1;
+    uint64 cancel_directory = 2;
+    PathValue copy_path = 4; // Captured at click time. The host owns clipboard encoding.
+  }
+}
+
+enum Outcome {
+  OUTCOME_UNSPECIFIED = 0;
+  OUTCOME_APPLIED = 1;
+  OUTCOME_STALE = 2;
+  OUTCOME_INVALID_EVENT = 3;
+  OUTCOME_INVALID_STATE = 4;
+  OUTCOME_TAB_NOT_FOUND = 5;
+  OUTCOME_LAST_TAB = 6;
+  OUTCOME_NO_HISTORY = 7;
+  OUTCOME_NO_PATH = 8;
+  OUTCOME_ID_EXHAUSTED = 9;
+}
+
+message Transition {
+  SessionState state = 1;
+  repeated Effect effects = 2;
+  Outcome outcome = 3; // Non-applied outcomes preserve state and emit no effects.
+}

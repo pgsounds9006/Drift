@@ -1,0 +1,33 @@
+[package]
+name = "drift-ipc"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+publish = false
+
+[features]
+host = [
+    "dep:async-channel", "dep:ring", "windows/Win32_UI_Shell",
+    "windows/Win32_System_Performance", "windows/Win32_Storage_FileSystem",
+    "windows/Win32_System_WindowsProgramming",
+]
+client = ["dep:dirs", "dep:windows-registry", "dep:tokio", "windows/Win32_Storage_Packaging_Appx"]
+
+[dependencies]
+async-channel = { version = "2", optional = true }
+dirs = { version = "6", optional = true }
+drift-context = { path = "../drift-context" }
+hex = "0.4"
+prost = "0.14"
+ring = { version = "0.17", optional = true }
+sha2 = "0.11"
+tokio = { version = "1", optional = true, features = ["net", "rt", "io-util", "time"] }
+windows-registry = { version = "0.6", optional = true }
+windows = { version = "0.62", features = [
+    "Win32_Foundation", "Win32_Security", "Win32_System_Threading",
+    "Win32_System_Pipes", "Win32_System_RemoteDesktop", "Win32_UI_WindowsAndMessaging",
+] }
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["macros"] }

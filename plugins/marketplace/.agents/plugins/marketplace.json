@@ -1,0 +1,20 @@
+{
+  "name": "drift-plugins",
+  "interface": {
+    "displayName": "Drift"
+  },
+  "plugins": [
+    {
+      "name": "drift",
+      "source": {
+        "source": "local",
+        "path": "./plugins/drift"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Productivity"
+    }
+  ]
+}

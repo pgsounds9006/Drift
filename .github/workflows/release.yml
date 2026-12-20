@@ -1,0 +1,199 @@
+name: Release
+run-name: Release ${{ inputs.product }} v${{ inputs.version }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      product:
+        description: Product
+        required: true
+        type: choice
+        options:
+          - Drift
+          - MCP
+      version:
+        description: Confirm the version to publish (for example 0.3.2)
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ inputs.product }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    if: github.repository == 'pgsounds9006/Drift' && github.ref == 'refs/heads/main'
+    runs-on: windows-2025
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      PRODUCT: ${{ inputs.product }}
+      VERSION: ${{ inputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Confirm source and version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          if ($env:GITHUB_REPOSITORY_ID -ne '1504534290' -or $env:PRODUCT -cnotin 'Drift','MCP') { throw 'Unexpected release target.' }
+          $app = $env:PRODUCT -ceq 'Drift'
+          $package = if ($app) { 'drift' } else { 'drift-mcp' }
+          $prefix = if ($app) { 'v' } else { 'mcp-v' }
+          $metadata = cargo metadata --no-deps --format-version 1 --locked | ConvertFrom-Json
+          $expected = ($metadata.packages | Where-Object name -CEQ $package).version
+          if ($env:VERSION -cne $expected -or $env:VERSION -cnotmatch '^[0-9]+\.[0-9]+\.[0-9]+$') {
+              throw "Expected version $expected"
+          }
+          $refs = gh api --paginate "repos/$env:GITHUB_REPOSITORY/tags?per_page=100" --jq '.[].name'
+          foreach ($ref in $refs) {
+              if ($ref -cmatch "^$prefix(\d+\.\d+\.\d+)$" -and [version]$Matches[1] -ge [version]$env:VERSION) {
+                  throw 'Version already tagged or older than a public release.'
+              }
+          }
+          "TAG=$prefix$env:VERSION" >> $env:GITHUB_ENV
+          "STAGE=$env:RUNNER_TEMP/drift-release" >> $env:GITHUB_ENV
+          "BIN=$env:GITHUB_WORKSPACE/target/x86_64-pc-windows-msvc/release" >> $env:GITHUB_ENV
+
+      - name: Test and build Windows x64
+        env:
+          DRIFT_STORE_PACKAGE_FAMILY: ${{ vars.DRIFT_STORE_PACKAGE_FAMILY }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          rustup update stable --no-self-update
+          rustup default stable
+          if ($env:PRODUCT -ceq 'Drift') {
+              cargo test --locked --workspace
+              $packages = @('-p', 'drift', '-p', 'drift-update')
+          } else {
+              cargo test --locked -p drift-mcp
+              cargo test --locked -p drift-ipc --all-features
+              $packages = @('-p', 'drift-mcp')
+          }
+          $flags = @('-Ctarget-feature=+crt-static', "--remap-path-prefix=$env:USERPROFILE=/builder", "--remap-path-prefix=$env:GITHUB_WORKSPACE=/drift")
+          if ($env:CARGO_HOME) { $flags += "--remap-path-prefix=$env:CARGO_HOME=/cargo" }
+          $env:CARGO_ENCODED_RUSTFLAGS = $flags -join [char]31
+          cargo build --release --locked --target x86_64-pc-windows-msvc @packages
+          New-Item -ItemType Directory -Path $env:STAGE | Out-Null
+
+      - name: Prepare public installer
+        if: inputs.product == 'Drift'
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $stage = $env:STAGE
+          $version = (Get-Item "$env:BIN/DriftExplorer.exe").VersionInfo.ProductVersion
+          if ($version -cne $env:VERSION) { throw 'Application version mismatch.' }
+          $url = 'https://api.nuget.org/v3-flatcontainer/tools.innosetup/6.7.3/tools.innosetup.6.7.3.nupkg'
+          $pkg = Join-Path $env:RUNNER_TEMP 'inno.zip'
+          Invoke-WebRequest $url -OutFile $pkg
+          if ((Get-FileHash $pkg).Hash -ne 'F780898E402FF80612CC8D9FCB8C6E02932BD1CB4C900FFDAA31F9341CFB49F4') {
+              throw 'Unexpected Inno Setup package'
+          }
+          Expand-Archive -LiteralPath $pkg -DestinationPath "$env:RUNNER_TEMP/inno"
+          $key = (Get-Content packaging/windows/github-update.pub -Raw).Trim()
+          [IO.File]::WriteAllBytes("$stage/update.pub", [Convert]::FromHexString($key))
+          & "$env:BIN/drift-update.exe" config $stage
+          if ((Get-Content "$stage/config.toml" -Raw).Trim() -cne '[general]') { throw 'Unexpected update source.' }
+          & "$env:RUNNER_TEMP/inno/tools/ISCC.exe" /Q "/DVersion=$version" "/DStage=$stage" "/DBin=$env:BIN" packaging/windows/Drift.iss
+          & "$env:BIN/drift-update.exe" prepare $stage $version
+
+      - name: Prepare plugin and marketplace
+        if: inputs.product == 'MCP'
+        run: |
+          $market = "$env:STAGE/marketplace"
+          $plugin = "$market/plugins/drift"
+          $source = 'plugins/drift'
+          $manifest = Get-Content "$source/plugin.json" -Raw | ConvertFrom-Json
+          $exe = Get-Item "$env:BIN/drift-mcp.exe"
+          if ($manifest.name -cne 'drift' -or $manifest.version -cne $env:VERSION -or $exe.VersionInfo.ProductVersion -cne $env:VERSION) {
+              throw 'Plugin version mismatch.'
+          }
+          foreach ($file in '.agents/plugins/marketplace.json','.claude-plugin/marketplace.json','.gitattributes') {
+              New-Item -ItemType Directory -Force -Path (Split-Path "$market/$file") | Out-Null
+              Copy-Item -LiteralPath "plugins/marketplace/$file" -Destination "$market/$file"
+          }
+          New-Item -ItemType Directory -Path "$plugin/bin","$plugin/skills/current","$plugin/.claude-plugin","$plugin/.codex-plugin" | Out-Null
+          Copy-Item -LiteralPath "$source/plugin.json","$source/mcp.json",'LICENSE' -Destination $plugin
+          Copy-Item -LiteralPath "$source/skills/current/SKILL.md" -Destination "$plugin/skills/current"
+          Copy-Item -LiteralPath $exe.FullName -Destination "$plugin/bin"
+          $mcp = Get-Content "$plugin/mcp.json" -Raw | ConvertFrom-Json
+          if ($mcp.mcpServers.drift.command -cne './bin/drift-mcp.exe') { throw 'Unexpected server command.' }
+          $compat = $manifest | Select-Object name,version,description,author
+          $compat | ConvertTo-Json -Depth 10 | Set-Content "$plugin/.claude-plugin/plugin.json"
+          $mcp.mcpServers.drift.command = '${CLAUDE_PLUGIN_ROOT}/bin/drift-mcp.exe'
+          @{ mcpServers = $mcp.mcpServers } | ConvertTo-Json -Depth 10 | Set-Content "$plugin/.mcp.json"
+          $mcp.mcpServers.drift.command = '${PLUGIN_ROOT}/bin/drift-mcp.exe'
+          $compat | Add-Member -NotePropertyMembers @{ skills = './skills/'; interface = $manifest.extensions.'com.openai'.interface; mcpServers = $mcp.mcpServers }
+          $compat | ConvertTo-Json -Depth 10 | Set-Content "$plugin/.codex-plugin/plugin.json"
+
+      - name: Sign the selected product
+        env:
+          DRIFT_ACTIONS_KEY: ${{ secrets[inputs.product == 'Drift' && 'DRIFT_UPDATE_SIGNING_KEY' || 'DRIFT_PLUGIN_SIGNING_KEY'] }}
+        run: |
+          $bytes = [Convert]::FromBase64String($env:DRIFT_ACTIONS_KEY)
+          $env:DRIFT_ACTIONS_KEY = $null
+          $signer = [Security.Cryptography.ECDsa]::Create()
+          try {
+              $read = 0
+              $signer.ImportPkcs8PrivateKey($bytes, [ref]$read)
+              $param = $signer.ExportParameters($false)
+              if ($read -ne $bytes.Length -or $param.Curve.Oid.Value -ne '1.2.840.10045.3.1.7') { throw 'Expected one P-256 key.' }
+              $public = [Convert]::ToHexString([byte[]](@(4) + $param.Q.X + $param.Q.Y))
+              if ($env:PRODUCT -ceq 'Drift') {
+                  $pins = Get-Content packaging/windows/github-update.pub
+                  $message = [IO.File]::ReadAllBytes("$env:STAGE/manifest.pb")
+                  $output = "$env:STAGE/signature.bin"
+              } else {
+                  $pins = Get-Content crates/drift-ipc/plugin-signers.txt
+                  $exe = "$env:STAGE/marketplace/plugins/drift/bin/drift-mcp.exe"
+                  $hash = [Convert]::FromHexString((Get-FileHash $exe).Hash)
+                  $message = [byte[]]([Text.Encoding]::ASCII.GetBytes('Drift.Plugin.Windows.x64.v1') + 0 + $hash)
+                  $output = "$exe.sig"
+              }
+              if ($pins -notcontains $public) { throw 'Untrusted signing key.' }
+              $signature = $signer.SignData($message, [Security.Cryptography.HashAlgorithmName]::SHA256, [Security.Cryptography.DSASignatureFormat]::IeeeP1363FixedFieldConcatenation)
+              [IO.File]::WriteAllBytes($output, $signature)
+          } finally {
+              [Array]::Clear($bytes)
+              $signer.Dispose()
+          }
+
+      - name: Verify the signed product
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          if ($env:PRODUCT -ceq 'Drift') {
+              & "$env:BIN/drift-update.exe" seal $env:STAGE $env:VERSION "$env:STAGE/update.pub"
+          } else {
+              $market = "$env:STAGE/marketplace"
+              $env:DRIFT_TEST_PLUGIN = "$market/plugins/drift"
+              cargo test --locked -p drift-ipc --features host signed_distribution -- --ignored
+              [IO.Compression.ZipFile]::CreateFromDirectory($env:DRIFT_TEST_PLUGIN, "$env:STAGE/drift-$env:VERSION-windows-x64.zip")
+              [IO.Compression.ZipFile]::CreateFromDirectory($market, "$env:STAGE/drift-marketplace-$env:VERSION-windows-x64.zip")
+          }
+
+      - name: Publish the confirmed version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $head = gh api "repos/$env:GITHUB_REPOSITORY/commits/main" --jq .sha
+          if ($head -cne $env:GITHUB_SHA) { throw 'Public main changed since confirmation.' }
+          if ($env:PRODUCT -ceq 'Drift') {
+              $assets = @("$env:STAGE/DriftSetup.exe", "$env:STAGE/latest.pb")
+              $latest = '--latest'
+          } else {
+              $assets = @("$env:STAGE/drift-$env:VERSION-windows-x64.zip", "$env:STAGE/drift-marketplace-$env:VERSION-windows-x64.zip")
+              $latest = '--latest=false'
+          }
+          $notes = @('SHA-256')
+          foreach ($file in $assets) { $notes += "$((Get-FileHash $file).Hash)  $(Split-Path $file -Leaf)" }
+          $notes | Set-Content "$env:STAGE/checksums.txt" -Encoding ascii
+          gh release create $env:TAG @assets --repo $env:GITHUB_REPOSITORY --target $env:GITHUB_SHA $latest --title "$env:PRODUCT $env:VERSION" --notes-file "$env:STAGE/checksums.txt"

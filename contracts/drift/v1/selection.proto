@@ -1,0 +1,81 @@
+syntax = "proto3";
+package drift.v1;
+
+// DirectoryEntry.ordinal is stable for the lifetime of a directory request.
+// Membership is independent of the current sort order and the visible rows.
+message EntrySelection {
+  uint64 request_id = 1;
+  repeated uint64 ordinals = 2; // sorted, unique, including zero when selected
+  optional uint64 anchor = 3;   // starting entry for a later range
+  optional uint64 cursor = 4;   // moving end, independent of membership and focus
+}
+
+// The view resolves a rectangle or a range in its current layout to identities.
+// Apply each preview to the selection at pickup, not the previous preview.
+message SelectionInput {
+  enum Mode {
+    REPLACE = 0;
+    ADD = 1;
+    TOGGLE = 2;
+  }
+  uint64 request_id = 1;
+  repeated uint64 hits = 2;
+  Mode mode = 3;
+  optional uint64 anchor = 4;
+  optional uint64 cursor = 5; // resulting cursor before sorting/deduplicating hits
+}
+
+message EntryPress {
+  uint64 request_id = 1;
+  optional uint64 ordinal = 2; // absent on the list background
+}
+
+// A background drag previews a selection. A drag on an entry freezes the
+// set of items being carried. Neither issues a filesystem operation.
+message EntryDrag {
+  oneof intent {
+    EntrySelection area = 1;
+    EntrySelection items = 2;
+  }
+}
+
+// Sparse evidence from the host for one listing. Keys are opaque, scoped to
+// this session, and comparable across requests. They must distinguish a
+// replacement at the same path and distinct links to the same object.
+// Omit unverifiable entries. An empty folder key means identity is unavailable.
+message SelectionKeys {
+  uint64 request_id = 1;
+  bytes folder_key = 2;
+  map<uint64, bytes> by_ordinal = 3;
+}
+
+// One bookmark per tab history position. Only selected ordinals, anchor and
+// cursor need source evidence. Both request IDs must agree and be nonzero.
+message SelectionBookmark {
+  EntrySelection selection = 1;
+  SelectionKeys source = 2;
+}
+
+// Resolve once the target listing completes. Supply every possible match
+// for the bookmarked keys, omitting any key whose uniqueness cannot be proven.
+// Target request ID must be nonzero and different from the source request.
+message RestoreSelection {
+  SelectionBookmark bookmark = 1;
+  SelectionKeys target = 2;
+}
+
+// Map members, anchor and cursor independently by nonempty keys unique on
+// both sides. A missing or ambiguous match is dropped. Never fall back to
+// an ordinal, display position or name. A valid match set may be empty.
+message SelectionRestoreResult {
+  enum Failure {
+    UNSPECIFIED = 0;
+    INVALID_INPUT = 1;
+    FOLDER_UNVERIFIED = 2;
+    DIFFERENT_FOLDER = 3;
+  }
+  oneof outcome {
+    EntrySelection restored = 1; // target request ID, sorted unique ordinals
+    Failure failed = 2; // leave the current selection untouched
+  }
+}

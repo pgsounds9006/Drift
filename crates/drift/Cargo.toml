@@ -1,0 +1,81 @@
+[package]
+name = "drift"
+default-run = "DriftExplorer"
+version = "0.3.2"
+edition = "2024"
+license = "GPL-3.0-only"
+publish = false
+
+[lib]
+name = "drift_launch"
+path = "src/platform/windows/registration.rs"
+
+[[bin]]
+name = "DriftExplorer"
+path = "src/main.rs"
+
+[[bin]]
+name = "DriftLauncher"
+path = "src/platform/windows/launcher.rs"
+
+[features]
+default = ["onboarding", "everything"]
+everything = ["dep:everything-ipc"]
+onboarding = ["dep:prost-build", "dep:protox"]
+driver = ["gpui-kit/driver"]
+
+[build-dependencies]
+embed-resource = "3"
+fluent-syntax = "0.12"
+fluent-bundle = "0.16"
+prost-build = { version = "0.14", optional = true }
+protox = { version = "0.10", optional = true }
+unic-langid = "0.9"
+
+[dependencies]
+drift-core = { path = "../drift-core" }
+drift-ipc = { path = "../drift-ipc", features = ["host"] }
+drift-update = { path = "../drift-update" }
+async-channel = "2"
+futures-util = "0.3"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+fluent-bundle = "0.16"
+fluent-syntax = "0.12"
+gpui-kit = { version = "1.0.0", default-features = false, features = ["gpui-fast", "component", "assets"] }
+natord = "1"
+image = { version = "0.25", default-features = false }
+lru = "0.16"
+prost = "0.14"
+rust-i18n = "4.2"
+dirs = "6"
+toml = "0.8"
+toml_edit = "0.22"
+unic-langid = "0.9"
+
+[target.'cfg(windows)'.dependencies]
+notify = { version = "9", default-features = false }
+everything-ipc = { version = "0.1.4", optional = true }
+clipboard-win = { version = "5.5", features = ["std", "monitor"] }
+file_icon_provider = "1.0.3"
+raw-window-handle = "0.6"
+roxmltree = "0.21"
+windows-registry = "0.6"
+windows-core = "0.62"
+windows = { version = "0.62", features = [
+    "ApplicationModel", "Foundation", "Storage_Provider", "UI_ViewManagement",
+    "Win32_Foundation", "Win32_Globalization", "Win32_System_Com", "Win32_System_Registry",
+    "Win32_System_Threading", "Win32_System_SystemServices", "Win32_System_SystemInformation", "Win32_System_LibraryLoader", "Win32_Security",
+    "Win32_Storage_CloudFilters", "Win32_Storage_FileSystem", "Win32_System_WinRT",
+    "Win32_Graphics_Gdi", "Win32_Graphics_Dwm", "Win32_System_Ole",
+    "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_Shell_PropertiesSystem", "Win32_UI_WindowsAndMessaging",
+] }
+windows-sys = { version = "0.61", features = [
+    "Win32_Storage_FileSystem", "Win32_Storage_Packaging_Appx",
+    "Win32_NetworkManagement_NetManagement",
+    "Win32_System_Diagnostics_Debug", "Win32_System_WindowsProgramming",
+] }
+
+[dev-dependencies]
+windows = { version = "0.62", features = ["Win32_System_Memory", "Win32_System_StationsAndDesktops"] }
+gpui-kit = { version = "1.0.0", default-features = false, features = ["test-support"] }
+tempfile = "3"

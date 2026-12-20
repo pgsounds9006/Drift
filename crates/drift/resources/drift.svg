@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="16 17 222 222" width="256" height="256" role="img" aria-labelledby="name">
+  <title id="name">Drift</title>
+  <defs>
+    <linearGradient id="folder" x1="61" y1="32" x2="99" y2="171" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#ffca24"/>
+      <stop offset=".52" stop-color="#ffb01d"/>
+      <stop offset="1" stop-color="#f08512"/>
+    </linearGradient>
+    <linearGradient id="cover" x1="127" y1="132" x2="165" y2="233" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#062a87"/>
+      <stop offset=".54" stop-color="#094bd7"/>
+      <stop offset="1" stop-color="#3027bc"/>
+    </linearGradient>
+    <linearGradient id="lining" x1="93" y1="152" x2="117" y2="189" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#0e3eb4"/>
+      <stop offset="1" stop-color="#008cf7"/>
+    </linearGradient>
+    <linearGradient id="fold" x1="27" y1="156" x2="70" y2="197" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#22efcf"/>
+      <stop offset="1" stop-color="#0182ec"/>
+    </linearGradient>
+    <linearGradient id="ribbon" x1="100" y1="120" x2="134" y2="174" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#80ffe0"/>
+      <stop offset=".51" stop-color="#25d9ff"/>
+      <stop offset="1" stop-color="#00a1f7"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#folder)" d="M16 187V59Q16 32 43 32H88C109 32 106 55 126 55H212Q238 55 238 81V130L96 192Z"/>
+  <path fill="url(#cover)" d="M16 184L144 125L217 96Q238 96 238 121V197Q238 224 211 224H43Q16 224 16 197Z"/>
+  <path fill="url(#lining)" d="M23 217C66 199 80 154 117 135L196 99C174 169 118 199 23 217Z"/>
+  <path fill="url(#fold)" d="M16 197V178Q16 155 40 151C78 148 111 132 138 119L145 128Q66 180 23 217Q16 210 16 197Z"/>
+  <path fill="url(#ribbon)" d="M40 151C135 135 138 83 205 83Q238 83 238 121C222 91 195 107 155 138C104 177 24 167 23 217C20 170 108 160 138 119C114 134 78 150 40 151Z"/>
+</svg>

@@ -1,0 +1,108 @@
+syntax = "proto3";
+package drift.v1;
+
+import "drift/v1/directory.proto";
+import "drift/v1/action.proto";
+
+// The caller assigns a new nonzero request_id per popup. A background request
+// targets the contents of path, a folder request targets the folder itself.
+enum MenuKind {
+  MENU_KIND_UNSPECIFIED = 0;
+  MENU_KIND_FILE = 1;
+  MENU_KIND_FOLDER = 2;
+  MENU_KIND_BACKGROUND = 3;
+  MENU_KIND_SELECTION = 4;
+}
+
+message MenuRequest {
+  uint64 request_id = 1;
+  PathValue path = 2;
+  MenuKind kind = 3;
+  bool extended = 4;
+  // Selection requests carry every item in display order and no single path.
+  // The command must retain this exact group for the lifetime of the menu.
+  repeated ItemTarget items = 5;
+}
+
+// Opaque reference minted for this request only. Never a platform command ID,
+// display index or executable. Reopening the menu requires a new query.
+message MenuChoice {
+  uint64 request_id = 1;
+  uint64 token = 2;
+}
+
+// Presentation only. A symbol never selects an action or identifies a handler.
+enum MenuSymbol {
+  MENU_SYMBOL_UNSPECIFIED = 0;
+  MENU_SYMBOL_OPEN_WITH = 1;
+  MENU_SYMBOL_PROPERTIES = 2;
+}
+
+// Top-to-bottom premultiplied RGBA8, tightly packed. Each edge is 1..64.
+// The provider retains all native resources and file locations.
+message MenuBitmap {
+  uint32 width = 1;
+  uint32 height = 2;
+  bytes rgba = 3;
+}
+
+message MenuItem {
+  MenuChoice choice = 1;
+  string label = 2;
+  bool enabled = 3;
+  bool checked = 4;
+  bool submenu = 5;
+  bool separator_before = 6;
+  oneof icon {
+    MenuSymbol symbol = 7;
+    MenuBitmap bitmap = 8;
+    // Resolve using this item's MenuChoice. An unavailable image leaves
+    // the slot empty and never changes command availability.
+    Empty deferred = 9;
+  }
+  // Unconfirmed rows are removed when a provider times out. Confirmation
+  // alone does not change the rendered row or its popup-scoped choice.
+  bool provisional = 10;
+}
+
+// Each snapshot replaces this provider's previous page for the same request.
+// Keep the choices of already resolved items stable as later items arrive.
+// Opening a submenu returns a separate page. Errors apply only to that page.
+message MenuPage {
+  reserved 3;
+  reserved "error";
+  uint64 request_id = 1;
+  repeated MenuItem items = 2;
+  // A terminal failure may keep confirmed items (partial result). An empty
+  // terminal page without failure is an authoritative empty result.
+  optional ActionError failure = 4;
+  // True for previews and progress only. A provider ends with one complete
+  // snapshot, never provisional rows. Transport loss is not completion.
+  bool pending = 5;
+}
+
+// Disposable, per-user presentation cache. No file targets, resource paths,
+// session tokens or executable callbacks. Keys are opaque to the core.
+message MenuPreviewCache {
+  repeated MenuPreview entries = 1; // most recently updated first
+}
+
+message MenuPreview {
+  MenuKind kind = 1;
+  optional string extension = 2;
+  bool extended = 3;
+  string language = 4;
+  repeated MenuHint classic = 5;
+  repeated MenuHint packaged = 6;
+}
+
+message MenuHint {
+  bytes identity = 1;
+  string label = 2;
+  bool enabled = 3;
+  bool checked = 4;
+  bool submenu = 5;
+  bool separator_before = 6;
+  bool separator_after = 7;
+  MenuBitmap bitmap = 8;
+}

@@ -1,0 +1,2 @@
+#define DRIFT_LAUNCHER
+#include "drift.rc"

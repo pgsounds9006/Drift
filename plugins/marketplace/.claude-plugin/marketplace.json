@@ -1,0 +1,14 @@
+{
+  "name": "drift-plugins",
+  "description": "Connect Claude Code to the current selection in Drift on Windows.",
+  "owner": {
+    "name": "pgsounds9006"
+  },
+  "plugins": [
+    {
+      "name": "drift",
+      "source": "./plugins/drift",
+      "description": "Read the current folder, query and selection in Drift on Windows."
+    }
+  ]
+}

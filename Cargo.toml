@@ -1,0 +1,19 @@
+[workspace]
+members = ["crates/drift-context", "crates/drift-core", "crates/drift", "crates/drift-ipc", "crates/drift-mcp", "crates/drift-update"]
+# A running stdio server must not block the default Explorer build.
+default-members = ["crates/drift-context", "crates/drift-core", "crates/drift", "crates/drift-ipc", "crates/drift-update"]
+resolver = "3"
+
+[profile.dev]
+debug = 0
+
+[profile.dev.package]
+# Keep full symbols for Drift without rebuilding dependencies with debug info.
+drift = { debug = 2 }
+drift-core = { debug = 2 }
+
+# Optimize the frame path while leaving application edits quick to rebuild.
+gpui-fast = { opt-level = 2 }
+gpui-fast-windows = { opt-level = 2 }
+gpui-fast-d3d11 = { opt-level = 2 }
+taffy = { opt-level = 2 }

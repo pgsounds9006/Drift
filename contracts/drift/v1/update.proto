@@ -1,0 +1,73 @@
+syntax = "proto3";
+package drift.v1;
+
+// The publisher measures the final installer, after any signing step.
+// A matching digest detects a bad copy. It does not authenticate the publisher.
+message InstallerDigest {
+  uint64 size_bytes = 1; // Nonzero.
+  bytes sha256 = 2;     // Exactly 32 raw bytes.
+}
+
+// One complete release. The host owns the source and installer name.
+// The feed cannot supply a path, a command line or a new source.
+message UpdateManifest {
+  uint32 format_version = 1; // Must be 1. Bump for new mandatory checks.
+  string package_id = 2;     // Exact match with the local installation.
+  string version = 3;        // Three decimal components, 0..65535, no padding.
+  InstallerDigest installer = 4;
+}
+
+// latest.pb. Verify the exact serialized UpdateManifest bytes before decoding.
+// The public key is provisioned by the installer, never by this envelope.
+message SignedUpdate {
+  bytes manifest = 1;
+  bytes signature = 2; // ECDSA P-256 / SHA-256, 32-byte r then 32-byte s.
+}
+
+// Immutable publication history. Preserve the original signed latest.pb
+// verbatim so restoring a release never needs a signing key or a rebuild.
+message ReleaseRecord {
+  bytes signed_update = 1;
+  string git_commit = 2;       // Full Git object ID of the released sources.
+  string published_utc = 3;    // UTC, YYYY-MM-DDTHH:MM:SSZ.
+  string changes = 4;
+}
+
+// releases/<version>/release.pb. Verify record before reading its fields.
+message SignedRelease {
+  bytes record = 1;
+  bytes signature = 2; // Same signing key and encoding as SignedUpdate.
+}
+
+message StagedUpdate {
+  UpdateManifest approved = 1; // Exact offer accepted by a manual or configured update.
+  InstallerDigest local = 2;   // Measured from the completed local copy.
+}
+
+// Check once to make an offer and again after copying, using a fresh
+// manifest and the current installation. I/O failures stop at the host.
+message UpdateCheck {
+  string package_id = 1;
+  string installed_version = 2;
+  UpdateManifest latest = 3;
+  StagedUpdate staged = 4; // Absent for discovery.
+}
+
+message UpdateDecision {
+  enum StopReason {
+    UNSPECIFIED = 0;
+    INVALID_INSTALLATION = 1;
+    INVALID_MANIFEST = 2;
+    DIFFERENT_PACKAGE = 3;
+    CURRENT = 4;
+    OLDER = 5;
+    OFFER_CHANGED = 6;
+    FILE_MISMATCH = 7;
+  }
+  // Missing or unknown outcomes never permit applying an update.
+  oneof outcome {
+    UpdateManifest available = 1; // May be staged. Never execute before verification.
+    UpdateManifest verified = 2;  // Still subject to host trust and exit checks.
+    StopReason stopped = 3;
+  }
+}
