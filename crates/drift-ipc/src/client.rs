@@ -1,12 +1,13 @@
-//! One ephemeral, inbound-only pipe for one read of the last active window.
-use crate::{ACTIVATED, Endpoint, MAX_REPLY, message, peer::Peer};
+//! One ephemeral pipe per read. Send the query only after checking the app PID.
+use crate::{ACTIVATED, Endpoint, MAX_REPLY, MAX_REQUEST, message, peer::Peer};
 use drift_context::v1::{
-    ContextError, ContextResult, CurrentContextReply, NoContextReason, context_result::Outcome,
+    ContextError, ContextResult, CurrentContextReply, NoContextReason, ReadResource,
+    context_result::Outcome, read_resource::Query,
 };
 use prost::Message;
 use std::{os::windows::io::AsRawHandle, process, time::Duration};
 use tokio::{
-    io::AsyncReadExt,
+    io::{AsyncReadExt, AsyncWriteExt},
     net::windows::named_pipe::{NamedPipeServer, ServerOptions},
     time::timeout,
 };
@@ -77,14 +78,14 @@ impl Endpoint {
         ServerOptions::new()
             .first_pipe_instance(true)
             .reject_remote_clients(true)
-            .access_outbound(false)
+            .access_outbound(true)
             .max_instances(1)
             .create(self.pipe_name())
             .map_err(|_| ContextError::Unavailable)
     }
 
     fn post(&self) -> Result<(), ContextError> {
-        let msg = message().ok_or(ContextError::Unavailable)?;
+        let msg = message::<ReadResource>().ok_or(ContextError::Unavailable)?;
         // SAFETY: no pointer is shared. A destroyed window fails the request.
         unsafe {
             PostMessageW(
@@ -107,6 +108,7 @@ impl Endpoint {
         &self,
         mut pipe: NamedPipeServer,
         pid: u32,
+        query: Query,
     ) -> Result<ContextResult, ContextError> {
         pipe.connect()
             .await
@@ -118,6 +120,16 @@ impl Endpoint {
         if owner != pid {
             return Err(ContextError::AccessDenied);
         }
+        let bytes = ReadResource { query: Some(query) }.encode_to_vec();
+        if bytes.len() > MAX_REQUEST {
+            return Err(ContextError::Unavailable);
+        }
+        pipe.write_u32_le(bytes.len() as u32)
+            .await
+            .map_err(|_| ContextError::Unavailable)?;
+        pipe.write_all(&bytes)
+            .await
+            .map_err(|_| ContextError::Unavailable)?;
         let size = pipe
             .read_u32_le()
             .await
@@ -141,7 +153,7 @@ impl Endpoint {
     }
 }
 
-async fn read() -> Result<ContextResult, ContextError> {
+async fn read(query: Query) -> Result<ContextResult, ContextError> {
     let Some(window) = current_window()? else {
         return Ok(ContextResult {
             outcome: Some(Outcome::NoContext(NoContextReason::NoWindow.into())),
@@ -155,7 +167,7 @@ async fn read() -> Result<ContextResult, ContextError> {
     let request = Endpoint::new(window.hwnd)?;
     let pipe = request.create_pipe()?;
     request.post()?;
-    let result = request.receive(pipe, window.pid).await?;
+    let result = request.receive(pipe, window.pid, query).await?;
     // Fail closed if the original process died, or even briefly lost focus
     // to another Drift window, during the read.
     if !peer.alive() || current_window()? != Some(window) {
@@ -164,8 +176,8 @@ async fn read() -> Result<ContextResult, ContextError> {
     Ok(result)
 }
 
-pub async fn read_current() -> Result<ContextResult, ContextError> {
-    timeout(Duration::from_secs(2), read())
+pub async fn read_resource(query: Query) -> Result<ContextResult, ContextError> {
+    timeout(Duration::from_secs(2), read(query))
         .await
         .unwrap_or(Err(ContextError::TimedOut))
 }
@@ -173,40 +185,45 @@ pub async fn read_current() -> Result<ContextResult, ContextError> {
 #[cfg(all(test, feature = "host"))]
 #[tokio::test]
 async fn a_reply_is_bound_to_its_pipe_process_and_request() {
-    let endpoint = Endpoint::new(1).unwrap();
     let result = ContextResult {
         outcome: Some(Outcome::NoContext(NoContextReason::Settings.into())),
     };
-    let pipe = endpoint.create_pipe().unwrap();
-    assert!(endpoint.create_pipe().is_err());
-    endpoint.open_reply().unwrap().send(result.clone()).unwrap();
-    assert_eq!(
-        endpoint.receive(pipe, process::id()).await,
-        Ok(result.clone())
-    );
-
-    let endpoint = Endpoint::new(1).unwrap();
-    let pipe = endpoint.create_pipe().unwrap();
-    endpoint.open_reply().unwrap().send(result.clone()).unwrap();
-    assert_eq!(
-        endpoint.receive(pipe, 0).await,
-        Err(ContextError::AccessDenied)
-    );
-
-    let mut endpoint = Endpoint::new(1).unwrap();
-    let pipe = endpoint.create_pipe().unwrap();
-    endpoint.open_reply().unwrap().send(result).unwrap();
-    endpoint.nonce ^= 1;
-    assert_eq!(
-        endpoint.receive(pipe, process::id()).await,
-        Err(ContextError::Unavailable)
-    );
-
+    let query = Query::Tab(drift_context::v1::ReadTabContext {
+        tab: Some(drift_context::v1::TabRef {
+            window_id: "window".into(),
+            tab_id: u64::MAX,
+        }),
+    });
+    for (pid, change_nonce, expected) in [
+        (process::id(), false, Ok(result.clone())),
+        (0, false, Err(ContextError::AccessDenied)),
+        (process::id(), true, Err(ContextError::Unavailable)),
+    ] {
+        let mut endpoint = Endpoint::new(1).unwrap();
+        let pipe = endpoint.create_pipe().unwrap();
+        assert!(endpoint.create_pipe().is_err());
+        let mut reply = endpoint.open_reply(false).unwrap();
+        let sent = result.clone();
+        let request = query.clone();
+        let worker = tokio::task::spawn_blocking(move || {
+            if pid == 0 {
+                assert!(reply.read_query().is_err());
+            } else {
+                assert_eq!(reply.read_query().unwrap(), request);
+                reply.send(sent).unwrap();
+            }
+        });
+        if change_nonce {
+            endpoint.nonce ^= 1;
+        }
+        assert_eq!(endpoint.receive(pipe, pid, query.clone()).await, expected);
+        worker.await.unwrap();
+    }
     let mut endpoint = Endpoint::new(1).unwrap();
     endpoint.pid = 0;
     let _pipe = endpoint.create_pipe().unwrap();
     assert_eq!(
-        endpoint.open_reply().err().unwrap().kind(),
+        endpoint.open_reply(false).err().unwrap().kind(),
         std::io::ErrorKind::PermissionDenied
     );
 }

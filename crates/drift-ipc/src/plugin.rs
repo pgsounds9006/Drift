@@ -87,14 +87,14 @@ mod tests {
     use std::fs;
 
     #[test]
-    #[ignore = "requires DRIFT_TEST_PLUGIN pointing to a signed plugin directory"]
+    #[ignore = "requires DRIFT_TEST_MCP pointing to a signed drift-mcp.exe"]
     fn signed_distribution_authenticates_a_running_server() {
         use std::{
             io::Write,
             process::{Command, Stdio},
         };
-        let dir = std::env::var_os("DRIFT_TEST_PLUGIN").expect("DRIFT_TEST_PLUGIN");
-        let path = Path::new(&dir).join("bin").join("drift-mcp.exe");
+        let path =
+            std::path::PathBuf::from(std::env::var_os("DRIFT_TEST_MCP").expect("DRIFT_TEST_MCP"));
         let _verified = verify(&path).expect("untrusted distribution");
         let mut server = Command::new(&path)
             .stdin(Stdio::piped())

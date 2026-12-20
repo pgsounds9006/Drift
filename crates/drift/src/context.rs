@@ -1,16 +1,18 @@
-//! Take an immutable cut of the visible tab on the UI thread. Resolve folder
+//! Capture the requested view on the UI thread. Resolve folder
 //! ordinals against those exact rows off-thread, even if the tab has since moved.
 use crate::{
     explorer::Explorer,
     filesystem,
     listing::{Listing, Rows},
-    platform,
+    platform, settings,
 };
 use drift_core::v1::{
-    ContextResult, ContextSelection, ContextTarget, EntrySelection, FolderContext, ItemTarget,
-    NoContextReason, ReadCurrentContext, RecentContext, ResolvedSelection, SearchContext,
-    SelectionUnavailableReason as Reason, TabRef, WorkContext, context_result::Outcome,
-    context_selection::State, context_target::Kind, tab::Load,
+    AboutContext, ContextBinding, ContextError, ContextResult, ContextSelection, ContextTarget,
+    ContextVisit, EntrySelection, FolderContext, HistoryContext, ItemTarget, LocationsContext,
+    NoContextReason, OpenTab, OpenTabsContext, ReadCurrentContext, RecentContext,
+    ResolvedSelection, SearchContext, SelectionUnavailableReason as Reason, SettingsContext, Tab,
+    TabRef, WorkContext, context_result::Outcome, context_selection::State, context_target::Kind,
+    read_resource::Query, tab::Load,
 };
 use gpui_kit::{App, Entity, Window};
 use prost::Message;
@@ -101,6 +103,10 @@ impl Explorer {
         window_id: &str,
         _: ReadCurrentContext,
     ) -> Result<Snapshot, NoContextReason> {
+        self.tab_context(window_id, self.current_tab()?)
+    }
+
+    fn current_tab(&self) -> Result<&Tab, NoContextReason> {
         if let Some(page) = self.page {
             return Err(if matches!(page, drift_core::InternalUri::About) {
                 NoContextReason::UnsupportedView
@@ -108,8 +114,13 @@ impl Explorer {
                 NoContextReason::Settings
             });
         }
+        self.session
+            .active_tab()
+            .ok_or(NoContextReason::UnsupportedView)
+    }
+
+    fn tab_context(&self, window_id: &str, tab: &Tab) -> Result<Snapshot, NoContextReason> {
         let unsupported = NoContextReason::UnsupportedView;
-        let tab = self.session.active_tab().ok_or(unsupported)?;
         let listing = self.listings.get(&tab.id).ok_or(unsupported)?;
         let target = match (&tab.load, &listing.search) {
             (Some(Load::Recent(_)), Some(search)) if search.recent.is_some() => {
@@ -148,6 +159,165 @@ impl Explorer {
     }
 }
 
+pub(crate) enum Capture {
+    Detail(Snapshot),
+    Ready(Outcome),
+}
+
+pub(crate) fn finish(capture: Result<Capture, NoContextReason>) -> ContextResult {
+    match capture {
+        Ok(Capture::Ready(outcome)) => ContextResult {
+            outcome: Some(outcome),
+        },
+        Ok(Capture::Detail(snapshot)) => resolve(Ok(snapshot)),
+        Err(reason) => resolve(Err(reason)),
+    }
+}
+
+impl Explorer {
+    pub(crate) fn capture(
+        &self,
+        window_id: &str,
+        query: Option<Query>,
+    ) -> Result<Capture, NoContextReason> {
+        let outcome = match query {
+            // 0.3 always requested the full active tab.
+            None => {
+                return self
+                    .current_context(window_id, ReadCurrentContext {})
+                    .map(Capture::Detail);
+            }
+            Some(Query::Current(_)) => Outcome::Current(drift_core::v1::CurrentView {
+                tab: Some(TabRef {
+                    window_id: window_id.into(),
+                    tab_id: self
+                        .session
+                        .active_tab()
+                        .ok_or(NoContextReason::UnsupportedView)?
+                        .id,
+                }),
+                page: self.page.map(|p| p.as_str().to_owned()),
+            }),
+            Some(Query::Tabs(_)) => Outcome::Tabs(OpenTabsContext {
+                window_id: window_id.into(),
+                active_tab_id: self.session.active_tab_id,
+                tabs: self
+                    .session
+                    .tabs
+                    .iter()
+                    .map(|tab| OpenTab {
+                        tab_id: tab.id,
+                        title: self.context_title(tab),
+                        dormant: matches!(tab.load, Some(Load::Dormant(_))),
+                    })
+                    .collect(),
+            }),
+            Some(Query::Tab(request)) => {
+                let Some(id) = request.tab.filter(|id| id.window_id == window_id) else {
+                    return Ok(Capture::Ready(Outcome::Error(
+                        ContextError::WindowNotFound.into(),
+                    )));
+                };
+                let Some(tab) = self.session.tabs.iter().find(|t| t.id == id.tab_id) else {
+                    return Ok(Capture::Ready(Outcome::Error(
+                        ContextError::TabNotFound.into(),
+                    )));
+                };
+                return self.tab_context(window_id, tab).map(Capture::Detail);
+            }
+            Some(Query::Locations(_)) => Outcome::Locations(LocationsContext {
+                folders: self
+                    .tree
+                    .shortcut_state()
+                    .visible()
+                    .filter_map(|s| s.folder.clone())
+                    .collect(),
+            }),
+            Some(Query::History(_)) => match self.recent.visits() {
+                None => Outcome::Error(ContextError::Unavailable.into()),
+                Some(visits) => Outcome::History(HistoryContext {
+                    visits: visits
+                        .iter()
+                        .map(|v| ContextVisit {
+                            path: v.path.clone(),
+                            visited_at_ms: v.started_at / 1_000_000,
+                        })
+                        .collect(),
+                }),
+            },
+            Some(Query::Settings(_)) => Outcome::Settings(self.context_settings()),
+            Some(Query::About(_)) => Outcome::About(AboutContext {
+                version: env!("CARGO_PKG_VERSION").into(),
+            }),
+        };
+        Ok(Capture::Ready(outcome))
+    }
+
+    fn context_title(&self, tab: &Tab) -> String {
+        use crate::localization::text;
+        match tab.load {
+            Some(Load::Recent(_)) => self.locale.text(text::SETTINGS_HISTORY).to_owned(),
+            Some(Load::Search(_)) => self
+                .listings
+                .get(&tab.id)
+                .and_then(|l| l.search.as_ref())
+                .map(|s| s.context_query())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| self.locale.text(text::SEARCH_GLOBAL).into()),
+            _ => tab
+                .location()
+                .and_then(filesystem::path)
+                .map(|p| platform::folder_name(&p).to_string_lossy().into_owned())
+                .unwrap_or_default(),
+        }
+    }
+
+    fn context_settings(&self) -> SettingsContext {
+        let prefs = &self.settings.values;
+        let name = |s: &str, prefix: &str| s.trim_start_matches(prefix).to_ascii_lowercase();
+        let columns = prefs.file_columns.unwrap_or_default();
+        let design = prefs.design.unwrap_or_default();
+        SettingsContext {
+            language: self.locale.tag().into(),
+            follows_system_language: prefs.ui_language.is_empty(),
+            folders_first: prefs.folders_first,
+            show_tree_paths: !prefs.hide_tree_paths,
+            pin_in_system_favorites: prefs.pin_in_system_favorites,
+            update_source_configured: prefs.update_source.is_some(),
+            quick_launch: name(self.settings.quick.state().as_str_name(), "STATE_"),
+            launch_shortcut: name(self.settings.launch.state().as_str_name(), "STATE_"),
+            color_mode: name(prefs.color_mode().as_str_name(), "COLOR_MODE_"),
+            ui_scale: prefs.ui_scale.unwrap_or(100),
+            accent_color: prefs.accent_color,
+            tab_backdrop: name(prefs.tab_backdrop().as_str_name(), "TAB_BACKDROP_"),
+            acrylic_strength: prefs.acrylic_strength.unwrap_or(settings::DEFAULT_STRENGTH),
+            always_show_tab_numbers: prefs.always_show_tab_numbers,
+            always_show_close_buttons: prefs.always_show_close_buttons,
+            show_modified: !columns.hide_modified,
+            show_size: !columns.hide_size,
+            design: settings::design::SECTIONS
+                .iter()
+                .flat_map(|(_, specs)| *specs)
+                .map(|s| (s.key.to_owned(), s.value(&design)))
+                .collect(),
+            bindings: self
+                .settings
+                .keyboard
+                .map
+                .bindings
+                .iter()
+                .map(|binding| ContextBinding {
+                    command: match binding.tab_index {
+                        Some(i) => format!("tab_{}", i + 1),
+                        None => name(binding.command().as_str_name(), "COMMAND_"),
+                    },
+                    chord: binding.chord(),
+                })
+                .collect(),
+        }
+    }
+}
+
 pub(crate) fn resolve(snapshot: Result<Snapshot, NoContextReason>) -> ContextResult {
     let outcome = match snapshot {
         Err(reason) => Outcome::NoContext(reason.into()),
@@ -183,7 +353,7 @@ pub(crate) fn listen(root: &Entity<Root>, window: &Window, cx: &mut App) {
     let root = root.downgrade();
     cx.spawn(async move |cx| {
         while let Ok(request) = requests.recv().await {
-            let Ok(pipe) = cx
+            let Ok((query, pipe)) = cx
                 .background_executor()
                 .spawn(async move { request.connect() })
                 .await
@@ -195,13 +365,13 @@ pub(crate) fn listen(root: &Entity<Root>, window: &Window, cx: &mut App) {
                 let root = root
                     .context_source(_cx)
                     .ok_or(NoContextReason::UnsupportedView)?;
-                root.current_context(&window_id, ReadCurrentContext {})
+                root.capture(&window_id, query)
             }) else {
                 break;
             };
             cx.background_executor()
                 .spawn(async move {
-                    let _ = pipe.send(resolve(snapshot));
+                    let _ = pipe.send(finish(snapshot));
                 })
                 .await;
         }

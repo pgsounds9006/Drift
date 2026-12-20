@@ -20,6 +20,7 @@ pub(crate) enum Unit {
 
 #[derive(Clone, Copy)]
 pub(crate) struct OptionSpec {
+    pub key: &'static str,
     pub label: Message,
     pub unit: Unit,
     pub min: u32,
@@ -67,6 +68,7 @@ impl OptionSpec {
 macro_rules! metric {
     ($name:ident, $field:ident, $label:ident, $unit:ident, $min:literal..=$max:literal, step $step:literal, default $default:literal) => {
         pub(crate) const $name: OptionSpec = OptionSpec {
+            key: stringify!($field),
             label: text::$label,
             unit: Unit::$unit,
             default: $default,
@@ -82,6 +84,7 @@ macro_rules! metric {
 macro_rules! toggle {
     ($name:ident, $field:ident, $label:ident, $default:literal) => {
         pub(crate) const $name: OptionSpec = OptionSpec {
+            key: stringify!($field),
             label: text::$label,
             unit: Unit::Toggle,
             default: $default as u32,

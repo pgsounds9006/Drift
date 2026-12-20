@@ -3,9 +3,27 @@ package drift.v1;
 
 import "drift/v1/item.proto";
 
-// External v1 exposes only drift://current. No caller-supplied path, tab
-// or action. Product release versions are independent of this contract.
+// Keep the original current-context message name for installed 0.3 servers.
 message ReadCurrentContext {}
+message ReadOpenTabs {}
+message ReadSettings {}
+message ReadLocations {}
+message ReadHistory {}
+message ReadAbout {}
+
+// One bounded, authenticated request per pipe. Only the tab lookup takes
+// an argument, scoped to the original window. No path, URL or action input.
+message ReadResource {
+  oneof query {
+    ReadCurrentContext current = 1;
+    ReadOpenTabs tabs = 2;
+    ReadTabContext tab = 3;
+    ReadSettings settings = 4;
+    ReadLocations locations = 5;
+    ReadHistory history = 6;
+    ReadAbout about = 7;
+  }
+}
 
 // A single response to the outstanding read. Reject missing/mismatched IDs
 // and missing outcomes. Keep wire-incompatible changes in a new package.
@@ -14,7 +32,7 @@ message CurrentContextReply {
   ContextResult result = 2;
 }
 
-// Internal lookup only. Never activate a window or a dormant tab to read it.
+// Never activate a window or a dormant tab to read it.
 message ReadTabContext {
   TabRef tab = 1;
 }
@@ -29,7 +47,76 @@ message ContextResult {
     WorkContext context = 1;
     NoContextReason no_context = 2;
     ContextError error = 3;
+    OpenTabsContext tabs = 4;
+    SettingsContext settings = 5;
+    LocationsContext locations = 6;
+    HistoryContext history = 7;
+    AboutContext about = 8;
+    CurrentView current = 9;
   }
+}
+
+message CurrentView {
+  TabRef tab = 1;
+  optional string page = 2; // Internal page covering the active tab, if any.
+}
+
+message OpenTabsContext {
+  string window_id = 1;
+  uint64 active_tab_id = 2;
+  repeated OpenTab tabs = 3; // Display order, including dormant tabs and duplicates.
+}
+
+message OpenTab {
+  uint64 tab_id = 1;
+  string title = 2; // Display label only. Resolve details via the stable ID.
+  bool dormant = 3;
+}
+
+// Explicit public projection. Never serialize config.toml, update URLs,
+// folder overrides, import decisions or the path to the user's profile.
+message SettingsContext {
+  string language = 1;
+  bool follows_system_language = 2;
+  bool folders_first = 3;
+  bool show_tree_paths = 4;
+  bool pin_in_system_favorites = 5;
+  bool update_source_configured = 6;
+  string quick_launch = 7;
+  string launch_shortcut = 8;
+  string color_mode = 9;
+  uint32 ui_scale = 10;
+  optional uint32 accent_color = 11;
+  string tab_backdrop = 12;
+  uint32 acrylic_strength = 13;
+  bool always_show_tab_numbers = 14;
+  bool always_show_close_buttons = 15;
+  repeated ContextBinding bindings = 16;
+  map<string, uint32> design = 17;
+  bool show_modified = 18;
+  bool show_size = 19;
+}
+
+message ContextBinding {
+  string command = 1;
+  string chord = 2;
+}
+
+message LocationsContext {
+  repeated PathValue folders = 1; // Visible user shortcuts in sidebar order.
+}
+
+message HistoryContext {
+  repeated ContextVisit visits = 1; // Newest first.
+}
+
+message ContextVisit {
+  PathValue path = 1;
+  int64 visited_at_ms = 2; // Unix milliseconds.
+}
+
+message AboutContext {
+  string version = 1;
 }
 
 // Both fields come from one committed view of the same tab.

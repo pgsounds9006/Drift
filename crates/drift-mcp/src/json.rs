@@ -1,12 +1,13 @@
 //! Explicit public projection. Internal revisions and future protobuf fields
 //! do not automatically become part of the resource.
+use crate::{APPEARANCE, SETTINGS, SHORTCUTS, TAB_SETTINGS, TABS, tab_id};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use drift_context::v1::{
     ContextError, ContextResult, ItemKind, ItemTarget, NoContextReason, PathValue,
     SelectionUnavailableReason as Reason, context_result::Outcome, context_selection::State,
     context_target::Kind, path_value::Representation,
 };
-use prost::Name;
+use drift_context::v1::{SettingsContext, read_resource::Query};
 use serde_json::{Value, json};
 
 fn path(path: Option<PathValue>) -> Option<Value> {
@@ -63,40 +64,150 @@ fn selection(state: State) -> Option<Value> {
     }
 }
 
-pub(super) fn context(result: ContextResult) -> Result<Value, ContextError> {
+fn settings(uri: &str, s: SettingsContext) -> Option<Value> {
+    let mut sections = serde_json::Map::new();
+    if uri == SETTINGS {
+        sections.insert("general".into(), json!({
+            "language": s.language, "followsSystemLanguage": s.follows_system_language,
+            "foldersFirst": s.folders_first, "showTreePaths": s.show_tree_paths,
+            "pinInSystemFavorites": s.pin_in_system_favorites, "updateSourceConfigured": s.update_source_configured,
+            "quickLaunch": s.quick_launch, "launchShortcut": s.launch_shortcut,
+            "showModified": s.show_modified, "showSize": s.show_size,
+        }));
+    }
+    if matches!(uri, SETTINGS | APPEARANCE) {
+        sections.insert(
+            "appearance".into(),
+            json!({
+                "colorMode": s.color_mode, "uiScale": s.ui_scale, "tabBackdrop": s.tab_backdrop,
+                "acrylicStrength": s.acrylic_strength, "design": s.design,
+                "accentColor": s.accent_color.map(|c| format!("#{c:06X}")),
+            }),
+        );
+    }
+    if matches!(uri, SETTINGS | TAB_SETTINGS) {
+        sections.insert(
+            "tabs".into(),
+            json!({
+                "alwaysShowNumbers": s.always_show_tab_numbers,
+                "alwaysShowCloseButtons": s.always_show_close_buttons,
+            }),
+        );
+    }
+    if matches!(uri, SETTINGS | SHORTCUTS) {
+        let mut keys = std::collections::BTreeMap::<_, Vec<_>>::new();
+        for binding in s.bindings {
+            keys.entry(binding.command).or_default().push(binding.chord);
+        }
+        sections.insert("shortcuts".into(), json!(keys));
+    }
+    (!sections.is_empty()).then_some(Value::Object(sections))
+}
+
+fn pointer(window: &str, id: u64) -> Result<Value, ContextError> {
+    let key = tab_id(window, id);
+    let uri = format!("{TABS}/{key}");
+    if !crate::valid_window(window) || id == 0 {
+        return Err(ContextError::Unavailable);
+    }
+    Ok(json!({"tabId": key, "uri": uri}))
+}
+
+// The resource layout has its own version. IPC v1 remains readable by older servers.
+const SCHEMA: u32 = 2;
+
+pub(super) fn project(
+    uri: &str,
+    query: Query,
+    result: ContextResult,
+) -> Result<Value, ContextError> {
     let invalid = ContextError::Unavailable;
-    let version: u32 = ContextResult::PACKAGE
-        .strip_prefix("drift.v")
-        .and_then(|v| v.parse().ok())
-        .ok_or(invalid)?;
-    match result.outcome.ok_or(invalid)? {
-        Outcome::Error(reason) => Err(ContextError::try_from(reason).unwrap_or(invalid)),
-        Outcome::NoContext(code) => {
+    let mut value = match (query, result.outcome.ok_or(invalid)?) {
+        (_, Outcome::Error(reason)) => {
+            return Err(ContextError::try_from(reason).unwrap_or(invalid));
+        }
+        (_, Outcome::NoContext(code)) => {
             let reason = match NoContextReason::try_from(code).map_err(|_| invalid)? {
                 NoContextReason::NoWindow => "no_window",
                 NoContextReason::Settings => "settings",
                 NoContextReason::UnsupportedView => "unsupported_view",
                 NoContextReason::Unspecified => return Err(invalid),
             };
-            Ok(json!({ "schemaVersion": version, "status": "no_context", "reason": reason }))
+            return Ok(
+                json!({ "schemaVersion": SCHEMA, "status": "no_context", "reason": reason }),
+            );
         }
-        Outcome::Context(context) => {
+        (Query::Current(_), Outcome::Current(view)) => {
+            let tab = view.tab.ok_or(invalid)?;
+            let mut link = pointer(&tab.window_id, tab.tab_id)?;
+            link["windowId"] = json!(tab.window_id);
+            if let Some(page) = view.page {
+                if !matches!(
+                    page.as_str(),
+                    SETTINGS | APPEARANCE | TAB_SETTINGS | SHORTCUTS | crate::ABOUT
+                ) {
+                    return Err(invalid);
+                }
+                link["page"] = json!(page);
+            }
+            link
+        }
+        (Query::Tabs(_), Outcome::Tabs(list)) => {
+            let mut seen = std::collections::HashSet::new();
+            let mut tabs = Vec::with_capacity(list.tabs.len());
+            for tab in list.tabs {
+                if !seen.insert(tab.tab_id) {
+                    return Err(invalid);
+                }
+                let mut link = pointer(&list.window_id, tab.tab_id)?;
+                link["title"] = json!(tab.title);
+                link["dormant"] = json!(tab.dormant);
+                tabs.push(link);
+            }
+            if !seen.contains(&list.active_tab_id) {
+                return Err(invalid);
+            }
+            json!({"windowId": list.window_id, "activeTabId": tab_id(&list.window_id,list.active_tab_id),
+                   "tabs": tabs})
+        }
+        (Query::Tab(read), Outcome::Context(context)) => {
             let tab = context
                 .tab
-                .filter(|t| !t.window_id.is_empty() && t.tab_id != 0)
+                .filter(|t| Some(t) == read.tab.as_ref())
                 .ok_or(invalid)?;
             let kind = context.target.and_then(|t| t.kind).ok_or(invalid)?;
             let state = context.selection.and_then(|s| s.state).ok_or(invalid)?;
-            Ok(json!({
-                "schemaVersion": version,
-                "status": "ok",
-                "windowId": tab.window_id,
-                "tabId": tab.tab_id.to_string(),
+            json!({
+                "windowId": tab.window_id, "tabId": tab_id(&tab.window_id, tab.tab_id),
                 "target": target(kind).ok_or(invalid)?,
                 "selection": selection(state).ok_or(invalid)?,
-            }))
+            })
         }
-    }
+        (Query::Settings(_), Outcome::Settings(s)) => settings(uri, s).ok_or(invalid)?,
+        (Query::Locations(_), Outcome::Locations(l)) => {
+            let folders = l
+                .folders
+                .into_iter()
+                .map(|p| path(Some(p)))
+                .collect::<Option<Vec<_>>>()
+                .ok_or(invalid)?;
+            json!({"folders": folders})
+        }
+        (Query::History(_), Outcome::History(h)) => {
+            let mut visits = Vec::with_capacity(h.visits.len());
+            for visit in h.visits {
+                visits.push(json!({"path":path(visit.path).ok_or(invalid)?, "visitedAtMs":visit.visited_at_ms}));
+            }
+            json!({"visits": visits})
+        }
+        (Query::About(_), Outcome::About(a)) => {
+            json!({"version":a.version, "mcpVersion":env!("CARGO_PKG_VERSION")})
+        }
+        _ => return Err(invalid),
+    };
+    value["schemaVersion"] = json!(SCHEMA);
+    value["status"] = json!("ok");
+    Ok(value)
 }
 
 #[cfg(test)]
@@ -105,6 +216,84 @@ mod tests {
     use drift_context::v1::{
         ContextSelection, ContextTarget, RecentContext, ResolvedSelection, TabRef, WorkContext,
     };
+
+    #[test]
+    fn current_and_tab_list_link_to_the_same_detail_without_disclosing_selection() {
+        use drift_context::v1::{OpenTab, OpenTabsContext};
+        let window = "0123456789abcdef0123456789abcdef".to_string();
+        let tab = TabRef {
+            window_id: window.clone(),
+            tab_id: u64::MAX,
+        };
+        let link = super::project(
+            crate::CURRENT,
+            Query::Current(Default::default()),
+            ContextResult {
+                outcome: Some(Outcome::Current(drift_context::v1::CurrentView {
+                    tab: Some(tab.clone()),
+                    page: None,
+                })),
+            },
+        )
+        .unwrap();
+        let index = super::project(
+            TABS,
+            Query::Tabs(Default::default()),
+            ContextResult {
+                outcome: Some(Outcome::Tabs(OpenTabsContext {
+                    window_id: window,
+                    active_tab_id: tab.tab_id,
+                    tabs: vec![OpenTab {
+                        tab_id: tab.tab_id,
+                        title: "docs".into(),
+                        dormant: false,
+                    }],
+                })),
+            },
+        )
+        .unwrap();
+        assert_eq!(link["tabId"], index["activeTabId"]);
+        assert_eq!(link["uri"], index["tabs"][0]["uri"]);
+        assert!(link.get("selection").is_none() && link.get("target").is_none());
+        let uri = link["uri"].as_str().unwrap();
+        let lookup = crate::query(uri).unwrap();
+        assert_eq!(lookup, Query::Tab(crate::ReadTabContext { tab: Some(tab) }));
+        assert_eq!(
+            super::project(
+                uri,
+                lookup,
+                ContextResult {
+                    outcome: Some(Outcome::History(Default::default()))
+                }
+            ),
+            Err(ContextError::Unavailable)
+        );
+        for suffix in ["?query=x", "/other", "#fragment", "0"] {
+            assert!(crate::query(&format!("{uri}{suffix}")).is_none());
+        }
+    }
+
+    #[test]
+    fn reading_one_settings_section_excludes_other_fields() {
+        let result = ContextResult {
+            outcome: Some(Outcome::Settings(SettingsContext {
+                ui_scale: 125,
+                always_show_tab_numbers: true,
+                ..Default::default()
+            })),
+        };
+        let value = super::project(
+            APPEARANCE,
+            crate::query(APPEARANCE).unwrap(),
+            result.clone(),
+        )
+        .unwrap();
+        assert_eq!(value["appearance"]["uiScale"], 125);
+        assert!(value.get("tabs").is_none() && value.get("general").is_none());
+        let all = super::project(SETTINGS, crate::query(SETTINGS).unwrap(), result).unwrap();
+        assert_eq!(value["appearance"], all["appearance"]);
+        assert_eq!(all["tabs"]["alwaysShowNumbers"], true);
+    }
 
     fn project(state: State) -> Result<Value, ContextError> {
         let work = WorkContext {
@@ -118,9 +307,16 @@ mod tests {
             selection: Some(ContextSelection { state: Some(state) }),
             revision: Some(987),
         };
-        context(ContextResult {
-            outcome: Some(Outcome::Context(work)),
-        })
+        let query = Query::Tab(crate::ReadTabContext {
+            tab: work.tab.clone(),
+        });
+        super::project(
+            "",
+            query,
+            ContextResult {
+                outcome: Some(Outcome::Context(work)),
+            },
+        )
     }
 
     #[test]
@@ -134,10 +330,10 @@ mod tests {
         assert_eq!(
             value,
             json!({
-                "schemaVersion": 1,
+                "schemaVersion": 2,
                 "status": "ok",
                 "windowId": "w",
-                "tabId": "18446744073709551615",
+                "tabId": "w-18446744073709551615",
                 "target": { "kind": "recent", "filter": null },
                 "selection": {
                     "status": "resolved",
@@ -164,7 +360,11 @@ mod tests {
             Err(ContextError::Unavailable)
         );
         assert_eq!(
-            context(ContextResult::default()),
+            super::project(
+                TABS,
+                Query::Tabs(Default::default()),
+                ContextResult::default()
+            ),
             Err(ContextError::Unavailable)
         );
     }

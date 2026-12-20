@@ -123,34 +123,14 @@ jobs:
           & "$env:RUNNER_TEMP/inno/tools/ISCC.exe" /Q "/DVersion=$version" "/DStage=$stage" "/DBin=$env:BIN" packaging/windows/Drift.iss
           & "$env:BIN/drift-update.exe" prepare $stage $version
 
-      - name: Prepare plugin and marketplace
+      - name: Prepare standalone MCP server
         if: inputs.version != '' && inputs.product == 'MCP'
         run: |
-          $market = "$env:STAGE/marketplace"
-          $plugin = "$market/plugins/drift"
-          $source = 'plugins/drift'
-          $manifest = Get-Content "$source/plugin.json" -Raw | ConvertFrom-Json
           $exe = Get-Item "$env:BIN/drift-mcp.exe"
-          if ($manifest.name -cne 'drift' -or $manifest.version -cne $env:VERSION -or $exe.VersionInfo.ProductVersion -cne $env:VERSION) {
-              throw 'Plugin version mismatch.'
+          if ($exe.VersionInfo.ProductName -cne 'Drift MCP' -or $exe.VersionInfo.ProductVersion -cne $env:VERSION) {
+              throw 'MCP server version mismatch.'
           }
-          foreach ($file in '.agents/plugins/marketplace.json','.claude-plugin/marketplace.json','.gitattributes') {
-              New-Item -ItemType Directory -Force -Path (Split-Path "$market/$file") | Out-Null
-              Copy-Item -LiteralPath "plugins/marketplace/$file" -Destination "$market/$file"
-          }
-          New-Item -ItemType Directory -Path "$plugin/bin","$plugin/skills/current","$plugin/.claude-plugin","$plugin/.codex-plugin" | Out-Null
-          Copy-Item -LiteralPath "$source/plugin.json","$source/mcp.json",'LICENSE' -Destination $plugin
-          Copy-Item -LiteralPath "$source/skills/current/SKILL.md" -Destination "$plugin/skills/current"
-          Copy-Item -LiteralPath $exe.FullName -Destination "$plugin/bin"
-          $mcp = Get-Content "$plugin/mcp.json" -Raw | ConvertFrom-Json
-          if ($mcp.mcpServers.drift.command -cne './bin/drift-mcp.exe') { throw 'Unexpected server command.' }
-          $compat = $manifest | Select-Object name,version,description,author
-          $compat | ConvertTo-Json -Depth 10 | Set-Content "$plugin/.claude-plugin/plugin.json"
-          $mcp.mcpServers.drift.command = '${CLAUDE_PLUGIN_ROOT}/bin/drift-mcp.exe'
-          @{ mcpServers = $mcp.mcpServers } | ConvertTo-Json -Depth 10 | Set-Content "$plugin/.mcp.json"
-          $mcp.mcpServers.drift.command = '${PLUGIN_ROOT}/bin/drift-mcp.exe'
-          $compat | Add-Member -NotePropertyMembers @{ skills = './skills/'; interface = $manifest.extensions.'com.openai'.interface; mcpServers = $mcp.mcpServers }
-          $compat | ConvertTo-Json -Depth 10 | Set-Content "$plugin/.codex-plugin/plugin.json"
+          Copy-Item -LiteralPath $exe.FullName,'LICENSE' -Destination $env:STAGE
 
       - name: Sign the selected product
         if: inputs.version != ''
@@ -172,7 +152,7 @@ jobs:
                   $output = "$env:STAGE/signature.bin"
               } else {
                   $pins = Get-Content crates/drift-ipc/plugin-signers.txt
-                  $exe = "$env:STAGE/marketplace/plugins/drift/bin/drift-mcp.exe"
+                  $exe = "$env:STAGE/drift-mcp.exe"
                   $hash = [Convert]::FromHexString((Get-FileHash $exe).Hash)
                   $message = [byte[]]([Text.Encoding]::ASCII.GetBytes('Drift.Plugin.Windows.x64.v1') + 0 + $hash)
                   $output = "$exe.sig"
@@ -192,11 +172,8 @@ jobs:
           if ($env:PRODUCT -ceq 'Drift') {
               & "$env:BIN/drift-update.exe" seal $env:STAGE $env:VERSION "$env:STAGE/update.pub"
           } else {
-              $market = "$env:STAGE/marketplace"
-              $env:DRIFT_TEST_PLUGIN = "$market/plugins/drift"
+              $env:DRIFT_TEST_MCP = "$env:STAGE/drift-mcp.exe"
               cargo test --locked -p drift-ipc --features host signed_distribution -- --ignored
-              [IO.Compression.ZipFile]::CreateFromDirectory($env:DRIFT_TEST_PLUGIN, "$env:STAGE/drift-$env:VERSION-windows-x64.zip")
-              [IO.Compression.ZipFile]::CreateFromDirectory($market, "$env:STAGE/drift-marketplace-$env:VERSION-windows-x64.zip")
           }
 
       - name: Publish the confirmed version
@@ -211,7 +188,7 @@ jobs:
               $assets = @("$env:STAGE/DriftSetup.exe", "$env:STAGE/latest.pb")
               $latest = '--latest'
           } else {
-              $assets = @("$env:STAGE/drift-$env:VERSION-windows-x64.zip", "$env:STAGE/drift-marketplace-$env:VERSION-windows-x64.zip")
+              $assets = @("$env:STAGE/drift-mcp.exe", "$env:STAGE/drift-mcp.exe.sig", "$env:STAGE/LICENSE")
               $latest = '--latest=false'
           }
           $notes = @('SHA-256')

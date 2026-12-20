@@ -10,13 +10,13 @@ pub use peer::process_image;
 #[cfg(feature = "client")]
 mod client;
 #[cfg(feature = "client")]
-pub use client::read_current;
+pub use client::read_resource;
 #[cfg(feature = "host")]
 mod host;
 #[cfg(feature = "host")]
 pub use host::{Request, listen};
 
-use drift_context::v1::{CurrentContextReply, ReadCurrentContext};
+use drift_context::v1::CurrentContextReply;
 use prost::Name;
 use windows::{
     Win32::UI::WindowsAndMessaging::RegisterWindowMessageW,
@@ -26,11 +26,12 @@ use windows::{
 // Separate rendezvous from legacy same-directory bridges, even in debug builds.
 const ACTIVATED: PCWSTR = w!("Drift.CurrentContextReply.Activated.v1");
 const MAX_REPLY: usize = 2 * 1024 * 1024;
+const MAX_REQUEST: usize = 256;
 
-fn message() -> Option<u32> {
+fn message<T: Name>() -> Option<u32> {
     let name = HSTRING::from(format!(
         "{}:{}",
-        ReadCurrentContext::full_name(),
+        T::full_name(),
         CurrentContextReply::full_name()
     ));
     // SAFETY: name remains live for the call.

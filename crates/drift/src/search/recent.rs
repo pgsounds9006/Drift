@@ -73,6 +73,10 @@ impl Change {
 }
 
 impl Recent {
+    pub(crate) fn visits(&self) -> Option<&[FolderVisit]> {
+        (!self.failed).then_some(&self.data.visits)
+    }
+
     pub(crate) fn has_entries(&self) -> bool {
         !self.data.visits.is_empty()
     }

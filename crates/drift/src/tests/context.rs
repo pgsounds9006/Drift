@@ -5,6 +5,121 @@ use drift_core::v1::{
     WorkContext, context_result::Outcome, context_selection::State, context_target::Kind,
 };
 
+use drift_core::v1::{MoveTab, ReadTabContext, event::Action, read_resource::Query};
+
+fn resource(view: &Explorer, query: Query) -> Outcome {
+    crate::context::finish(view.capture("first", Some(query)))
+        .outcome
+        .unwrap()
+}
+
+#[gpui_kit::test]
+fn resource_links_survive_reordering_but_never_follow_another_tab(cx: &mut TestAppContext) {
+    let app = open(cx, &[LOCAL, LOCAL]);
+    scan(&app, vec![entry(1, "a.txt")]);
+    scan(&app, vec![entry(1, "a.txt")]);
+    cx.run_until_parked();
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view.update(cx, |v, cx| {
+            let Outcome::Current(current) = resource(v, Query::Current(Default::default())) else {
+                panic!()
+            };
+            let id = current.tab.unwrap();
+            v.listings
+                .get_mut(&id.tab_id)
+                .unwrap()
+                .select(1, false, false);
+            let other = v
+                .session
+                .tabs
+                .iter()
+                .find(|t| t.id != id.tab_id)
+                .unwrap()
+                .id;
+            let gap = if v.session.tabs[0].id == id.tab_id {
+                2
+            } else {
+                0
+            };
+            v.dispatch(
+                Action::MoveTab(MoveTab {
+                    tab_id: id.tab_id,
+                    gap,
+                }),
+                w,
+                cx,
+            );
+            let Outcome::Tabs(tabs) = resource(v, Query::Tabs(Default::default())) else {
+                panic!()
+            };
+            assert_eq!(tabs.active_tab_id, id.tab_id);
+            assert_eq!(tabs.tabs[usize::from(gap == 2)].tab_id, id.tab_id);
+            v.dispatch(Action::ActivateTab(other), w, cx);
+            let lookup = |tab| Query::Tab(ReadTabContext { tab: Some(tab) });
+            let Outcome::Context(snapshot) = resource(v, lookup(id.clone())) else {
+                panic!()
+            };
+            assert!(matches!(selection(snapshot), State::Resolved(s) if s.items.len() == 1));
+            assert_eq!(v.session.active_tab_id, other);
+            let mut stale = id.clone();
+            stale.window_id = "another".into();
+            assert_eq!(
+                resource(v, lookup(stale)),
+                Outcome::Error(drift_core::v1::ContextError::WindowNotFound.into())
+            );
+            v.dispatch(Action::CloseTab(id.tab_id), w, cx);
+            assert_eq!(
+                resource(v, lookup(id)),
+                Outcome::Error(drift_core::v1::ContextError::TabNotFound.into())
+            );
+        });
+    })
+    .unwrap();
+    assert!(app.requests.is_empty() && app.searches.is_empty() && app.opened.is_empty());
+}
+
+#[gpui_kit::test]
+fn locations_history_and_settings_are_distinct_memory_snapshots(cx: &mut TestAppContext) {
+    let app = open(cx, &[LOCAL]);
+    scan(&app, vec![]);
+    cx.run_until_parked();
+    cx.update(|cx| {
+        app.view.update(cx, |v, cx| {
+            let pin = std::path::Path::new(r"D:\SavedOnly");
+            v.put_shortcut(pin, 0, cx);
+            v.settings.values.ui_scale = Some(125);
+            v.settings.values.update_source = Some(r"\\hidden-host\updates".into());
+            let Outcome::Locations(saved) = resource(v, Query::Locations(Default::default()))
+            else {
+                panic!()
+            };
+            assert_eq!(saved.folders[0], crate::platform::encode(pin.as_os_str()));
+            let Outcome::History(history) = resource(v, Query::History(Default::default())) else {
+                panic!()
+            };
+            assert_eq!(history.visits.len(), 1);
+            assert_eq!(
+                history.visits[0].path,
+                Some(crate::platform::encode(LOCAL.as_ref()))
+            );
+            let Outcome::Settings(settings) = resource(v, Query::Settings(Default::default()))
+            else {
+                panic!()
+            };
+            assert_eq!(settings.ui_scale, 125);
+            assert!(settings.update_source_configured);
+            assert!(!format!("{settings:?}").contains("hidden-host"));
+            assert!(
+                settings
+                    .bindings
+                    .iter()
+                    .any(|b| b.command == "copy" && b.chord.eq_ignore_ascii_case("ctrl+c"))
+            );
+        })
+    });
+    assert!(app.requests.is_empty() && app.searches.is_empty() && app.opened.is_empty());
+}
+
 fn read(view: &Explorer) -> WorkContext {
     let result = resolve(view.current_context("first", ReadCurrentContext {}));
     let Some(Outcome::Context(context)) = result.outcome else {
@@ -42,6 +157,11 @@ fn capture_is_atomic_and_revision_ignores_sort_and_settings(cx: &mut TestAppCont
         assert_eq!(read(app.view.read(cx)).revision, revision);
         window.press("ctrl-,", cx);
         let view = app.view.read(cx);
+        let Outcome::Current(current) = resource(view, Query::Current(Default::default())) else {
+            panic!()
+        };
+        assert_eq!(current.tab.unwrap().tab_id, view.session.active_tab_id);
+        assert_eq!(current.page.as_deref(), Some("drift://settings"));
         assert_eq!(
             resolve(view.current_context("first", ReadCurrentContext {})).outcome,
             Some(Outcome::NoContext(NoContextReason::Settings.into()))

@@ -99,6 +99,25 @@ fn restart_keeps_duplicates_order_and_search_origin_without_scanning_inactive_ta
         let v = next.view.read(cx);
         assert_eq!(v.session.tabs.len(), 4);
         assert_eq!(v.session.active_tab_id, v.session.tabs[1].id);
+        let dormant = &v.session.tabs[2];
+        assert!(matches!(dormant.load, Some(Load::Dormant(_))));
+        let read = drift_core::v1::read_resource::Query::Tab(drift_core::v1::ReadTabContext {
+            tab: Some(drift_core::v1::TabRef {
+                window_id: "restored".into(),
+                tab_id: dormant.id,
+            }),
+        });
+        let result = crate::context::finish(v.capture("restored", Some(read)));
+        let Some(drift_core::v1::context_result::Outcome::Context(snapshot)) = result.outcome
+        else {
+            panic!()
+        };
+        assert_eq!(snapshot.tab.unwrap().tab_id, dormant.id);
+        assert!(matches!(
+            snapshot.selection.unwrap().state,
+            Some(drift_core::v1::context_selection::State::Unavailable(_))
+        ));
+        assert_eq!(v.session.active_tab_id, v.session.tabs[1].id);
         assert_eq!(
             v.active()
                 .field
