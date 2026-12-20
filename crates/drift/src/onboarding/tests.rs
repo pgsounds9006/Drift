@@ -583,6 +583,9 @@ fn settings_import_keeps_existing_but_filters_fixed_and_duplicate_paths(cx: &mut
         w.render_frame(cx);
         assert!(!live.read(cx).settings.values.pin_in_system_favorites);
         w.click("pin-in-explorer", cx);
+        // Flush the real writer before the GPUI test scheduler polls the picker.
+        // Reload also checks that the import starts from the persisted choice.
+        live.update(cx, |view, cx| view.reload_config(w, cx));
         w.render_frame(cx);
         assert!(live.read(cx).settings.values.pin_in_system_favorites);
         w.click("import-favorites", cx);
