@@ -1,5 +1,5 @@
 name: Release
-run-name: Release ${{ inputs.product }} v${{ inputs.version }}
+run-name: ${{ inputs.version && format('Release {0} v{1}', inputs.product, inputs.version) || format('Build {0} (no publish)', inputs.product) }}
 
 on:
   workflow_dispatch:
@@ -12,8 +12,8 @@ on:
           - Drift
           - MCP
       version:
-        description: Confirm the version to publish (for example 0.3.2)
-        required: true
+        description: Enter the version to publish, or leave blank to test and warm the build cache
+        required: false
         type: string
 
 permissions:
@@ -34,6 +34,7 @@ jobs:
     env:
       PRODUCT: ${{ inputs.product }}
       VERSION: ${{ inputs.version }}
+      DRIFT_STORE_PACKAGE_FAMILY: ${{ vars.DRIFT_STORE_PACKAGE_FAMILY }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -45,6 +46,7 @@ jobs:
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           if ($env:GITHUB_REPOSITORY_ID -ne '1504534290' -or $env:PRODUCT -cnotin 'Drift','MCP') { throw 'Unexpected release target.' }
+          if (!$env:VERSION) { return }
           $app = $env:PRODUCT -ceq 'Drift'
           $package = if ($app) { 'drift' } else { 'drift-mcp' }
           $prefix = if ($app) { 'v' } else { 'mcp-v' }
@@ -63,29 +65,45 @@ jobs:
           "STAGE=$env:RUNNER_TEMP/drift-release" >> $env:GITHUB_ENV
           "BIN=$env:GITHUB_WORKSPACE/target/x86_64-pc-windows-msvc/release" >> $env:GITHUB_ENV
 
-      - name: Test and build Windows x64
-        env:
-          DRIFT_STORE_PACKAGE_FAMILY: ${{ vars.DRIFT_STORE_PACKAGE_FAMILY }}
+      - name: Select stable Rust
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           rustup update stable --no-self-update
           rustup default stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: windows-2025-x64-${{ inputs.product }}
+          cache-bin: false
+          cache-workspace-crates: false
+
+      - name: Test Windows x64
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           if ($env:PRODUCT -ceq 'Drift') {
               cargo test --locked --workspace
-              $packages = @('-p', 'drift', '-p', 'drift-update')
           } else {
               cargo test --locked -p drift-mcp
               cargo test --locked -p drift-ipc --all-features
-              $packages = @('-p', 'drift-mcp')
+          }
+
+      - name: Build Windows x64
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $packages = if ($env:PRODUCT -ceq 'Drift') {
+              @('-p', 'drift', '-p', 'drift-update')
+          } else {
+              @('-p', 'drift-mcp')
           }
           $flags = @('-Ctarget-feature=+crt-static', "--remap-path-prefix=$env:USERPROFILE=/builder", "--remap-path-prefix=$env:GITHUB_WORKSPACE=/drift")
           if ($env:CARGO_HOME) { $flags += "--remap-path-prefix=$env:CARGO_HOME=/cargo" }
           $env:CARGO_ENCODED_RUSTFLAGS = $flags -join [char]31
           cargo build --release --locked --target x86_64-pc-windows-msvc @packages
-          New-Item -ItemType Directory -Path $env:STAGE | Out-Null
+          if ($env:VERSION) { New-Item -ItemType Directory -Path $env:STAGE | Out-Null }
 
       - name: Prepare public installer
-        if: inputs.product == 'Drift'
+        if: inputs.version != '' && inputs.product == 'Drift'
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           $stage = $env:STAGE
@@ -106,7 +124,7 @@ jobs:
           & "$env:BIN/drift-update.exe" prepare $stage $version
 
       - name: Prepare plugin and marketplace
-        if: inputs.product == 'MCP'
+        if: inputs.version != '' && inputs.product == 'MCP'
         run: |
           $market = "$env:STAGE/marketplace"
           $plugin = "$market/plugins/drift"
@@ -135,6 +153,7 @@ jobs:
           $compat | ConvertTo-Json -Depth 10 | Set-Content "$plugin/.codex-plugin/plugin.json"
 
       - name: Sign the selected product
+        if: inputs.version != ''
         env:
           DRIFT_ACTIONS_KEY: ${{ secrets[inputs.product == 'Drift' && 'DRIFT_UPDATE_SIGNING_KEY' || 'DRIFT_PLUGIN_SIGNING_KEY'] }}
         run: |
@@ -167,6 +186,7 @@ jobs:
           }
 
       - name: Verify the signed product
+        if: inputs.version != ''
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           if ($env:PRODUCT -ceq 'Drift') {
@@ -180,6 +200,7 @@ jobs:
           }
 
       - name: Publish the confirmed version
+        if: inputs.version != ''
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
