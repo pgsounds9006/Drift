@@ -352,6 +352,11 @@ fn fixed_mode_keeps_live_accent_and_returns_to_the_latest_system_mode(cx: &mut T
     let app = open(cx, &[LOCAL]);
     cx.simulate_window_resize(app.window.into(), size(px(540.), px(320.)));
     cx.update_window(app.window.into(), |_, w, cx| {
+        // English wraps the backdrop choices in this narrow window.
+        app.view.update(cx, |view, cx| {
+            view.locale = crate::localization::Locale::english();
+            cx.notify();
+        });
         w.render_frame(cx);
         w.click("settings", cx);
         w.click("drift://settings/appearance", cx);
@@ -372,6 +377,15 @@ fn fixed_mode_keeps_live_accent_and_returns_to_the_latest_system_mode(cx: &mut T
         w.render_frame(cx);
         assert!(!cx.theme().is_dark());
         assert_eq!(cx.theme().caret, accent);
+        let bottom = w.find("acrylic-strength").bounds().bottom();
+        let edge = w.find("status-bar").bounds().top();
+        if bottom > edge {
+            w.scroll(
+                "backdrop-acrylic",
+                gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.), edge - bottom - px(8.))),
+                cx,
+            );
+        }
         w.click("acrylic-strength", cx);
         w.click("mode-system", cx);
         w.render_frame(cx);
