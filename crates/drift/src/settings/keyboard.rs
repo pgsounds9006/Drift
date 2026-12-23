@@ -1,5 +1,10 @@
-//! Read the bundled map and merge per-command overrides once, never during input.
-use drift_core::v1::{ControlBinding, Keymap, control_binding::Command};
+//! Only validated maps reach application dispatch and hints.
+mod editor;
+use drift_core::v1::{
+    ControlBinding, Keymap,
+    control_binding::{Command, Target},
+};
+pub(crate) use editor::{Editor, Slot};
 use gpui_kit::{Keystroke, OperatingSystem};
 use std::{collections::BTreeMap, path::PathBuf, rc::Rc, sync::LazyLock};
 
@@ -13,6 +18,8 @@ pub(crate) struct Keyboard {
     pub map: Rc<Keymap>,
     pub path: Option<PathBuf>,
     pub error: Option<String>,
+    pub editor: Option<Editor>,
+    pub saving: bool,
 }
 
 impl Default for Keyboard {
@@ -21,6 +28,8 @@ impl Default for Keyboard {
             map: Rc::new(DEFAULT_MAP.clone()),
             path: None,
             error: None,
+            editor: None,
+            saving: false,
         }
     }
 }
@@ -54,31 +63,62 @@ pub(super) fn template() -> String {
 }
 
 pub(super) fn bindings(doc: &toml::Table) -> Result<Keymap, String> {
-    let mut entries = toml::from_str::<Entries>(DEFAULTS).map_err(|e| e.to_string())?;
-    let overrides: Entries = doc
+    let mut overrides: Entries = doc
         .get("keybindings")
         .cloned()
         .map(toml::Value::try_into)
         .transpose()
         .map_err(|e| e.to_string())?
         .unwrap_or_default();
+    // The original Ctrl+Z binding only supported delete.
+    if let Some(keys) = overrides.remove("undo_delete") {
+        overrides.entry("undo".into()).or_insert(keys);
+    }
+    with_defaults(overrides)
+}
+
+fn with_defaults(overrides: Entries) -> Result<Keymap, String> {
+    let mut entries = toml::from_str::<Entries>(DEFAULTS).map_err(|e| e.to_string())?;
+    // Older profiles could use Alt+1..9 for other actions. Only inherit a new
+    // location default if that combination is free. Explicit conflicts still fail.
+    entries.retain(|name, keys| {
+        !name.starts_with("location_")
+            || overrides.contains_key(name)
+            || !overrides
+                .values()
+                .flatten()
+                .any(|key| key.eq_ignore_ascii_case(&keys[0]))
+    });
     for (name, keys) in overrides {
         let slot = entries.get_mut(&name).ok_or_else(|| name.clone())?;
         *slot = keys;
     }
+    compile(entries)
+}
+
+fn compile(entries: Entries) -> Result<Keymap, String> {
     let mut map = Keymap::default();
     for (name, keys) in entries {
-        let (command, tab_index) = if let Some(number) = name.strip_prefix("tab_") {
-            let index = number
+        let index = |number: &str| {
+            number
                 .parse::<u32>()
                 .ok()
                 .filter(|n| (1..=9).contains(n))
-                .ok_or_else(|| name.clone())?;
-            (Command::ActivateTab, Some(index - 1))
-        } else {
-            let command = Command::from_str_name(&format!("COMMAND_{}", name.to_ascii_uppercase()))
-                .ok_or_else(|| name.clone())?;
-            (command, None)
+                .map(|n| n - 1)
+                .ok_or_else(|| name.clone())
+        };
+        let (command, target) = match name.split_once('_') {
+            Some(("tab", n)) => (Command::ActivateTab, Some(Target::TabIndex(index(n)?))),
+            Some(("location", n)) => (
+                Command::OpenCustomLocation,
+                Some(Target::LocationIndex(index(n)?)),
+            ),
+            _ => {
+                let command =
+                    Command::from_str_name(&format!("COMMAND_{}", name.to_ascii_uppercase()))
+                        .ok_or_else(|| name.clone())?;
+                (command, None)
+            }
         };
         if keys.is_empty() {
             return Err(name);
@@ -93,7 +133,7 @@ pub(super) fn bindings(doc: &toml::Table) -> Result<Keymap, String> {
             let modifier_count = usize::from(m.control) + usize::from(m.alt) + usize::from(m.shift);
             let modified = m.control || m.alt;
             let valid = match key {
-                "insert" | "delete" => true,
+                "insert" | "delete" | "backspace" => true,
                 "left" | "right" | "up" | "down" | "home" | "end" | "enter" | "space" => modified,
                 _ if key.len() == 1 => modified && key.as_bytes()[0].is_ascii_graphic(),
                 _ => key
@@ -117,7 +157,7 @@ pub(super) fn bindings(doc: &toml::Table) -> Result<Keymap, String> {
             map.bindings.push(ControlBinding {
                 command: command.into(),
                 key,
-                tab_index,
+                target,
                 control: Some(m.control),
                 alt: m.alt,
                 shift: m.shift,
@@ -133,12 +173,36 @@ mod tests {
     use prost::Message;
 
     #[test]
+    fn numbered_commands_retain_v1_targets_and_reject_crossed_bindings() {
+        // A Ctrl+1 tab binding from before the optional modifiers and locations.
+        let old = ControlBinding::decode(&b"\x08\x04\x12\x011\x18\x00"[..]).unwrap();
+        assert_eq!(old.target, Some(Target::TabIndex(0)));
+        assert_eq!(old.chord(), "Ctrl+1");
+        let mut map = Keymap {
+            bindings: vec![old],
+        };
+        for target in [None, Some(Target::LocationIndex(0))] {
+            map.bindings[0].target = target;
+            assert!(map.lookup("1", true, false, false).is_none());
+            assert!(map.primary(Command::ActivateTab).is_none());
+            assert!(
+                map.position_badge(Command::ActivateTab, 0, true, false)
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
     fn aliases_round_trip_and_invalid_overrides_are_rejected() {
         assert_eq!(
             bindings(&template().parse().unwrap()).unwrap(),
             *DEFAULT_MAP
         );
         let parse = |input: &str| bindings(&format!("[keybindings]\n{input}").parse().unwrap());
+        assert_eq!(
+            parse(r#"undo_delete = ["Ctrl+K"]"#),
+            parse(r#"undo = ["Ctrl+K"]"#)
+        );
         let map = parse(r#"copy = ["Ctrl+K", "Ctrl+Insert"]"#).unwrap();
         let decoded = Keymap::decode(map.encode_to_vec().as_slice()).unwrap();
         for binding in &decoded.bindings {
@@ -152,6 +216,16 @@ mod tests {
                 Some(binding)
             );
         }
+        let legacy = parse(r#"new_tab = ["alt+1"]"#).unwrap();
+        assert_eq!(
+            legacy.lookup("1", false, true, false).unwrap().command(),
+            Command::NewTab
+        );
+        assert_eq!(
+            legacy.lookup("2", false, true, false).unwrap().target,
+            Some(Target::LocationIndex(1))
+        );
+        assert!(parse("new_tab = ['Alt+1']\nshortcut_1 = ['Alt+1']").is_err());
         for invalid in [
             r#"copy = ["ctrl+x"]"#,
             r#"copy = ["Crtl+K"]"#,

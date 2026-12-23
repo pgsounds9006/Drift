@@ -96,7 +96,7 @@ impl Explorer {
             .children(
                 [
                     ("add-new", Control::NewTab, IconName::Plus),
-                    ("add-recent", Control::Recent, IconName::Clock),
+                    ("add-recent", Control::Recent, IconName::RotateCcwClock),
                 ]
                 .map(|(id, command, symbol)| {
                     let label = control_name(self.locale, command);
@@ -109,7 +109,8 @@ impl Explorer {
                         .px(PANE_INSET)
                         .gap(GROUP_GAP)
                         .rounded(ROW_RADIUS)
-                        .hover(|style| style.bg(p.hover))
+                        .hover(|style| style.bg(p.states.hover))
+                        .active(|style| style.bg(p.states.pressed))
                         .child(icon(symbol))
                         .child(div().flex_1().truncate().child(label))
                         .child(
@@ -130,10 +131,7 @@ impl Explorer {
             .test_support();
         deferred(
             anchored()
-                .position(point(
-                    design::TITLE_INSET.pixels(&p.design),
-                    p.title_height() - INSET,
-                ))
+                .position(point(p.title_inset(), p.title_height() - INSET))
                 .snap_to_window_with_margin(INSET)
                 .child(popup),
         )

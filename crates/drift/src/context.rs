@@ -12,14 +12,10 @@ use drift_core::v1::{
     NoContextReason, OpenTab, OpenTabsContext, ReadCurrentContext, RecentContext,
     ResolvedSelection, SearchContext, SelectionUnavailableReason as Reason, SettingsContext, Tab,
     TabRef, WorkContext, context_result::Outcome, context_selection::State, context_target::Kind,
-    read_resource::Query, tab::Load,
+    navigation_session::Load, read_resource::Query, tab::Content,
 };
 use gpui_kit::{App, Entity, Window};
-use prost::Message;
 use std::path::PathBuf;
-
-const MAX_ITEMS: usize = 1024;
-const MAX_SELECTION_BYTES: usize = 1024 * 1024;
 
 enum Selection {
     Items(Vec<ItemTarget>),
@@ -27,10 +23,29 @@ enum Selection {
 }
 
 impl Selection {
-    fn capture(listing: &Listing, target: &Kind) -> Result<Self, Reason> {
-        if let Some(search) = &listing.search {
+    fn capture(listing: &Listing, target: &Kind, tab: &Tab) -> Result<Self, Reason> {
+        if listing.is_history() {
+            if listing.selection.ordinals.len() > ResolvedSelection::MAX_ITEMS {
+                return Err(Reason::TooLarge);
+            }
+            if listing.selection.ordinals.is_empty() {
+                return Ok(Self::Items(Vec::new()));
+            }
+            return listing
+                .selected_targets(|| None, false)
+                .map(Self::Items)
+                .ok_or(Reason::Unresolved);
+        }
+        if let Some(search) = listing.search() {
+            let session = tab.search().ok_or(Reason::Unresolved)?;
+            if session.error().is_some() {
+                return Err(Reason::Unresolved);
+            }
+            if search.total.is_none() && !session.query.is_empty() {
+                return Err(Reason::Pending);
+            }
             search.selection_status()?;
-            if search.selected.len() > MAX_ITEMS {
+            if search.selected.len() > ResolvedSelection::MAX_ITEMS {
                 return Err(Reason::TooLarge);
             }
             if search.selected.is_empty() {
@@ -46,12 +61,10 @@ impl Selection {
             return Err(Reason::Pending);
         }
         let selection = &listing.selection;
-        if listing.request_id != listing.displayed_request
-            || selection.request_id != listing.displayed_request
-        {
+        if !listing.showing_current_scan() || selection.request_id != listing.displayed.sequence() {
             return Err(Reason::Stale);
         }
-        if selection.ordinals.len() > MAX_ITEMS {
+        if selection.ordinals.len() > ResolvedSelection::MAX_ITEMS {
             return Err(Reason::TooLarge);
         }
         if selection.ordinals.is_empty() {
@@ -74,18 +87,16 @@ impl Selection {
 
     fn resolve(self) -> Result<ResolvedSelection, Reason> {
         let items = match self {
-            Self::Items(items) => items,
+            Self::Items(items) => items.into_iter().map(Into::into).collect(),
             Self::Folder(path, rows, selection) => {
                 Listing::map_rows(&rows, &selection, path, |path, row| {
-                    filesystem::item_target(&path, row.directory)
+                    filesystem::item_target(&path, row.directory).into()
                 })
                 .ok_or(Reason::Unresolved)?
             }
         };
         let resolved = ResolvedSelection { items };
-        if resolved.encoded_len() > MAX_SELECTION_BYTES {
-            return Err(Reason::TooLarge);
-        }
+        resolved.check()?;
         Ok(resolved)
     }
 }
@@ -108,7 +119,7 @@ impl Explorer {
 
     fn current_tab(&self) -> Result<&Tab, NoContextReason> {
         if let Some(page) = self.page {
-            return Err(if matches!(page, drift_core::InternalUri::About) {
+            return Err(if matches!(page, drift_core::InternalPage::About) {
                 NoContextReason::UnsupportedView
             } else {
                 NoContextReason::Settings
@@ -122,20 +133,19 @@ impl Explorer {
     fn tab_context(&self, window_id: &str, tab: &Tab) -> Result<Snapshot, NoContextReason> {
         let unsupported = NoContextReason::UnsupportedView;
         let listing = self.listings.get(&tab.id).ok_or(unsupported)?;
-        let target = match (&tab.load, &listing.search) {
-            (Some(Load::Recent(_)), Some(search)) if search.recent.is_some() => {
-                let query = search.context_query();
+        use crate::listing::ListingSource;
+        let target = match &listing.source {
+            ListingSource::History => {
+                let query = &tab.recent().ok_or(unsupported)?.filter;
                 Kind::Recent(RecentContext {
-                    filter: (!query.is_empty()).then_some(query),
+                    filter: (!query.is_empty()).then(|| query.clone()),
                 })
             }
-            (Some(Load::Search(_)), Some(search)) if search.recent.is_none() => {
-                Kind::Search(SearchContext {
-                    provider: self.host.search.as_ref().ok_or(unsupported)?.id.into(),
-                    query: search.context_query(),
-                })
-            }
-            (_, None) if !tab.is_virtual() => {
+            ListingSource::Search(_) => Kind::Search(SearchContext {
+                provider: self.host.search.as_ref().ok_or(unsupported)?.id.into(),
+                query: tab.search().ok_or(unsupported)?.query.clone(),
+            }),
+            ListingSource::Directory { .. } => {
                 let path = tab
                     .location()
                     .and_then(|l| l.path_value())
@@ -145,14 +155,14 @@ impl Explorer {
                     filter: listing.filter_query().filter(|s| !s.is_empty()),
                 })
             }
-            _ => return Err(unsupported),
+            ListingSource::Trash(_) | ListingSource::Analysis(_) => return Err(unsupported),
         };
         Ok(Snapshot {
             tab: TabRef {
                 window_id: window_id.to_owned(),
                 tab_id: tab.id,
             },
-            selection: Selection::capture(listing, &target),
+            selection: Selection::capture(listing, &target, tab),
             target,
             revision: listing.context_revision(),
         })
@@ -208,7 +218,7 @@ impl Explorer {
                     .map(|tab| OpenTab {
                         tab_id: tab.id,
                         title: self.context_title(tab),
-                        dormant: matches!(tab.load, Some(Load::Dormant(_))),
+                        dormant: matches!(tab.directory_load(), Some(Load::Dormant(_))),
                     })
                     .collect(),
             }),
@@ -253,17 +263,14 @@ impl Explorer {
         Ok(Capture::Ready(outcome))
     }
 
-    fn context_title(&self, tab: &Tab) -> String {
+    pub(crate) fn context_title(&self, tab: &Tab) -> String {
         use crate::localization::text;
-        match tab.load {
-            Some(Load::Recent(_)) => self.locale.text(text::SETTINGS_HISTORY).to_owned(),
-            Some(Load::Search(_)) => self
-                .listings
-                .get(&tab.id)
-                .and_then(|l| l.search.as_ref())
-                .map(|s| s.context_query())
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| self.locale.text(text::SEARCH_GLOBAL).into()),
+        match &tab.content {
+            _ if tab.is_trash() => self.locale.text(text::TRASH_TITLE).to_owned(),
+            Some(Content::Recent(_)) => self.locale.text(text::SETTINGS_HISTORY).to_owned(),
+            Some(Content::Analysis(a)) => self.analysis_title(a),
+            Some(Content::Search(search)) if !search.query.is_empty() => search.query.clone(),
+            Some(Content::Search(_)) => self.locale.text(text::SEARCH_GLOBAL).into(),
             _ => tab
                 .location()
                 .and_then(filesystem::path)
@@ -284,8 +291,14 @@ impl Explorer {
             show_tree_paths: !prefs.hide_tree_paths,
             pin_in_system_favorites: prefs.pin_in_system_favorites,
             update_source_configured: prefs.update_source.is_some(),
-            quick_launch: name(self.settings.quick.state().as_str_name(), "STATE_"),
-            launch_shortcut: name(self.settings.launch.state().as_str_name(), "STATE_"),
+            quick_launch: name(
+                self.settings.quick.state().as_str_name(),
+                "REGISTRATION_STATE_",
+            ),
+            launch_shortcut: name(
+                self.settings.launch.state().as_str_name(),
+                "REGISTRATION_STATE_",
+            ),
             color_mode: name(prefs.color_mode().as_str_name(), "COLOR_MODE_"),
             ui_scale: prefs.ui_scale.unwrap_or(100),
             accent_color: prefs.accent_color,
@@ -295,6 +308,8 @@ impl Explorer {
             always_show_close_buttons: prefs.always_show_close_buttons,
             show_modified: !columns.hide_modified,
             show_size: !columns.hide_size,
+            show_navigation_buttons: Some(prefs.show_navigation_buttons),
+            drag_extra_width: prefs.drag_extra_width,
             design: settings::design::SECTIONS
                 .iter()
                 .flat_map(|(_, specs)| *specs)
@@ -307,10 +322,7 @@ impl Explorer {
                 .bindings
                 .iter()
                 .map(|binding| ContextBinding {
-                    command: match binding.tab_index {
-                        Some(i) => format!("tab_{}", i + 1),
-                        None => name(binding.command().as_str_name(), "COMMAND_"),
-                    },
+                    command: settings::keyboard::Slot::of(binding).name(),
                     chord: binding.chord(),
                 })
                 .collect(),
@@ -347,7 +359,7 @@ type Root = crate::onboarding::Workspace;
 type Root = Explorer;
 
 pub(crate) fn listen(root: &Entity<Root>, window: &Window, cx: &mut App) {
-    let Some((window_id, requests)) = platform::context_requests(window) else {
+    let Some(requests) = platform::context_requests(window) else {
         return;
     };
     let root = root.downgrade();
@@ -365,7 +377,7 @@ pub(crate) fn listen(root: &Entity<Root>, window: &Window, cx: &mut App) {
                 let root = root
                     .context_source(_cx)
                     .ok_or(NoContextReason::UnsupportedView)?;
-                root.capture(&window_id, query)
+                root.capture(&root.window_id, query)
             }) else {
                 break;
             };

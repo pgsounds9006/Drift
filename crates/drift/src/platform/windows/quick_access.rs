@@ -63,13 +63,7 @@ async fn run<T: Send + 'static>(
 ) -> Result<T, ActionError> {
     static WORKER: OnceLock<sta::Pool> = OnceLock::new();
     let pool = WORKER.get_or_init(|| sta::Pool::new("drift-quick-access", 1));
-    let (tx, rx) = async_channel::bounded(1);
-    pool.submit(move || async move {
-        if !tx.is_closed() {
-            let _ = tx.try_send(work());
-        }
-    })?;
-    rx.recv().await.map_err(|_| ActionError::Unavailable)?
+    pool.request(work).await
 }
 
 #[cfg(feature = "onboarding")]

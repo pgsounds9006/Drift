@@ -1,8 +1,9 @@
 syntax = "proto3";
 package drift.v1;
 
-import "drift/v1/directory.proto";
-import "drift/v1/action.proto";
+import "drift/v1/item.proto";
+import "drift/v1/empty.proto";
+import "drift/v1/action_result.proto";
 
 // The caller assigns a new nonzero request_id per popup. A background request
 // targets the contents of path, a folder request targets the folder itself.
@@ -73,36 +74,13 @@ message MenuPage {
   reserved "error";
   uint64 request_id = 1;
   repeated MenuItem items = 2;
-  // A terminal failure may keep confirmed items (partial result). An empty
-  // terminal page without failure is an authoritative empty result.
-  optional ActionError failure = 4;
-  // True for previews and progress only. A provider ends with one complete
-  // snapshot, never provisional rows. Transport loss is not completion.
-  bool pending = 5;
-}
-
-// Disposable, per-user presentation cache. No file targets, resource paths,
-// session tokens or executable callbacks. Keys are opaque to the core.
-message MenuPreviewCache {
-  repeated MenuPreview entries = 1; // most recently updated first
-}
-
-message MenuPreview {
-  MenuKind kind = 1;
-  optional string extension = 2;
-  bool extended = 3;
-  string language = 4;
-  repeated MenuHint classic = 5;
-  repeated MenuHint packaged = 6;
-}
-
-message MenuHint {
-  bytes identity = 1;
-  string label = 2;
-  bool enabled = 3;
-  bool checked = 4;
-  bool submenu = 5;
-  bool separator_before = 6;
-  bool separator_after = 7;
-  MenuBitmap bitmap = 8;
+  reserved 5;
+  reserved "pending";
+  // Only progress may include unconfirmed hints. A failed provider can
+  // retain confirmed commands. An absent phase does not confirm an empty menu.
+  oneof phase {
+    ActionError failure = 4;
+    Empty progress = 6;
+    Empty complete = 7;
+  }
 }

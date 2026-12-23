@@ -8,7 +8,7 @@ use std::{
 use async_channel::{Receiver, Sender};
 use drift_core::v1::{
     DirectoryChange, DirectoryChangeBatch, DirectoryPatch, ListDirectory, SnapshotRef,
-    WatchDirectory, event::Action, tab::Load,
+    WatchDirectory, event::Action, navigation_session::Load,
 };
 use gpui_kit::{App, Context, Task};
 
@@ -129,19 +129,21 @@ impl Explorer {
         else {
             return; // The last consumer left, even if this path was later reopened.
         };
-        self.update_directory(key, batch, cx);
+        self.update_directory(key, batch.changes(), cx);
     }
 
+    // Both local and watched changes have already been routed to this key.
+    // Missing detail requires a new scan. An empty delta is a no-op.
     pub(crate) fn update_directory(
         &mut self,
         key: Key,
-        batch: DirectoryChangeBatch,
+        changes: Option<&[DirectoryChange]>,
         cx: &mut Context<Self>,
     ) {
-        if !batch.rescan && batch.changes.is_empty() {
+        if matches!(changes, Some([])) {
             return;
         }
-        self.tree.directory_changed(&key, &batch, &self.host, cx);
+        self.tree.directory_changed(&key, changes, &self.host, cx);
         let active = self.session.active_tab_id;
         for tab in &self.session.tabs {
             if folder_key(tab).as_ref() != Some(&key) {
@@ -149,13 +151,13 @@ impl Explorer {
             }
             let pending = &mut self.listings.get_mut(&tab.id).unwrap().pending;
             // Bound the backlog during a slow initial scan or continuous writes.
-            if active != tab.id
-                || batch.rescan
-                || pending.changes.len() + batch.changes.len() > 1024
-            {
-                pending.invalidate();
-            } else if !pending.dirty {
-                pending.changes.extend_from_slice(&batch.changes);
+            match changes {
+                Some(delta) if active == tab.id && pending.changes.len() + delta.len() <= 1024 => {
+                    if !pending.dirty {
+                        pending.changes.extend_from_slice(delta);
+                    }
+                }
+                _ => pending.invalidate(),
             }
         }
         self.flush_directory(cx);
@@ -167,12 +169,12 @@ impl Explorer {
         };
         let id = tab.id;
         let view = self.listings.get_mut(&id).unwrap();
-        if matches!(tab.load, Some(Load::Pending(_))) || view.pending.work.is_some() {
+        if matches!(tab.directory_load(), Some(Load::Pending(_))) || view.pending.work.is_some() {
             return;
         }
-        if matches!(tab.load, Some(Load::Dormant(_)))
+        if matches!(tab.directory_load(), Some(Load::Dormant(_)))
             || view.pending.dirty
-            || (!view.pending.changes.is_empty() && tab.snapshot.is_none())
+            || (!view.pending.changes.is_empty() && tab.snapshot().is_none())
         {
             self.reload_tab(id, cx);
             return;
@@ -180,10 +182,11 @@ impl Explorer {
         if view.pending.changes.is_empty() {
             return;
         }
-        let Some(base) = tab.snapshot else { return };
+        let Some(base) = tab.snapshot() else { return };
         let changes = std::mem::take(&mut view.pending.changes);
-        let source = view.source().clone();
-        let mut order = view.sort;
+        let source = view.unfiltered_rows().clone();
+        let order = view.directory_order();
+        let mut snapshot = order.clone();
         let mut query = view.filter_query();
         let sorting = view.sorting.is_some();
         let next = view.pending.next_ordinal;
@@ -196,20 +199,24 @@ impl Explorer {
             // directory if either changed while the worker was running.
             while let Some(result) = &merged {
                 let Ok(Some((new_order, new_query))) = this.read_with(cx, |this, _| {
-                    this.listings.get(&id).map(|v| (v.sort, v.filter_query()))
+                    this.listings
+                        .get(&id)
+                        .map(|v| (v.directory_order(), v.filter_query()))
                 }) else {
                     return;
                 };
-                if order == new_order && result.query == new_query {
+                let resort = !snapshot.matches(&new_order);
+                if !resort && result.query == new_query {
                     break;
                 }
-                let resort = order != new_order;
-                order = new_order;
+                snapshot = new_order.clone();
                 query = new_query;
-                merged = cx
-                    .background_executor()
-                    .spawn(async move { merged.map(|result| result.project(order, resort, query)) })
-                    .await;
+                merged =
+                    cx.background_executor()
+                        .spawn(async move {
+                            merged.map(|result| result.project(new_order, resort, query))
+                        })
+                        .await;
             }
             let _ = this.update(cx, |this, cx| {
                 let Some(view) = this.listings.get_mut(&id) else {
@@ -288,9 +295,6 @@ impl Explorer {
 }
 
 fn folder_key(tab: &drift_core::v1::Tab) -> Option<Key> {
-    if tab.is_virtual() {
-        return None;
-    }
     let folder = filesystem::path(tab.location()?)?;
     Some(platform::path_key(&folder))
 }

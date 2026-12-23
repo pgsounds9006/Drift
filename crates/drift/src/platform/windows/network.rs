@@ -118,6 +118,27 @@ fn enumerate_shares(
     Ok(ordinal != 0)
 }
 
+pub fn named_server(path: &std::path::Path) -> Option<&str> {
+    let name = super::server(path)?.trim_start_matches('\\');
+    name.parse::<std::net::IpAddr>().is_err().then_some(name)
+}
+
+pub fn server_addresses(host: String) -> drift_core::v1::ServerAddresses {
+    use std::net::ToSocketAddrs;
+    let mut ips: Vec<_> = (host.as_str(), 0)
+        .to_socket_addrs()
+        .into_iter()
+        .flatten()
+        .map(|s| s.ip())
+        .collect();
+    ips.sort_unstable();
+    ips.dedup();
+    drift_core::v1::ServerAddresses {
+        host,
+        addresses: ips.into_iter().map(|ip| ip.to_string()).collect(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -127,5 +148,20 @@ mod tests {
         assert!(!visible_disk(0, OsStr::new("hidden$")));
         assert!(!visible_disk(3, OsStr::new("IPC")));
         assert!(visible_disk(0, OsStr::new("공유 자료")));
+    }
+
+    #[test]
+    fn only_named_server_roots_need_address_hints() {
+        use std::path::Path;
+        assert_eq!(named_server(Path::new(r"\\localhost\")), Some("localhost"));
+        for path in [r"\\127.0.0.1\", r"\\localhost\share", r"C:\localhost"] {
+            assert_eq!(named_server(Path::new(path)), None);
+        }
+        let ips = server_addresses("localhost".into()).addresses;
+        assert!(!ips.is_empty());
+        assert!(
+            ips.iter()
+                .all(|ip| ip.parse::<std::net::IpAddr>().unwrap().is_loopback())
+        );
     }
 }

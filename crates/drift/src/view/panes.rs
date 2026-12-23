@@ -8,8 +8,8 @@ const MIN_FILES: Pixels = px(220.);
 
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) struct PaneWidths {
-    pub(super) tabs: Pixels,
-    pub(super) tree: Pixels,
+    pub(crate) tabs: Pixels,
+    pub(crate) tree: Pixels,
 }
 
 impl Default for PaneWidths {
@@ -22,6 +22,22 @@ impl Default for PaneWidths {
 }
 
 impl PaneWidths {
+    pub(crate) fn restored(tabs: u32, tree: u32) -> Self {
+        let mut panes = Self::default();
+        // Saved widths are logical, before the user's zoom is applied.
+        let max_zoom = *crate::settings::SCALES.last().unwrap() as f32 / 100.;
+        for (width, min, target) in [
+            (tabs, MIN_TABS, &mut panes.tabs),
+            (tree, MIN_TREE, &mut panes.tree),
+        ] {
+            let logical = px(width as f32);
+            if width <= u16::MAX as u32 && logical >= (min / max_zoom).round() {
+                *target = logical;
+            }
+        }
+        panes
+    }
+
     pub(super) fn scaled(self, factor: f32) -> Self {
         Self {
             tabs: self.tabs * factor,

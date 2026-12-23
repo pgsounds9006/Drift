@@ -80,7 +80,7 @@ impl Workspace {
             }
             Entry::Upgrade => {
                 // Never cover a storage warning or replace a restored session.
-                if live.settings.values.favorites_import_accepted.is_some()
+                if live.settings.profile.favorites_import_accepted.is_some()
                     || live.settings.warning.is_some()
                     || live.tab_memory.is_none()
                     || !live.host.shortcuts.as_ref().is_some_and(Store::readable)
@@ -162,7 +162,10 @@ impl Workspace {
             && !matches!(picker.entry, Entry::Settings)
         {
             self.live.update(cx, |live, cx| {
-                live.change_settings(|p| p.favorites_import_accepted = Some(false), cx);
+                live.change_settings_and_profile(
+                    |_, profile| profile.favorites_import_accepted = Some(false),
+                    cx,
+                );
             });
         }
         self.live.read(cx).focus.clone().focus(window, cx);
@@ -195,15 +198,15 @@ impl Workspace {
             self.preview(first, window, cx);
         }
         self.live.update(cx, |live, cx| {
-            live.change_settings(
-                |p| {
+            live.change_settings_and_profile(
+                |p, profile| {
                     if manual {
                         p.skip_import_demo = !picker.demo;
                     }
                     if !additions.is_empty() {
-                        p.favorites_import_accepted = Some(true);
+                        profile.favorites_import_accepted = Some(true);
                     } else if !manual {
-                        p.favorites_import_accepted = Some(false);
+                        profile.favorites_import_accepted = Some(false);
                     }
                 },
                 cx,

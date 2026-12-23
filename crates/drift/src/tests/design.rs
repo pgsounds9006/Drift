@@ -4,6 +4,51 @@ use drift_core::v1::preferences::{ColorMode, TabBackdrop};
 use gpui_kit::{WindowAppearance, component::ActiveTheme, rgb};
 
 #[gpui_kit::test]
+fn accent_field_fits_localized_label_and_color_at_every_scale(cx: &mut TestAppContext) {
+    let app = open(cx, &[LOCAL]);
+    cx.simulate_window_resize(app.window.into(), size(px(540.), px(560.)));
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        w.click("settings", cx);
+        w.click("drift://settings/appearance", cx);
+        for lang in ["ko-KR", "en-US"] {
+            app.view
+                .update(cx, |view, cx| view.change_language(lang, w, cx));
+            for scale in crate::settings::SCALES {
+                app.view.update(cx, |view, cx| {
+                    view.settings.values.ui_scale = Some(scale);
+                    cx.notify();
+                });
+                w.render_frame(cx);
+                let label = app.view.read(cx).locale.text(text::SETTINGS_CHOOSE_COLOR);
+                let field = w.find("accent-field").bounds();
+                assert!(
+                    field.right() <= px(540.)
+                        && field.left() >= w.find("drift://settings/appearance").bounds().right()
+                );
+                // Small ColorSelect has fixed 8px padding and a 1px border
+                // on each side, a swatch, a caret and two half-rem gaps.
+                let available = field.size.width - px(18.) - w.rem_size() * 2.875;
+                for caption in [label, "#0088FF"] {
+                    let mut style = w.text_style();
+                    style.font_family = crate::theme::tokens::FONT_FAMILY.into();
+                    let run = style.to_run(caption.len());
+                    let width = w
+                        .text_system()
+                        .shape_line(caption.into(), w.rem_size() * 0.875, &[run], None)
+                        .width;
+                    assert!(
+                        available >= width,
+                        "{lang} {scale}% {caption} needs {width:?} in {field:?}"
+                    );
+                }
+            }
+        }
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn compact_tree_keeps_the_full_path_after_one_hover_and_scales_with_rows(cx: &mut TestAppContext) {
     let app = open(cx, &[LOCAL]);
     scan(&app, vec![entry(1, "notes.txt")]);
@@ -241,6 +286,125 @@ fn design_controls_preview_persist_and_reset_only_visual_overrides(cx: &mut Test
         w.click("back-to-files", cx);
         w.render_frame(cx);
         assert_eq!(w.find("tabs").bounds().top(), px(48.));
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn sidebar_actions_share_pointer_feedback_and_keep_their_hit_area(cx: &mut TestAppContext) {
+    let app = open(cx, &[LOCAL]);
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        let height = w.find(("tab", 1_u64)).bounds().size.height;
+        for id in ["settings", "drift://settings/appearance", "back-to-files"] {
+            let row = w.find(id).bounds();
+            assert_eq!(row.size.height, height);
+            let at = row.center();
+            let fill = |w: &gpui_kit::Window, color| {
+                let point = at.scale(w.scale_factor());
+                w.painted_quads().iter().any(|q| {
+                    q.bounds.contains(&point)
+                        && q.content_mask.bounds.contains(&point)
+                        && q.background.as_solid() == Some(color)
+                        && q.bounds.bottom() == (row.bottom() - px(2.)).scale(w.scale_factor())
+                        && q.bounds.right() == (row.right() - px(6.)).scale(w.scale_factor())
+                })
+            };
+            w.hover(id, cx);
+            w.render_frame(cx);
+            assert!(fill(w, cx.theme().button_hover), "hover {id}");
+            // The renderer can split the rounded corners from the rectangular centre.
+            assert!(w.painted_quads().iter().any(|q| {
+                q.background.as_solid() == Some(cx.theme().button_hover)
+                    && q.bounds.contains(&at.scale(w.scale_factor()))
+                    && q.corner_radii.top_right == px(6.).scale(w.scale_factor())
+            }));
+            w.pointer_down(at, MouseButton::Left, cx);
+            w.render_frame(cx);
+            assert!(fill(w, cx.theme().button_active), "press {id}");
+            assert!(!fill(w, cx.theme().button_hover), "stacked hover {id}");
+            assert_eq!(w.find(id).bounds(), row);
+            w.pointer_up(at, MouseButton::Left, cx);
+            w.render_frame(cx);
+            if id.starts_with("drift:") {
+                assert_eq!(w.find(id).selected(), Some(true));
+                assert!(!fill(w, cx.theme().button_hover));
+            }
+        }
+        assert!(app.view.read(cx).page.is_none());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn title_groups_share_the_inset_with_or_without_navigation(cx: &mut TestAppContext) {
+    let app = open(cx, &[LOCAL]);
+    for (dpi, zoom, inset) in [(1., 100, 10), (1.25, 90, 6), (1.5, 125, 16)] {
+        cx.simulate_window_scale_factor_change(app.window.into(), dpi);
+        cx.update_window(app.window.into(), |_, w, cx| {
+            for enabled in [false, true] {
+                app.view.update(cx, |view, cx| {
+                    view.settings.values.show_navigation_buttons = enabled;
+                    view.settings.values.ui_scale = Some(zoom);
+                    view.set_design(TITLE_INSET, inset, cx);
+                    cx.notify();
+                });
+                w.render_frame(cx);
+                let edge = w.find("window-drag").bounds().right();
+                let field = w.find("path-bar").bounds();
+                let gap = px(inset as f32 * zoom as f32 / 100.);
+                let check = |actual: gpui_kit::Pixels| {
+                    assert!(
+                        (actual - gap).abs() * dpi <= px(1.001),
+                        "expected {gap:?}, got {actual:?}"
+                    );
+                };
+                if enabled {
+                    let back = w.find("history-back").bounds();
+                    let forward = w.find("history-forward").bounds();
+                    check(back.left() - edge);
+                    check(field.left() - forward.right());
+                    assert!((back.center().y - field.center().y).abs() * dpi <= px(1.001));
+                } else {
+                    check(field.left() - edge);
+                }
+            }
+        })
+        .unwrap();
+    }
+}
+
+#[gpui_kit::test]
+fn update_title_requires_an_offer_and_install_requires_a_staged_file(cx: &mut TestAppContext) {
+    use crate::settings::update::{State, Updates};
+    let app = open(cx, &[LOCAL]);
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        assert!(w.try_find("update-available").is_none());
+        Updates::preview(
+            drift_core::v1::UpdateManifest {
+                version: "0.6.1".into(),
+                notes: vec![drift_core::v1::ReleaseNotes {
+                    language: "en".into(),
+                    features: vec!["New folder".into()],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            cx,
+        );
+        w.render_frame(cx);
+        w.click("update-available", cx);
+        w.render_frame(cx);
+        assert_eq!(
+            app.view.read(cx).address.read(cx).value().as_ref(),
+            "drift://about"
+        );
+        w.click("install-update", cx);
+        w.render_frame(cx);
+        assert!(matches!(cx.global::<Updates>().state, State::Message(_)));
+        assert!(w.try_find("update-available").is_none());
+        assert!(w.find("check-update").visible());
     })
     .unwrap();
 }

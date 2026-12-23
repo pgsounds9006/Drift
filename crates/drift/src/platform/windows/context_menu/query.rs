@@ -10,18 +10,9 @@ pub(super) struct Query {
 
 impl Query {
     pub(super) fn from_request(request: &MenuRequest) -> Result<Self, ActionError> {
-        let kind = request.kind();
-        if request.request_id == 0 || kind == MenuKind::Unspecified {
-            return Err(ActionError::InvalidInput);
-        }
+        let kind = request.checked_kind()?;
         if kind == MenuKind::Selection {
-            if request.path.is_some() || request.items.len() < 2 {
-                return Err(ActionError::InvalidInput);
-            }
             return Self::from_items(&request.items, request.extended);
-        }
-        if !request.items.is_empty() {
-            return Err(ActionError::InvalidInput);
         }
         Ok(Self {
             kind,

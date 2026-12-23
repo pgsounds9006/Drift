@@ -26,6 +26,11 @@ fn only_the_approved_signed_file_reaches_the_local_cache() {
     fs::write(&setup, bytes).unwrap();
     let manifest = UpdateManifest {
         format_version: 1,
+        notes: vec![drift_core::v1::ReleaseNotes {
+            language: "ko".into(),
+            fixes: vec!["항목 선택".into()],
+            ..Default::default()
+        }],
         package_id: PACKAGE.into(),
         version: "0.2.0".into(),
         installer: Some(measure(&mut File::open(&setup).unwrap()).unwrap()),
@@ -38,6 +43,7 @@ fn only_the_approved_signed_file_reaches_the_local_cache() {
     fs::write(&index, signed.encode_to_vec()).unwrap();
     assert!(feed.check("0.2.0").unwrap().is_none());
     let offer = feed.check(current).unwrap().unwrap();
+    assert_eq!(offer.notes[0].fixes, ["항목 선택"]);
     for bad in [&b"installer B"[..], b"short", b"installer A and more"] {
         fs::write(&setup, bad).unwrap();
         assert!(feed.stage(current, offer.clone(), cache.path()).is_err());

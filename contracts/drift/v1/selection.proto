@@ -1,8 +1,9 @@
 syntax = "proto3";
 package drift.v1;
 
-// DirectoryEntry.ordinal is stable for the lifetime of a directory request.
-// Membership is independent of the current sort order and the visible rows.
+// An ordinal identifies an entry within one displayed listing, including
+// search, recent folders and the trash. The host scopes request_id to the
+// originating tab and provider. Reordering or filtering never changes identity.
 message EntrySelection {
   uint64 request_id = 1;
   repeated uint64 ordinals = 2; // sorted, unique, including zero when selected

@@ -2,7 +2,9 @@
 //! even if an asynchronous listing or shell prompt changes the selection.
 use super::*;
 use crate::{filesystem::Transfer, platform, search::Hit};
-use drift_core::v1::{ItemKind, ItemTarget, RenameItem};
+use drift_core::v1::{
+    DirectoryChange, DirectoryEntry, ItemKind, ItemTarget, RenameItem, directory_change::Change,
+};
 use gpui_kit::{PromptButton, PromptLevel, SharedString};
 
 pub(crate) struct Edit {
@@ -11,6 +13,12 @@ pub(crate) struct Edit {
     pub tree_item: Option<SharedString>,
     item: ItemTarget,
     _events: Subscription,
+}
+
+pub(super) struct CreatedFolder {
+    scan: ScanId,
+    revision: Option<u64>,
+    target: ItemTarget,
 }
 
 fn selection_end(name: &str, folder: bool) -> usize {
@@ -31,6 +39,103 @@ fn extension_changed(old: &Path, name: &str) -> bool {
 }
 
 impl Explorer {
+    pub(super) fn publish_created_folder(
+        &mut self,
+        target: &ItemTarget,
+        record: Option<DirectoryEntry>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(record) = record else { return false };
+        let Some(path) = platform::mutable_path(target) else {
+            return false;
+        };
+        if !record.directory
+            || !record.visible_in_folder()
+            || record.identity.is_none()
+            || record.identity.as_ref() != target.expected_identity.as_deref()
+            || record.name.as_ref().and_then(platform::decode).as_deref() != path.file_name()
+            || path.parent() != self.current_path().as_deref()
+            || !matches!(
+                self.session.active_tab().unwrap().directory_load(),
+                Some(drift_core::v1::navigation_session::Load::Ready(_))
+            )
+        {
+            return false;
+        }
+        self.update_directory(
+            self.active().folder_key.clone(),
+            Some(&[DirectoryChange {
+                change: Some(Change::Inserted(record)),
+            }]),
+            cx,
+        );
+        true
+    }
+
+    pub(super) fn queue_folder_edit(&mut self, target: ItemTarget) {
+        let view = self.active();
+        self.created = view.scan_id.map(|scan| CreatedFolder {
+            scan,
+            revision: (view.displayed == SnapshotId::Scan(scan)).then_some(view.revision),
+            target,
+        });
+    }
+
+    pub(crate) fn edit_created(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.created.is_none()
+            || !self.active().pending.current()
+            || matches!(
+                self.session.active_tab().unwrap().directory_load(),
+                Some(drift_core::v1::navigation_session::Load::Pending(_))
+            )
+        {
+            return;
+        }
+        let Some(CreatedFolder {
+            scan,
+            revision,
+            target,
+        }) = self.created.take()
+        else {
+            return;
+        };
+        if self.active().scan_id != Some(scan)
+            || revision.is_some_and(|r| r != self.active().revision)
+            || self.rename.is_some()
+            || self.page.is_some()
+            || self.active().filter().is_some()
+            || self.address.read(cx).focus_handle(cx).is_focused(window)
+            || cx.has_active_drag()
+            || self.area.is_some()
+        {
+            return;
+        }
+        let Some(path) = platform::mutable_path(&target) else {
+            return;
+        };
+        if path.parent() != self.current_path().as_deref() {
+            return;
+        }
+        let Some((index, row)) = self.active().rows.iter().enumerate().find(|(_, r)| {
+            r.directory
+                && path.file_name() == Some(r.name.as_os_str())
+                && target
+                    .expected_identity
+                    .as_deref()
+                    .is_none_or(|expected| r.identity.as_deref() == Some(expected))
+        }) else {
+            return;
+        };
+        let id = row.ordinal;
+        let item = row.target(&path);
+        let listing = self.listings.get_mut(&self.session.active_tab_id).unwrap();
+        listing.select(id, false, false);
+        listing
+            .scroll
+            .scroll_to_item(index, ScrollStrategy::Nearest);
+        self.begin_rename(vec![item], None, window, cx);
+    }
+
     pub(super) fn begin_rename(
         &mut self,
         items: Vec<ItemTarget>,
@@ -57,14 +162,15 @@ impl Explorer {
             self.tree.select(index, cx);
         } else {
             let view = self.active();
-            let index = if let Some(search) = &view.search {
-                search.selected.keys().next().copied()
-            } else {
-                view.selection
-                    .single()
-                    .and_then(|n| view.rows.iter().position(|row| row.ordinal == n))
-            };
+            let index = view
+                .selection
+                .single()
+                .and_then(|ordinal| view.row_order().position(ordinal));
             let Some(index) = index else { return };
+            // The name editor starts in the first column, even after a click
+            // on metadata at the far end of a wide table.
+            let scroll = view.scroll.0.borrow().base_handle.clone();
+            scroll.set_offset(gpui_kit::point(gpui_kit::px(0.), scroll.offset().y));
             view.scroll.scroll_to_item(index, ScrollStrategy::Nearest);
         }
         let input = cx.new(|cx| {
@@ -162,16 +268,12 @@ impl Explorer {
 
     pub(super) fn renamed(
         &mut self,
-        id: u64,
-        generation: u64,
+        origin: ListingOrigin,
         edit: RenameItem,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.session.active_tab_id != id
-            || self.active().search.is_some()
-            || self.active().displayed_request != generation
-        {
+        if self.listing_origin() != origin || !self.active().is_directory() {
             return;
         }
         let Some(item) = edit.item else { return };
@@ -180,11 +282,13 @@ impl Explorer {
         };
         let path = old.with_file_name(edit.name);
         let directory = item.kind() == ItemKind::Folder;
-        let current = self.path();
+        let Some(current) = self.current_path() else {
+            return;
+        };
         if directory && let Ok(tail) = current.strip_prefix(&old) {
             self.dispatch(Action::Navigate(location(&path.join(tail))), window, cx);
         } else if old.parent() == Some(current.as_path()) {
-            let view = self.listings.get_mut(&id).unwrap();
+            let view = self.listings.get_mut(&origin.tab()).unwrap();
             if !view.selection.ordinals.is_empty()
                 && view.selection.single().is_none_or(|ordinal| {
                     !view.rows.iter().any(|r| {

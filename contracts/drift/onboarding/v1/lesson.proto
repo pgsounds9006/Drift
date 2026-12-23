@@ -2,7 +2,7 @@ syntax = "proto3";
 package drift.onboarding.v1;
 
 import "drift/v1/shortcuts.proto";
-import "drift/v1/directory.proto";
+import "drift/v1/empty.proto";
 
 // Demonstrate these folders in order. The host supplies any defaults.
 message Lesson {

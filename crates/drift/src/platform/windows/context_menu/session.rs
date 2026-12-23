@@ -86,13 +86,13 @@ impl Commands {
         }
     }
 
-    pub(super) fn page(
+    pub(super) fn rows(
         &self,
         hints: &[Hint],
         offset: Option<usize>,
         send: &async_channel::Sender<Job>,
-    ) -> MenuPage {
-        let items = hints
+    ) -> Vec<MenuItem> {
+        hints
             .iter()
             .enumerate()
             .map(|(i, hint)| {
@@ -100,13 +100,7 @@ impl Commands {
                 item.separator_before = i != 0 && (hint.separator || hints[i - 1].after);
                 item
             })
-            .collect();
-        MenuPage {
-            request_id: self.id,
-            items,
-            failure: None,
-            pending: offset.is_none(),
-        }
+            .collect()
     }
 }
 
@@ -376,8 +370,8 @@ impl Session {
             }
         };
         let hints: Vec<_> = children.iter().map(|item| item.hint.clone()).collect();
-        let mut entries = actions.page(&hints, Some(self.slots.len()), send);
-        entries.failure = failure.map(Into::into);
+        let rows = actions.rows(&hints, Some(self.slots.len()), send);
+        let entries = MenuPage::finished(actions.id, rows, failure);
         self.slots.extend(children);
         self.expanded.insert(i, entries.clone());
         Ok(entries)

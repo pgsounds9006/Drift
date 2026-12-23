@@ -1,17 +1,17 @@
 //! Explicit public projection. Internal revisions and future protobuf fields
 //! do not automatically become part of the resource.
-use crate::{APPEARANCE, SETTINGS, SHORTCUTS, TAB_SETTINGS, TABS, tab_id};
+use crate::{APPEARANCE, INTERACTION, SETTINGS, SHORTCUTS, TAB_SETTINGS};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use drift_context::v1::{
-    ContextError, ContextResult, ItemKind, ItemTarget, NoContextReason, PathValue,
+    ContextError, ContextItem, ItemKind, NoContextReason, PathValue,
     SelectionUnavailableReason as Reason, context_result::Outcome, context_selection::State,
     context_target::Kind, path_value::Representation,
 };
-use drift_context::v1::{SettingsContext, read_resource::Query};
+use drift_context::v1::{SettingsContext, TabRef};
 use serde_json::{Value, json};
 
 fn path(path: Option<PathValue>) -> Option<Value> {
-    let path = path.filter(PathValue::valid)?;
+    let path = path?;
     Some(match path.representation? {
         Representation::Text(text) => json!({ "text": text }),
         Representation::UnitsLe(bytes) => json!({ "unitsLe": STANDARD.encode(bytes) }),
@@ -19,7 +19,7 @@ fn path(path: Option<PathValue>) -> Option<Value> {
     })
 }
 
-fn item(item: ItemTarget) -> Option<Value> {
+fn item(item: ContextItem) -> Option<Value> {
     let kind = match item.kind() {
         ItemKind::File => "file",
         ItemKind::Folder => "folder",
@@ -33,10 +33,9 @@ fn target(target: Kind) -> Option<Value> {
         Kind::Folder(folder) => json!({
             "kind": "folder", "path": path(folder.path)?, "filter": folder.filter,
         }),
-        Kind::Search(search) if !search.provider.is_empty() => json!({
+        Kind::Search(search) => json!({
             "kind": "search", "provider": search.provider, "query": search.query,
         }),
-        Kind::Search(_) => return None,
         Kind::Recent(recent) => json!({ "kind": "recent", "filter": recent.filter }),
     })
 }
@@ -75,6 +74,15 @@ fn settings(uri: &str, s: SettingsContext) -> Option<Value> {
             "showModified": s.show_modified, "showSize": s.show_size,
         }));
     }
+    if matches!(uri, SETTINGS | INTERACTION) {
+        sections.insert(
+            "interaction".into(),
+            json!({
+                "showNavigationButtons": s.show_navigation_buttons,
+                "dragExtraWidth": s.drag_extra_width,
+            }),
+        );
+    }
     if matches!(uri, SETTINGS | APPEARANCE) {
         sections.insert(
             "appearance".into(),
@@ -105,28 +113,20 @@ fn settings(uri: &str, s: SettingsContext) -> Option<Value> {
 }
 
 fn pointer(window: &str, id: u64) -> Result<Value, ContextError> {
-    let key = tab_id(window, id);
-    let uri = format!("{TABS}/{key}");
-    if !crate::valid_window(window) || id == 0 {
-        return Err(ContextError::Unavailable);
-    }
-    Ok(json!({"tabId": key, "uri": uri}))
+    let tab = TabRef::checked(window, id).ok_or(ContextError::Unavailable)?;
+    Ok(json!({"tabId": tab.key(), "uri": tab.uri()}))
 }
 
 // The resource layout has its own version. IPC v1 remains readable by older servers.
 const SCHEMA: u32 = 2;
 
-pub(super) fn project(
-    uri: &str,
-    query: Query,
-    result: ContextResult,
-) -> Result<Value, ContextError> {
+pub(super) fn project(uri: &str, outcome: Outcome) -> Result<Value, ContextError> {
     let invalid = ContextError::Unavailable;
-    let mut value = match (query, result.outcome.ok_or(invalid)?) {
-        (_, Outcome::Error(reason)) => {
+    let mut value = match outcome {
+        Outcome::Error(reason) => {
             return Err(ContextError::try_from(reason).unwrap_or(invalid));
         }
-        (_, Outcome::NoContext(code)) => {
+        Outcome::NoContext(code) => {
             let reason = match NoContextReason::try_from(code).map_err(|_| invalid)? {
                 NoContextReason::NoWindow => "no_window",
                 NoContextReason::Settings => "settings",
@@ -137,14 +137,20 @@ pub(super) fn project(
                 json!({ "schemaVersion": SCHEMA, "status": "no_context", "reason": reason }),
             );
         }
-        (Query::Current(_), Outcome::Current(view)) => {
+        Outcome::Current(view) => {
             let tab = view.tab.ok_or(invalid)?;
             let mut link = pointer(&tab.window_id, tab.tab_id)?;
             link["windowId"] = json!(tab.window_id);
             if let Some(page) = view.page {
                 if !matches!(
                     page.as_str(),
-                    SETTINGS | APPEARANCE | TAB_SETTINGS | SHORTCUTS | crate::ABOUT
+                    SETTINGS
+                        | INTERACTION
+                        | APPEARANCE
+                        | TAB_SETTINGS
+                        | SHORTCUTS
+                        | crate::ABOUT
+                        | TabRef::COLLECTION
                 ) {
                     return Err(invalid);
                 }
@@ -152,39 +158,30 @@ pub(super) fn project(
             }
             link
         }
-        (Query::Tabs(_), Outcome::Tabs(list)) => {
-            let mut seen = std::collections::HashSet::new();
+        Outcome::Tabs(list) => {
             let mut tabs = Vec::with_capacity(list.tabs.len());
             for tab in list.tabs {
-                if !seen.insert(tab.tab_id) {
-                    return Err(invalid);
-                }
                 let mut link = pointer(&list.window_id, tab.tab_id)?;
                 link["title"] = json!(tab.title);
                 link["dormant"] = json!(tab.dormant);
                 tabs.push(link);
             }
-            if !seen.contains(&list.active_tab_id) {
-                return Err(invalid);
-            }
-            json!({"windowId": list.window_id, "activeTabId": tab_id(&list.window_id,list.active_tab_id),
+
+            json!({"windowId": list.window_id, "activeTabId": TabRef::checked(&list.window_id, list.active_tab_id).ok_or(invalid)?.key(),
                    "tabs": tabs})
         }
-        (Query::Tab(read), Outcome::Context(context)) => {
-            let tab = context
-                .tab
-                .filter(|t| Some(t) == read.tab.as_ref())
-                .ok_or(invalid)?;
+        Outcome::Context(context) => {
+            let tab = context.tab.ok_or(invalid)?;
             let kind = context.target.and_then(|t| t.kind).ok_or(invalid)?;
             let state = context.selection.and_then(|s| s.state).ok_or(invalid)?;
             json!({
-                "windowId": tab.window_id, "tabId": tab_id(&tab.window_id, tab.tab_id),
+                "windowId": tab.window_id, "tabId": tab.key(),
                 "target": target(kind).ok_or(invalid)?,
                 "selection": selection(state).ok_or(invalid)?,
             })
         }
-        (Query::Settings(_), Outcome::Settings(s)) => settings(uri, s).ok_or(invalid)?,
-        (Query::Locations(_), Outcome::Locations(l)) => {
+        Outcome::Settings(s) => settings(uri, s).ok_or(invalid)?,
+        Outcome::Locations(l) => {
             let folders = l
                 .folders
                 .into_iter()
@@ -193,17 +190,16 @@ pub(super) fn project(
                 .ok_or(invalid)?;
             json!({"folders": folders})
         }
-        (Query::History(_), Outcome::History(h)) => {
+        Outcome::History(h) => {
             let mut visits = Vec::with_capacity(h.visits.len());
             for visit in h.visits {
                 visits.push(json!({"path":path(visit.path).ok_or(invalid)?, "visitedAtMs":visit.visited_at_ms}));
             }
             json!({"visits": visits})
         }
-        (Query::About(_), Outcome::About(a)) => {
+        Outcome::About(a) => {
             json!({"version":a.version, "mcpVersion":env!("CARGO_PKG_VERSION")})
         }
-        _ => return Err(invalid),
     };
     value["schemaVersion"] = json!(SCHEMA);
     value["status"] = json!("ok");
@@ -213,6 +209,16 @@ pub(super) fn project(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::TABS;
+    use drift_context::v1::{ContextResult, CurrentContextReply, read_resource::Query};
+
+    fn from_wire(uri: &str, query: Query, result: ContextResult) -> Result<Value, ContextError> {
+        let reply = CurrentContextReply {
+            request_id: 1,
+            result: Some(result),
+        };
+        super::project(uri, reply.for_request(1, &query)?)
+    }
     use drift_context::v1::{
         ContextSelection, ContextTarget, RecentContext, ResolvedSelection, TabRef, WorkContext,
     };
@@ -225,7 +231,7 @@ mod tests {
             window_id: window.clone(),
             tab_id: u64::MAX,
         };
-        let link = super::project(
+        let link = from_wire(
             crate::CURRENT,
             Query::Current(Default::default()),
             ContextResult {
@@ -236,7 +242,7 @@ mod tests {
             },
         )
         .unwrap();
-        let index = super::project(
+        let index = from_wire(
             TABS,
             Query::Tabs(Default::default()),
             ContextResult {
@@ -259,7 +265,7 @@ mod tests {
         let lookup = crate::query(uri).unwrap();
         assert_eq!(lookup, Query::Tab(crate::ReadTabContext { tab: Some(tab) }));
         assert_eq!(
-            super::project(
+            from_wire(
                 uri,
                 lookup,
                 ContextResult {
@@ -278,11 +284,13 @@ mod tests {
         let result = ContextResult {
             outcome: Some(Outcome::Settings(SettingsContext {
                 ui_scale: 125,
+                show_navigation_buttons: Some(true),
+                drag_extra_width: Some(0),
                 always_show_tab_numbers: true,
                 ..Default::default()
             })),
         };
-        let value = super::project(
+        let value = from_wire(
             APPEARANCE,
             crate::query(APPEARANCE).unwrap(),
             result.clone(),
@@ -290,7 +298,17 @@ mod tests {
         .unwrap();
         assert_eq!(value["appearance"]["uiScale"], 125);
         assert!(value.get("tabs").is_none() && value.get("general").is_none());
-        let all = super::project(SETTINGS, crate::query(SETTINGS).unwrap(), result).unwrap();
+        let interaction = from_wire(
+            INTERACTION,
+            crate::query(INTERACTION).unwrap(),
+            result.clone(),
+        )
+        .unwrap();
+        assert_eq!(interaction["interaction"]["showNavigationButtons"], true);
+        assert_eq!(interaction["interaction"]["dragExtraWidth"], 0);
+        assert!(interaction.get("appearance").is_none() && interaction.get("general").is_none());
+        let all = from_wire(SETTINGS, crate::query(SETTINGS).unwrap(), result).unwrap();
+        assert_eq!(interaction["interaction"], all["interaction"]);
         assert_eq!(value["appearance"], all["appearance"]);
         assert_eq!(all["tabs"]["alwaysShowNumbers"], true);
     }
@@ -298,7 +316,7 @@ mod tests {
     fn project(state: State) -> Result<Value, ContextError> {
         let work = WorkContext {
             tab: Some(TabRef {
-                window_id: "w".into(),
+                window_id: "0123456789abcdef0123456789abcdef".into(),
                 tab_id: u64::MAX,
             }),
             target: Some(ContextTarget {
@@ -310,7 +328,7 @@ mod tests {
         let query = Query::Tab(crate::ReadTabContext {
             tab: work.tab.clone(),
         });
-        super::project(
+        from_wire(
             "",
             query,
             ContextResult {
@@ -321,9 +339,8 @@ mod tests {
 
     #[test]
     fn public_shape_retains_uint64_and_raw_units_without_exposing_revision() {
-        let items = vec![ItemTarget {
+        let items = vec![ContextItem {
             kind: ItemKind::File.into(),
-            expected_identity: None,
             path: Some(Representation::UnitsLe(vec![67, 0, 58, 0, 92, 0, 0, 216]).into()),
         }];
         let value = project(State::Resolved(ResolvedSelection { items })).unwrap();
@@ -332,8 +349,8 @@ mod tests {
             json!({
                 "schemaVersion": 2,
                 "status": "ok",
-                "windowId": "w",
-                "tabId": "w-18446744073709551615",
+                "windowId": "0123456789abcdef0123456789abcdef",
+                "tabId": "0123456789abcdef0123456789abcdef-18446744073709551615",
                 "target": { "kind": "recent", "filter": null },
                 "selection": {
                     "status": "resolved",
@@ -350,7 +367,7 @@ mod tests {
             value["selection"],
             json!({ "status": "unavailable", "reason": "pending" })
         );
-        let items = vec![ItemTarget::default()];
+        let items = vec![ContextItem::default()];
         assert_eq!(
             project(State::Resolved(ResolvedSelection { items })),
             Err(ContextError::Unavailable)
@@ -360,7 +377,7 @@ mod tests {
             Err(ContextError::Unavailable)
         );
         assert_eq!(
-            super::project(
+            from_wire(
                 TABS,
                 Query::Tabs(Default::default()),
                 ContextResult::default()

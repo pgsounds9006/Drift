@@ -1,27 +1,34 @@
-use crate::v1::{Placement, PlacementPreview, placement_preview::Effect};
+use crate::v1::{Empty, Placement, PlacementPreview, placement_preview::Outcome};
 
 impl Placement {
     #[must_use]
     pub fn preview(self) -> PlacementPreview {
-        let (effect, final_index) = match (self.source_index, self.gap) {
-            (_, None) => (Effect::Outside, None),
-            (_, Some(gap)) if gap > self.count => (Effect::Invalid, None),
-            (None, Some(gap)) => (Effect::Insert, Some(gap)),
-            (Some(old), _) if old >= self.count => (Effect::Invalid, None),
+        let outcome = match (self.source_index, self.gap) {
+            (_, None) => Outcome::Outside(Empty {}),
+            (_, Some(gap)) if gap > self.count => Outcome::Invalid(Empty {}),
+            (None, Some(gap)) => Outcome::InsertAt(gap),
+            (Some(old), _) if old >= self.count => Outcome::Invalid(Empty {}),
             (Some(old), Some(gap)) => {
                 let index = gap - u64::from(old < gap);
-                let change = if old == index {
-                    Effect::Unchanged
+                if old == index {
+                    Outcome::UnchangedAt(index)
                 } else {
-                    Effect::Move
-                };
-                (change, Some(index))
+                    Outcome::MoveTo(index)
+                }
             }
         };
         PlacementPreview {
-            effect: effect.into(),
-            final_index,
+            outcome: Some(outcome),
         }
+    }
+}
+
+impl PlacementPreview {
+    pub fn changes_order(&self) -> bool {
+        matches!(
+            self.outcome,
+            Some(Outcome::InsertAt(_) | Outcome::MoveTo(_))
+        )
     }
 }
 
@@ -32,15 +39,16 @@ mod tests {
 
     #[test]
     fn preview_is_replayable_and_distinguishes_external_items_from_reordering() {
-        for (source_index, gap, effect, index) in [
-            (None, Some(3), Effect::Insert, Some(3)),
-            (Some(0), Some(3), Effect::Move, Some(2)),
-            (Some(2), Some(0), Effect::Move, Some(0)),
-            (Some(1), Some(1), Effect::Unchanged, Some(1)),
-            (Some(1), Some(2), Effect::Unchanged, Some(1)),
-            (Some(3), Some(2), Effect::Invalid, None),
-            (None, Some(4), Effect::Invalid, None),
-            (Some(1), None, Effect::Outside, None),
+        assert!(!PlacementPreview::default().changes_order());
+        for (source_index, gap, expected, changes_order) in [
+            (None, Some(3), Outcome::InsertAt(3), true),
+            (Some(0), Some(3), Outcome::MoveTo(2), true),
+            (Some(2), Some(0), Outcome::MoveTo(0), true),
+            (Some(1), Some(1), Outcome::UnchangedAt(1), false),
+            (Some(1), Some(2), Outcome::UnchangedAt(1), false),
+            (Some(3), Some(2), Outcome::Invalid(Empty {}), false),
+            (None, Some(4), Outcome::Invalid(Empty {}), false),
+            (Some(1), None, Outcome::Outside(Empty {}), false),
         ] {
             let input = Placement {
                 count: 3,
@@ -50,7 +58,8 @@ mod tests {
             let preview = Placement::decode(&*input.encode_to_vec())
                 .unwrap()
                 .preview();
-            assert_eq!((preview.effect(), preview.final_index), (effect, index));
+            assert_eq!(preview.outcome, Some(expected));
+            assert_eq!(preview.changes_order(), changes_order);
             assert_eq!(
                 PlacementPreview::decode(&*preview.encode_to_vec()).unwrap(),
                 preview

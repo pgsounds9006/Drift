@@ -1,0 +1,182 @@
+# Add one bilingual entry with each user-visible change. At release time
+# rename [unreleased] to ["x.y.z"]. Keep published entries unchanged.
+["0.11.0"]
+features = [
+  { ko = "폴더 우클릭 → 공간 사용량 분석으로 하위 폴더별 크기를 봅니다. 빈 곳을 우클릭하면 현재 폴더를 분석합니다.", en = "Right-click a folder and choose Analyze space usage for a breakdown. Right-click blank space to analyze the current folder." },
+  { ko = "여러 항목을 분석하면 폴더만 크기순으로 비교합니다.", en = "Analyze a selection to compare only its folders by size." },
+  { ko = "분석은 새 탭에서 진행됩니다. 탭을 전환하거나 원래 탭을 닫아도 계속됩니다.", en = "Analysis runs in a new tab, even if you switch tabs or close the original one." },
+  { ko = "분석 중지로 작업을 취소합니다. 탭을 닫으면 실행과 상세 내역이 사라집니다.", en = "Stop analysis cancels a scan. Closing the tab discards the scan and its breakdown." },
+  { ko = "화살표로 내역을 펼치거나 폴더를 더블클릭해 그 안의 사용 비율을 봅니다.", en = "Use the arrow to expand a folder or double-click to see usage within it." },
+  { ko = "이름·크기 열을 클릭해 분석 탭마다 따로 정렬합니다.", en = "Click Name or Size to sort each analysis tab independently." },
+  { ko = "‘폴더 열기’로 선택한 폴더를 새 탭에서 엽니다.", en = "Choose Open folder to open the selected folder in a new tab." },
+  { ko = "재시작하면 열어 둔 분석 탭과 대상 폴더만 복원합니다.", en = "Restarting restores open analysis tabs and their target folders only." },
+  { ko = "다시 분석이나 F5로 같은 탭에서 원본을 새로 읽습니다.", en = "Choose Analyze again or press F5 to rescan in the same tab." },
+  { ko = "주소창에 drift://tabs를 입력해 탭을 선택하거나 주소를 복사합니다.", en = "Enter drift://tabs to switch tabs or copy a tab address." },
+  { ko = "같은 창에서 탭 주소를 입력하면 해당 탭으로 이동합니다. 닫으면 주소가 만료됩니다.", en = "Enter a tab address in the same window to activate it. Closing the tab expires its address." },
+  { ko = "분석 탭의 주소창에는 대상과 상태가 보입니다. 클릭하거나 복사하면 탭 주소를 얻습니다.", en = "The address bar shows the analysis target and status. Click it to see the tab address or use Copy." },
+  { ko = "집계한 폴더부터 크기가 표시됩니다. 취소해도 표시된 값은 남습니다.", en = "Sizes appear as each folder finishes and remain visible if you cancel." },
+  { ko = "재시작하면 동일한 폴더의 마지막 크기와 분석 시각을 목록에 복원합니다.", en = "After restart, matching folders show their last measured size and time." },
+  { ko = "폴더 크기에 마우스를 올려 바이트 수와 분석 시각을 봅니다.", en = "Hover over a folder size for the byte count and scan time." },
+  { ko = "부분 분석은 이전 확정값을 유지합니다. 확정값이 없으면 부분 합계는 ≈, 미확인은 —로 표시합니다. 마우스를 올려 이유를 봅니다.", en = "Incomplete scans keep confirmed sizes. Otherwise ≈ marks a subtotal and — an unknown size. Hover for details." },
+  { ko = "크기 열을 클릭하면 폴더도 용량순으로 정렬됩니다. 크기를 모르면 폴더 그룹 끝에 둡니다.", en = "Click Size to sort folders by usage. Unknown sizes come last within the folder group." },
+]
+improvements = [
+  { ko = "하위 폴더가 많은 위치의 분석 속도를 높였습니다.", en = "Faster analysis for folders with many subfolders." },
+]
+fixes = [
+  { ko = "MCP가 방문 기록의 선택을 확인하지 못해도 선택이 없다고 알리지 않습니다.", en = "MCP no longer reports an empty selection when it cannot verify selected history entries." },
+  { ko = "휴지통 복원 후 Ctrl+Z는 복원이 확인된 항목만 되돌립니다.", en = "After a restore, Ctrl+Z only recycles verified items from that request." },
+  { ko = "이동·이름 변경 전 경로를 확인할 수 없으면 Ctrl+Z로 항목을 삭제하지 않습니다.", en = "Ctrl+Z won't delete a moved or renamed item if its old path is unknown." },
+  { ko = "새 폴더가 같은 이름의 파일로 바뀌면 이름 편집과 실행 취소를 막습니다.", en = "Drift skips inline rename and undo if a file replaces the new folder." },
+]
+
+["0.10.1"]
+features = [
+  { ko = "주소창에서 %USERPROFILE% 같은 환경 변수로 시작하는 경로를 입력하면 Enter로 열거나 Ctrl+Space로 하위 폴더를 찾을 수 있습니다.", en = "Start an address with an environment variable such as %USERPROFILE%. Press Enter to open it or Ctrl+Space to browse subfolders." },
+]
+fixes = [
+  { ko = "주소창에 로컬 또는 공유 폴더의 파일 경로를 입력하고 Enter를 누르면 현재 폴더를 유지하고 연결된 앱으로 파일을 엽니다.", en = "Enter a local or network file path in the address bar and press Enter to open the file in its associated app while keeping the current folder." },
+  { ko = "‘지금 업데이트’로 종료할 때도 마지막 창 위치와 크기, 최대화 상태를 저장합니다.", en = "Drift now saves the last window position, size and maximized state when quitting through Update now." },
+]
+
+["0.10.0"]
+features = [
+  { ko = "Alt+1~9로 사용자 로케이션의 첫 아홉 항목 중 하나를 현재 탭에서 엽니다.", en = "Press Alt+1–9 to open one of the first nine Custom Locations in the current tab." },
+  { ko = "설정 → 단축키에서 탭 전환(기본 Ctrl+1~9)과 사용자 로케이션 이동(기본 Alt+1~9) 중 한쪽을 바꾸면 두 키 조합이 서로 바뀝니다.", en = "In Settings → Keyboard Shortcuts, changing Switch tabs (Ctrl+1–9 by default) or Go to Custom Location (Alt+1–9 by default) swaps the two ranges." },
+  { ko = "설정 → 단축키에서 동작 이름이나 키 조합으로 검색할 수 있습니다.", en = "Search by action or key combination in Settings → Keyboard Shortcuts." },
+  { ko = "설정 → 단축키에서 키를 클릭해 변경하거나 +로 추가하고 ×로 제거할 수 있습니다. 첫 번째 키가 대표 단축키입니다.", en = "In Settings → Keyboard Shortcuts, click a key to change it, + to add an alias or × to remove one. The first shortcut is primary." },
+  { ko = "단축키 입력 중 중복된 동작이나 사용할 수 없는 조합을 표시합니다. Enter로 저장하고 Esc로 취소합니다.", en = "Shortcut recording identifies conflicts and unavailable combinations. Press Enter to save or Esc to cancel." },
+  { ko = "설정 → 단축키에서 한 동작 또는 전체 단축키를 기본값으로 복원할 수 있습니다.", en = "In Settings → Keyboard Shortcuts, restore defaults for one action or all shortcuts." },
+  { ko = "Backspace로 이전 위치로 돌아갑니다. 텍스트를 편집할 때는 글자를 지웁니다.", en = "Press Backspace to go back. While editing text, Backspace still deletes characters." },
+  { ko = "설정 → 모양 → 이름 말줄임 위치에서 파일 목록·로케이션·탭의 긴 이름을 가운데(기본값) 또는 끝에서 줄일 수 있습니다.", en = "In Settings → Appearance → Shorten long names, choose Middle (default) or End for file lists, Locations and tabs." },
+]
+improvements = [
+  { ko = "왼쪽 탐색 영역은 ‘로케이션’, 직접 관리하는 폴더는 ‘사용자 로케이션’으로 표시합니다.", en = "The navigation pane is now called Locations. Folders you manage are called Custom Locations." },
+  { ko = "Alt를 누르면 사용자 로케이션의 아이콘과 펼침 화살표 자리에 선택 탭과 같은 강조색으로 번호가 표시됩니다. 키를 교환하면 Ctrl로 표시합니다.", en = "Hold Alt to see numbers in the selected tab’s accent color in place of Custom Location icons and arrows. Hold Ctrl after swapping the shortcuts." },
+]
+fixes = [
+  { ko = "드라이브가 연결된 뒤 Windows 숨김 정책이 바뀌어도 로케이션에 자동으로 반영됩니다.", en = "The Locations pane now reflects changes to Windows drive visibility policies even after a drive connects." },
+]
+
+["0.9.0"]
+features = [
+  { ko = "주소창에 C:만 입력해도 Ctrl+Space로 하위 폴더를 보거나 Enter로 루트를 엽니다.", en = "Type C: and press Ctrl+Space to list folders or Enter to open the root." },
+  { ko = "Ctrl+Space는 전체 선택한 경로를 이어 가고 부분 선택 시 그 지점부터 끝까지 바꿉니다.", en = "Ctrl+Space extends a fully selected path or replaces it from a partial selection onward." },
+  { ko = "주소창에서 Ctrl+Space로 하위 폴더를 열고 방향키와 Tab 또는 클릭으로 이어 갑니다. Enter로 이동하고 Esc로 후보를 닫습니다.", en = "Press Ctrl+Space in the address bar. Pick subfolders with arrows and Tab or click. Enter navigates. Esc dismisses." },
+]
+fixes = [
+  { ko = "새 폴더의 생성 알림이 늦게 와도 입력 중인 이름이 사라지지 않습니다.", en = "A delayed notification for a new folder no longer interrupts renaming it." },
+  { ko = "이번 버전부터 ‘지금 업데이트’로 다음 버전을 설치하면 열린 탭과 활성 탭이 복원됩니다.", en = "Starting with this version, Update now reopens Drift and restores your tabs and active tab." },
+  { ko = "Win+E로 Windows 탐색기가 바로 열리던 PC에서도 설정 → 일반에서 ‘Win + E로 Drift 실행’과 ‘빠른 실행’을 모두 켜면 트레이의 Drift가 Win+E를 처리합니다. 두 설정은 기본적으로 꺼져 있습니다.", en = "On PCs where Win+E opened File Explorer directly, Drift can now handle Win+E from the tray. Enable both Open Drift with Win + E and Quick Launch in Settings → General. Both are off by default." },
+]
+improvements = [
+  { ko = "왼쪽 트리의 드라이브 이름을 C:처럼 표시합니다.", en = "Drive labels in the tree now read C:, D: and so on." },
+  { ko = "공유 폴더가 응답하지 않아도 다른 드라이브를 탐색할 수 있도록 동시 조회를 제한합니다.", en = "Concurrent reads are limited so stalled shares don’t block other drives." },
+  { ko = "Ctrl+Shift+N이나 빈 곳 우클릭 → 새 폴더로 만들면 이름 전체가 선택됩니다. Enter로 확정하거나 Esc로 기본 이름을 유지하세요.", en = "Ctrl+Shift+N or right-clicking empty space and choosing New folder selects the whole name. Press Enter to confirm or Esc to keep the default." },
+  { ko = "목록을 필터링한 상태에서 새 폴더를 만들면 필터를 닫고 새 폴더를 표시합니다.", en = "Creating a folder in a filtered list closes the filter to show the new folder." },
+  { ko = "기존 탭을 자동으로 가져옵니다. 새로 저장한 탭은 이전 버전에서 열 수 없습니다.", en = "Tabs migrate automatically. Older versions cannot read newly saved tabs." },
+  { ko = "방문 기록·휴지통·전체 검색에서 이름 아래에 경로를 표시합니다. ‘항목’을 누르면 이름순, ‘위치’ 또는 ‘원래 위치’를 누르면 경로순으로 정렬합니다.", en = "History, Recycle Bin and global search now show paths below names. Click Item to sort by name, or Location or Original location to sort by path." },
+  { ko = "전체 검색을 재정렬하면 선택한 항목이 모두 로드될 때 선택이 복원됩니다.", en = "After reordering global results, selection returns when all selected items load." },
+  { ko = "창을 좁혀도 목록의 열과 너비를 유지합니다. Shift+휠이나 가로 스크롤바로 나머지 열을 볼 수 있습니다.", en = "Narrow windows keep your list columns and their widths. Use Shift+mouse wheel or the horizontal scrollbar to see the remaining columns." },
+  { ko = "가로 스크롤 후 F2를 누르면 이름 편집칸이 보입니다.", en = "After horizontal scrolling, F2 brings the rename field into view." },
+  { ko = "설정 → 일반 → Win + E로 Drift 실행에서 이 PC에 빠른 실행이 필요한 경우와 단축키 감지를 시작하지 못한 경우를 안내합니다.", en = "Settings → General → Open Drift with Win + E now tells you when your PC needs Quick Launch or Drift could not start listening for the shortcut." },
+]
+
+["0.8.0"]
+features = [
+  { ko = "Ctrl+Z로 휴지통 이동·복원, 이름 변경, 새 폴더 만들기, 복사·이동을 최대 30단계까지 실행 취소할 수 있습니다. 한 창의 탭들이 이력을 공유합니다.", en = "Press Ctrl+Z to undo up to 30 file operations across tabs in the same window, including recycling, restoring, renaming, folder creation, copying, and moving." },
+  { ko = "Ctrl+Y 또는 Ctrl+Shift+Z로 실행 취소한 파일 작업을 다시 실행합니다. 다른 파일 작업을 완료하면 다시 실행할 이력이 지워집니다.", en = "Press Ctrl+Y or Ctrl+Shift+Z to redo an undone file operation. Completing a new operation clears the redo history." },
+  { ko = "복사를 실행 취소하면 복사본을 휴지통으로 옮깁니다. 다시 실행하면 원본이 바뀌었어도 처음 복사한 내용을 복원합니다.", en = "Undoing a copy moves the copy to the Recycle Bin. Redo restores that copy even if the source has changed." },
+]
+improvements = [
+  { ko = "휴지통에서 Delete, Shift+Delete 또는 우클릭의 영구 삭제를 선택하면 Windows 휴지통의 확인창이 열립니다.", en = "Press Delete or Shift+Delete in the Recycle Bin, or right-click and choose Delete permanently, to see the Windows Recycle Bin confirmation." },
+  { ko = "영구 삭제나 덮어쓰기처럼 안전하게 되돌릴 수 없는 작업 뒤에는 Ctrl+Z를 눌러도 그 이전 작업이 취소되지 않습니다.", en = "After an operation that cannot be safely reversed, such as permanent deletion or overwriting a file, Ctrl+Z will not undo an older operation." },
+  { ko = "휴지통을 사용할 수 없는 위치에서는 복사나 새 폴더 만들기를 실행 취소해도 결과물을 영구 삭제하지 않고 그대로 둡니다.", en = "Where recycling is unavailable, undoing a copy or folder creation leaves the item in place to prevent permanent deletion." },
+]
+fixes = [
+  { ko = "공유 폴더에서 Delete나 우클릭 삭제를 선택하면 Windows가 휴지통을 사용할 수 없는 경우 영구 삭제 여부를 묻습니다. ‘아니요’를 누르면 파일이 유지됩니다.", en = "When you press Delete or right-click and choose Delete on a network share, Windows asks before deleting permanently if recycling is unavailable. Choose No to keep the file." },
+]
+
+["0.7.2"]
+features = [
+  { ko = "휴지통에서 이름, 원래 위치, 삭제된 날짜, 크기, 수정한 날짜를 한 줄로 확인할 수 있습니다. 기본 순서는 최근에 삭제한 항목부터입니다.", en = "The Recycle Bin shows name, original location, date deleted, size, and date modified in one row, with the most recently deleted items first." },
+  { ko = "휴지통에서 항목을 더블클릭하거나 선택 후 Enter를 누르면 원래 위치로 복원합니다. 우클릭 메뉴에서 복원하거나 원래 경로를 복사할 수도 있습니다.", en = "Double-click a Recycle Bin item or press Enter to restore the selection to its original location. Right-click to restore or copy the original path." },
+  { ko = "휴지통에서 Delete 또는 Shift+Delete를 누르거나 우클릭 메뉴에서 영구 삭제를 선택하면 확인 후 선택한 항목만 영구 삭제합니다.", en = "In the Recycle Bin, press Delete or Shift+Delete, or right-click and choose Delete permanently. Only the selected items are permanently removed after confirmation." },
+  { ko = "방문 기록에서 폴더 이름, 위치, 방문한 날짜를 열로 표시합니다. 우클릭으로 폴더를 열거나 상위 폴더에서 위치를 확인할 수 있습니다.", en = "History shows folder name, location, and date visited in columns. Right-click to open the folder or show it in its parent folder." },
+  { ko = "방문 기록에서 선택한 폴더를 우클릭하면 폴더나 경로를 복사할 수 있습니다.", en = "Right-click selected folders in History to copy them or their paths." },
+  { ko = "방문 기록에서 여러 항목을 선택하고 Delete를 누르거나 우클릭 메뉴에서 제거하면 폴더는 그대로 두고 선택한 기록만 지웁니다.", en = "Select multiple visits in History and press Delete or right-click to remove them. The folders stay in place." },
+  { ko = "전체 검색에서 이름, 위치, 수정한 날짜, 크기 열을 클릭하면 검색 결과 전체가 정렬됩니다.", en = "In global search, click Name, Location, Date modified, or Size to sort all results across pages." },
+]
+improvements = [
+  { ko = "휴지통과 방문 기록에서도 열 제목을 클릭해 정렬할 수 있습니다. 휴지통·방문 기록·전체 검색에서 열 경계를 끌면 현재 탭의 열 너비가 바뀌고, 더블클릭하면 기본 너비로 돌아갑니다.", en = "Click column headings to sort the Recycle Bin and History. In these views and global search, drag a column edge to resize it for the current tab or double-click the edge to reset its width." },
+  { ko = "휴지통·방문 기록·전체 검색에서 Ctrl 또는 Shift를 누른 채 클릭하거나 오른쪽 빈 공간에서 끌어 여러 항목을 선택할 수 있습니다. 선택한 항목을 우클릭해도 다중 선택이 유지됩니다.", en = "In the Recycle Bin, History, and global search, Ctrl-click, Shift-click, or drag from the empty space on the right to select multiple items. Right-clicking a selected item keeps the selection." },
+  { ko = "긴 파일 이름을 펼칠 때 마지막 열 오른쪽의 빈 공간까지 사용합니다. 이 공간을 클릭하면 선택이 해제되고, 끌면 범위 선택이 시작됩니다.", en = "Expanded file names can now use the space after the last column. Clicking there still clears the selection, and dragging starts a selection rectangle." },
+]
+fixes = [
+  { ko = "방문 기록과 설정 → 조작에 빠져 있던 아이콘을 표시합니다.", en = "Restored missing icons for History and Settings → Interaction." },
+  { ko = "포인터를 파일 이름의 생략 표시(...) 가까이 옮기면 주변의 잘린 이름이 함께 펼쳐집니다. 클릭하거나 끌면 포인터 아래의 항목이 반응합니다.", en = "Move the pointer near an ellipsis (...) to expand nearby truncated file names together. Clicking or dragging still targets the item under the pointer." },
+]
+
+["0.7.1"]
+features = [
+  { ko = "설정 → 조작 → 파일 드래그 범위의 기본값은 ‘마지막 열까지’입니다. ‘직접 지정’을 선택하면 파일 이름 뒤의 범위를 0~64px에서 4px씩 조절할 수 있습니다. 범위 안에서 끌면 파일을 집고, 밖에서 끌면 여러 항목을 선택합니다.", en = "Settings → Interaction → File drag area defaults to Through last column. Choose Custom to extend the area past the file name by 0–64 px in 4 px steps. Drag inside to pick up files or outside to draw a selection." },
+  { ko = "MCP에서 drift://settings/interaction을 읽으면 뒤로·앞으로 버튼 표시 여부와 파일 드래그 범위를 확인할 수 있습니다.", en = "Read drift://settings/interaction in MCP to check the Back and Forward button setting and file drag area." },
+]
+improvements = [
+  { ko = "주소창 왼쪽의 뒤로·앞으로 버튼 표시 옵션을 설정 → 일반에서 설정 → 조작으로 옮겼습니다. 기본값은 꺼짐이며 기존 설정은 유지됩니다.", en = "The option to show Back and Forward buttons beside the address bar moved from Settings → General to Settings → Interaction. It is off by default and keeps your previous choice." },
+  { ko = "활성 탭과 현재 설정 분류는 본문과 이어지는 배경으로 표시합니다. 선택을 바꿔도 이름의 글자 굵기는 일정합니다.", en = "The active tab and settings category share the content background. Their labels keep the same font weight as you switch." },
+]
+fixes = [
+  { ko = "설정 → 모양에서 앱 배율에 맞춰 강조색 선택 칸의 너비를 조정해 ‘색상 선택’ 문구가 잘리는 문제를 고쳤습니다.", en = "In Settings → Appearance, the accent color field now scales with the app so the Choose color label fits." },
+]
+
+["0.7.0"]
+features = [
+  { ko = "Drift에서 파일이나 폴더를 하나 이상 선택해 왼쪽 휴지통이나 열린 휴지통 탭에 놓으면 휴지통으로 이동합니다. Shift를 눌러도 영구 삭제되지 않으며 Ctrl이나 Alt를 누르면 이동하지 않습니다.", en = "Drag one or more files or folders in Drift onto the Recycle Bin in the sidebar or an open Recycle Bin tab to recycle them. Shift still recycles the items. Holding Ctrl or Alt cancels the drop." },
+  { ko = "Ctrl+Z로 현재 창에서 마지막으로 휴지통에 보낸 파일과 폴더를 한 번에 원래 위치로 복원합니다. 같은 이름의 항목은 덮어쓰지 않습니다.", en = "Press Ctrl+Z to restore the last batch of files and folders recycled in this window. Existing items are never overwritten." },
+  { ko = "왼쪽 위치 목록 맨 끝의 휴지통을 클릭하면 현재 탭에서, 가운데 버튼으로 클릭하면 새 탭에서 열립니다. 뒤로·앞으로 가기와 탭 복원도 지원합니다.", en = "Click Recycle Bin at the end of the sidebar list to open it in the current tab, or middle-click to open a new tab. Back, Forward and tab restoration also work for the Recycle Bin." },
+  { ko = "주소창에 drift://trash를 입력해도 휴지통이 열립니다. F5로 목록을 새로 고칠 수 있습니다.", en = "You can also enter drift://trash in the address bar to open the Recycle Bin. Press F5 to refresh the list." },
+  { ko = "휴지통에서 원래 경로와 삭제 시각을 확인할 수 있습니다. Ctrl 또는 Shift를 누르고 클릭해 여러 항목을 선택한 뒤 ‘선택 항목 복원’을 누르면 원래 위치로 돌아갑니다.", en = "Check original paths and deletion times in the Recycle Bin. Ctrl-click or Shift-click to select multiple items, then choose Restore selected to return them to their original locations." },
+]
+improvements = [
+  { ko = "Delete와 우클릭 메뉴의 삭제는 확인창 없이 휴지통으로 이동합니다. 휴지통을 쓸 수 없으면 경고하고 삭제를 중단합니다. Shift+Delete는 확인 후 영구 삭제합니다.", en = "Delete and the context menu’s Delete command now recycle items without a prompt. If recycling is unavailable, Drift warns you and stops. Shift+Delete still asks before permanently deleting items." },
+  { ko = "앱을 실행한 뒤 10분마다 업데이트를 확인합니다.", en = "Drift checks for updates every 10 minutes while running." },
+  { ko = "파일·검색 탭과 설정 항목, 버튼, 파일 목록 열 제목에 마우스를 올리거나 누르면 배경 밝기에 맞춰 표시가 달라집니다.", en = "Tabs, settings, buttons and file column headers now share hover and press feedback that adapts to the background." },
+  { ko = "활성 탭과 현재 설정 분류의 이름을 조금 더 굵게 표시합니다.", en = "The active tab and settings category now have a slightly bolder title." },
+  { ko = "키보드로 설정 분류나 탭 영역 하단 버튼에 포커스를 옮기면 이름에 밑줄을 표시합니다.", en = "Keyboard focus underlines the name of a settings category or the button below the tabs." },
+]
+fixes = [
+  { ko = "뒤로·앞으로 버튼을 표시해도 탭 영역과 주소창 사이의 여백이 일정하게 유지됩니다.", en = "Keep spacing consistent between the tabs, navigation buttons and address bar." },
+  { ko = "파일을 끌면 놓을 수 있는 폴더와 탭을 선택 색과 구분해 표시합니다. 탭이 자동으로 열려도 표시의 모서리가 둥글게 유지됩니다.", en = "Drop targets now look distinct from selections. Their highlight keeps its rounded corners when a tab opens during a drag." },
+]
+
+["0.6.0"]
+features = [
+  { ko = "폴더 응답이 늦어지면 대기 상태를 표시하고, 빈 목록에서 바로 다시 시도할 수 있습니다.", en = "See when a folder is slow to respond and retry from an empty list." },
+  { ko = "파일 작업 중 탭을 바꿔도 상태 표시줄에서 진행 여부를 확인할 수 있습니다.", en = "Track file activity in the status bar across tabs." },
+]
+improvements = [
+  { ko = "파일을 끌 때 마지막 열까지 잡을 수 있고, 오른쪽 여백에서는 범위를 선택할 수 있습니다.", en = "Drag files anywhere through the last column. Drag in the right margin to select a range." },
+  { ko = "폴더와 탭의 드롭 대상 강조, 우클릭 메뉴의 글자와 아이콘 크기를 통일했습니다.", en = "Use consistent drop highlights on tabs and folders and align text and icons in context menus." },
+  { ko = "숨김 속성과 시스템 속성이 함께 있는 항목은 파일 목록과 트리에서 숨깁니다.", en = "Hide items with both hidden and system attributes in the file list and tree." },
+]
+fixes = [
+  { ko = "트리와 파일 목록에서 조합 문자를 확정할 때 일치 항목을 건너뛰는 문제를 고쳤습니다.", en = "Keep the current match when committing composed text in either pane." },
+  { ko = "파일 작업에서 일부만 처리했거나 결과가 불확실하면 안내하고 관련 폴더를 다시 읽습니다.", en = "Report incomplete or unconfirmed file operations and refresh affected folders." },
+]
+
+["0.5.0"]
+features = [
+  { ko = "파일을 폴더나 탭에 끌어 이동하거나 복사할 수 있습니다.", en = "Drag files to folders or tabs to move or copy them." },
+  { ko = "Ctrl+Shift+N으로 폴더를 만들고 바로 이름을 바꿀 수 있습니다.", en = "Create and name a folder with Ctrl+Shift+N." },
+  { ko = "설정에서 주소창 옆에 뒤로·앞으로 버튼을 표시할 수 있습니다.", en = "Show Back and Forward buttons next to the address bar in Settings." },
+]
+improvements = [
+  { ko = "창 크기와 위치, 패널 너비, 트리 펼침과 탭별 탐색 상태를 복원합니다.", en = "Restore window placement, pane widths, expanded branches and navigation in each tab." },
+  { ko = "서버 이름 아래에 조회된 IP 주소를 표시합니다.", en = "Show resolved IP addresses under server names." },
+  { ko = "파일 아이콘에 Windows가 제공하는 문서 보호 자물쇠 등 상태 표시를 함께 보여 줍니다.", en = "Show Windows icon overlays, including the lock on protected documents." },
+]
+fixes = [
+  { ko = "파일 삭제 후 다음 항목이 선택됩니다.", en = "Select the next item after deletion." },
+  { ko = "수정한 날짜의 분이 잘리고 활성 탭에 가로선이 생기는 문제를 고쳤습니다.", en = "Keep minutes visible in the Modified column and align active tab corners." },
+]

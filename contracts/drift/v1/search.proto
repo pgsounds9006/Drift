@@ -1,7 +1,8 @@
 syntax = "proto3";
 package drift.v1;
 
-import "drift/v1/directory.proto";
+import "drift/v1/path.proto";
+import "drift/v1/index.proto";
 
 // Connection state is independent of a query. Discovery is best effort:
 // not detected does not prove that a portable provider is absent.
@@ -21,21 +22,47 @@ message SearchRequest {
   string query = 2;
   uint32 offset = 3;
   uint32 limit = 4;
+  // The provider orders the entire query before applying offset and limit.
+  enum Order {
+    ORDER_NAME = 0;
+    ORDER_LOCATION = 1;
+    ORDER_SIZE = 2;
+    ORDER_MODIFIED = 3;
+  }
+  Order order = 5;
+  bool descending = 6;
 }
 
+// Explicit index searches preserve provider results, including hidden
+// system-managed items. Folder filters operate on the visible snapshot instead.
 message SearchHit {
   PathValue path = 1; // Absolute native path, independent of the tab's address.
   bool directory = 2;
   bool hidden = 3; // Presentation only. Changing visibility does not retarget a selection.
   bool may_be_placeholder = 4; // A hint from the index, not an offline availability guarantee.
+  optional uint64 size_bytes = 5;
+  optional int64 modified_unix_ms = 6;
 }
 
+// A successful read is an explicit page, even when no items match. A
+// missing outcome is never an empty result. Echo both keys on failure too.
 message SearchResult {
   uint64 query_id = 1;
   uint32 offset = 2;
-  uint32 total = 3;
-  repeated SearchHit hits = 4; // Contiguous provider order starting at offset.
-  optional SearchError error = 5; // No hits on failure.
+  reserved 3, 4;
+  reserved "total", "hits";
+  oneof outcome {
+    SearchError error = 5;
+    SearchPage page = 6;
+  }
+}
+
+// Exactly min(limit, total - offset) consecutive hits. Offset may equal
+// total. A provider without a pinned revision cannot promise stable rows
+// across pages, even if the totals still agree.
+message SearchPage {
+  uint32 total = 1;
+  repeated SearchHit hits = 2;
 }
 
 enum SearchError {
@@ -44,4 +71,23 @@ enum SearchError {
   SEARCH_ERROR_TIMED_OUT = 2;
   SEARCH_ERROR_INVALID_RESULT = 3;
   SEARCH_ERROR_DISCONNECTED = 4;
+  SEARCH_ERROR_EXPIRED = 5; // Discard all pages before starting a new query.
+  SEARCH_ERROR_UNSUPPORTED_QUERY = 6; // Never silently change the query's meaning.
+}
+
+// The built-in index pins one revision per non-overlapping scope, in request
+// order. Keep this nonempty list and the filters fixed across all pages.
+// Other providers can continue to use SearchRequest and SearchResult directly.
+message IndexSearchRequest {
+  SearchRequest page = 1;
+  repeated IndexRevision revisions = 2;
+  repeated PathValue hidden_roots = 3; // Search only. Does not change folder totals.
+}
+
+// One globally ordered page. total counts matches in the observed set after
+// filtering. On success return a report for every scope, including zero hits.
+// If any revision has expired return only a page error, never a mixed result.
+message IndexSearchResult {
+  SearchResult page = 1;
+  repeated IndexSnapshot sources = 2;
 }

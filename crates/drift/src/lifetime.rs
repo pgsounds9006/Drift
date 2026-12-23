@@ -2,7 +2,7 @@
 use std::path::PathBuf;
 
 use async_channel::Sender;
-use drift_core::v1::{ApplicationRequest as Request, ConfigureQuickLaunch, quick_launch::State};
+use drift_core::v1::ApplicationRequest as Request;
 use gpui_kit::*;
 
 use crate::{
@@ -19,13 +19,11 @@ struct Session {
 impl Global for Session {}
 
 pub(crate) fn resident(cx: &App) -> bool {
-    cx.try_global::<Session>()
-        .is_some_and(|s| s.resident.is_some())
+    tray(cx).is_some()
 }
 
-pub(crate) fn enabled() -> bool {
-    drift_launch::configure_quick(ConfigureQuickLaunch { enabled: None })
-        .is_ok_and(|q| q.state() == State::On)
+pub(crate) fn tray(cx: &App) -> Option<&Resident> {
+    cx.try_global::<Session>()?.resident.as_ref()
 }
 
 pub(crate) fn set_resident(enabled: bool, cx: &mut App) -> bool {
@@ -35,6 +33,8 @@ pub(crate) fn set_resident(enabled: bool, cx: &mut App) -> bool {
         session.resident = Resident::start(session.send.clone());
     } else if !enabled {
         session.resident = None;
+    } else if let Some(tray) = &session.resident {
+        tray.refresh_shortcut();
     }
     let running = session.resident.is_some();
     cx.set_quit_mode(if running {

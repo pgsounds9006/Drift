@@ -1,38 +1,29 @@
 syntax = "proto3";
 package drift.v1;
 
-// The system's file-manager launch gesture is separate from in-window keys.
-// If a window already exists, bring it forward and request one ordinary new tab.
-message LaunchShortcut {
-  enum State {
-    STATE_UNAVAILABLE = 0;
-    STATE_OFF = 1;
-    STATE_ON = 2;
-    STATE_CONFLICT = 3;
-    STATE_REPAIR_REQUIRED = 4;
-  }
-  string label = 1;
-  State state = 2;
-}
-
-message ConfigureLaunchShortcut {
-  optional bool enabled = 1; // Absent means inspect only. Return the observed state.
-}
-
-// The host owns login registration. Never persist a second copy in config.toml.
-message ConfigureQuickLaunch {
+// Both registration ports accept inspection or a requested change. A successful
+// call reports the observed state, even if the requested change did not take.
+message ConfigureRegistration {
   optional bool enabled = 1; // Absent means inspect only.
 }
 
+enum RegistrationState {
+  REGISTRATION_STATE_UNAVAILABLE = 0;
+  REGISTRATION_STATE_OFF = 1;
+  REGISTRATION_STATE_ON = 2;
+  REGISTRATION_STATE_CONFLICT = 3;
+  REGISTRATION_STATE_REPAIR_REQUIRED = 4;
+}
+
+// Only the file-manager gesture has a user-visible key label.
+message LaunchShortcut {
+  string label = 1;
+  RegistrationState state = 2;
+}
+
+// The host owns login registration. Never persist a second copy in config.toml.
 message QuickLaunch {
-  enum State {
-    STATE_UNAVAILABLE = 0;
-    STATE_OFF = 1;
-    STATE_ON = 2;
-    STATE_CONFLICT = 3;
-    STATE_REPAIR_REQUIRED = 4;
-  }
-  State state = 1;
+  RegistrationState state = 1;
 }
 
 // An open request with no window restores the last session exactly once.

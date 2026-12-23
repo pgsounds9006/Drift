@@ -27,7 +27,7 @@ fn validate(record: &ReleaseRecord, release: &UpdateManifest, key: &[u8]) -> Res
         || record.published_utc.len() != 20
         || !record.published_utc.ends_with('Z')
         || record.changes.trim().is_empty()
-        || signed_manifest(key, &record.signed_update)? != *release
+        || !super::matches_installer(signed_manifest(key, &record.signed_update)?, release)
     {
         return Err("invalid release metadata or mismatched installer".into());
     }
@@ -143,11 +143,18 @@ mod tests {
         fs::write(&setup, b"first build")?;
         let release = UpdateManifest {
             format_version: 1,
+            notes: vec![],
             package_id: PACKAGE.into(),
             version: "0.1.0".into(),
             installer: Some(measure(&mut File::open(&setup)?)?),
         };
-        let manifest = release.encode_to_vec();
+        let mut publication = release.clone();
+        publication.notes.push(drift_core::v1::ReleaseNotes {
+            language: "ko".into(),
+            features: vec!["첫 배포".into()],
+            ..Default::default()
+        });
+        let manifest = publication.encode_to_vec();
         let index = SignedUpdate {
             signature: sign(&manifest),
             manifest,

@@ -2,7 +2,7 @@ use std::collections::HashSet;
 
 use crate::v1::{
     Placement, PlacementPreview, Shortcut, ShortcutDrag, ShortcutEdit, ShortcutOutcome,
-    ShortcutState, ShortcutTransition, Shortcuts, placement_preview::Effect,
+    ShortcutState, ShortcutTransition, Shortcuts, placement_preview::Outcome,
     shortcut_edit::Operation,
 };
 
@@ -15,10 +15,7 @@ impl ShortcutDrag {
             gap,
         }
         .preview();
-        self.gap = match preview.effect() {
-            Effect::Insert | Effect::Move => gap,
-            _ => None,
-        };
+        self.gap = gap.filter(|_| preview.changes_order());
         preview
     }
 
@@ -107,10 +104,10 @@ impl ShortcutState {
                 .map(|i| i as u64),
             gap: Some(gap),
         };
-        let moving = match placement.preview().effect() {
-            Effect::Insert => false,
-            Effect::Move => true,
-            Effect::Unchanged => return ShortcutOutcome::Unchanged,
+        let moving = match placement.preview().outcome {
+            Some(Outcome::InsertAt(_)) => false,
+            Some(Outcome::MoveTo(_)) => true,
+            Some(Outcome::UnchangedAt(_)) => return ShortcutOutcome::Unchanged,
             _ => return ShortcutOutcome::InvalidEdit,
         };
         // Identify the next visible item before removing the source.

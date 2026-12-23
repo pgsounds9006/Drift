@@ -1,7 +1,8 @@
 syntax = "proto3";
 package drift.v1;
 
-import "drift/v1/directory.proto";
+import "drift/v1/path.proto";
+import "drift/v1/empty.proto";
 
 // A single ordered list shared by all tabs. System roots, expansion state
 // and the active selection belong to the host and are not saved here.

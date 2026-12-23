@@ -12,13 +12,14 @@ use gpui_kit::{
     component::{Icon, menu::PopupMenu},
     div, img,
     prelude::*,
+    px,
 };
 use image::RgbaImage;
 
 use super::{Command, MenuActions};
 use crate::{
     explorer::FileAction,
-    theme::tokens::{ICON_SIZE, INSET},
+    theme::tokens::{ICON_SIZE, scaled},
 };
 
 #[derive(Clone)]
@@ -34,6 +35,7 @@ impl RowIcon {
             Command::Open if kind == MenuKind::Folder => IconName::FolderOpen,
             Command::Open => IconName::ExternalLink,
             Command::OpenTab => IconName::SquarePlus,
+            Command::Analyze => IconName::ChartPie,
             Command::Reveal => IconName::FolderOpen,
             Command::NewFolder => IconName::FolderPlus,
             Command::File(action) => match action {
@@ -93,14 +95,16 @@ impl RowIcon {
     }
 
     pub(crate) fn render(&self, enabled: bool) -> Div {
-        let slot = div().size(ICON_SIZE).flex_shrink_0();
+        let slot = div().size(scaled(ICON_SIZE)).flex_shrink_0();
         match self {
-            Self::Symbol(name) => slot.child(Icon::new(*name).size(ICON_SIZE)),
+            Self::Symbol(name) => slot.child(Icon::new(*name).size_full()),
             Self::Pixels(image) => slot.when_some(image.get(), |slot, image| {
                 slot.child(
                     div()
                         .id("menu-bitmap")
                         .size_full()
+                        // Match the small inset already present in the outline symbols.
+                        .p(scaled(px(1.)))
                         .opacity(if enabled { 1. } else { 0.5 })
                         .child(img(image.clone()).size_full())
                         .test_support(),
@@ -130,9 +134,7 @@ pub(super) fn submenu_icon(item: &MenuItem) -> Icon {
         Some(Source::Symbol(code)) => symbol(code),
         _ => None,
     };
-    Icon::new(name.unwrap_or(IconName::Layers))
-        .size(ICON_SIZE)
-        .ml(INSET)
+    Icon::new(name.unwrap_or(IconName::Layers)).size(scaled(ICON_SIZE))
 }
 
 fn render_image(bitmap: MenuBitmap) -> Option<Arc<RenderImage>> {
@@ -144,7 +146,30 @@ fn render_image(bitmap: MenuBitmap) -> Option<Arc<RenderImage>> {
         height,
         rgba,
     } = bitmap;
-    RgbaImage::from_raw(width, height, rgba).map(crate::icons::render_rgba)
+    let image = RgbaImage::from_raw(width, height, rgba)?;
+    Some(crate::icons::render_rgba(visible_artwork(image)?))
+}
+
+// Providers use different amounts of transparent padding. Normalize once
+// when decoding, keeping every nonzero-alpha pixel and the aspect ratio.
+fn visible_artwork(image: RgbaImage) -> Option<RgbaImage> {
+    let (width, height) = image.dimensions();
+    let (mut left, mut top, mut right, mut bottom) = (width, height, 0, 0);
+    for (x, y, pixel) in image.enumerate_pixels() {
+        if pixel[3] != 0 {
+            left = left.min(x);
+            top = top.min(y);
+            right = right.max(x + 1);
+            bottom = bottom.max(y + 1);
+        }
+    }
+    if right == 0 {
+        return None;
+    }
+    if (left, top, right, bottom) == (0, 0, width, height) {
+        return Some(image);
+    }
+    Some(image::imageops::crop_imm(&image, left, top, right - left, bottom - top).to_image())
 }
 
 #[cfg(test)]
@@ -200,6 +225,18 @@ mod tests {
                 0, 0, 0, 0, 210, 45, 12, 255, 12, 45, 210, 255, 127, 0, 0, 128
             ]
         );
+    }
+
+    #[test]
+    fn transparent_margins_do_not_shrink_a_menu_icon() {
+        let mut image = RgbaImage::new(32, 32);
+        assert!(visible_artwork(image.clone()).is_none());
+        image.put_pixel(7, 5, image::Rgba([1, 0, 0, 1]));
+        image.put_pixel(22, 16, image::Rgba([0, 0, 128, 128]));
+        let trimmed = visible_artwork(image).unwrap();
+        assert_eq!(trimmed.dimensions(), (16, 12));
+        assert_eq!(trimmed.get_pixel(0, 0)[3], 1);
+        assert_eq!(trimmed.get_pixel(15, 11)[3], 128);
     }
 
     #[test]

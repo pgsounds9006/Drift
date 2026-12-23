@@ -2,7 +2,8 @@ use drift_core::{
     edit_shortcuts,
     v1::{
         Empty, PathValue, Shortcut, ShortcutEdit, ShortcutOutcome, ShortcutState,
-        ShortcutTransition, path_value::Representation, shortcut_edit::Operation,
+        ShortcutTransition, path_value::Representation, placement_preview::Outcome,
+        shortcut_edit::Operation,
     },
 };
 use prost::Message;
@@ -42,7 +43,7 @@ fn a_drag_captures_the_path_and_dropping_outside_has_no_effect() {
     let folder = item("folder", b"folder");
     let mut drag = state.pick(folder.clone()).unwrap();
     assert!(drag.clone().release().is_none());
-    assert_eq!(drag.aim(0, Some(0)).final_index, Some(0));
+    assert_eq!(drag.aim(0, Some(0)).outcome, Some(Outcome::InsertAt(0)));
     let replay = drift_core::v1::ShortcutDrag::decode(drag.encode_to_vec().as_slice()).unwrap();
     assert_eq!(
         replay.release(),
@@ -51,7 +52,7 @@ fn a_drag_captures_the_path_and_dropping_outside_has_no_effect() {
             operation: Some(Operation::Put(0)),
         })
     );
-    assert_eq!(drag.aim(0, None).final_index, None);
+    assert_eq!(drag.aim(0, None).outcome, Some(Outcome::Outside(Empty {})));
     assert!(drag.release().is_none());
 }
 

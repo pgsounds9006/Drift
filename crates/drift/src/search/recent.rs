@@ -134,21 +134,17 @@ impl Recent {
 
 impl Explorer {
     pub(crate) fn is_recent(&self) -> bool {
-        self.session
-            .active_tab()
-            .is_some_and(|tab| matches!(tab.load, Some(Load::Recent(_))))
+        self.listings
+            .get(&self.session.active_tab_id)
+            .is_some_and(crate::listing::Listing::is_history)
     }
 
     pub(crate) fn record_visit(&mut self, id: u64, started_at: i64, cx: &mut Context<Self>) {
-        let Some(tab) = self
+        let Some(path) = self
             .session
-            .tabs
-            .iter()
-            .find(|t| t.id == id && !t.is_virtual())
+            .tab(id)
+            .and_then(|t| t.location()?.path_value())
         else {
-            return;
-        };
-        let Some(path) = tab.location().and_then(|l| l.path_value()) else {
             return;
         };
         self.change_recents(
@@ -176,18 +172,16 @@ impl Explorer {
     }
 
     pub(crate) fn remove_recents(&mut self, cx: &mut Context<Self>) {
-        let Some(search) = &self.active().search else {
+        if !self.is_recent() {
             return;
-        };
-        let Some(rows) = &search.recent else { return };
-        let visits: Vec<_> = search
-            .selected
-            .iter()
-            .filter_map(|(i, hit)| {
-                let (row, started_at) = rows.get(*i)?;
-                (row.item == *hit).then(|| FolderVisit {
-                    path: Some(platform::encode(hit.path.as_os_str())),
-                    started_at: *started_at,
+        }
+        let visits: Vec<_> = self
+            .active()
+            .selected_details()
+            .filter_map(|detail| {
+                Some(FolderVisit {
+                    path: Some(platform::encode(detail.path.as_os_str())),
+                    started_at: detail.time?,
                 })
             })
             .collect();
@@ -229,18 +223,15 @@ impl Explorer {
     }
 
     fn update_recent_results(&mut self, cx: &mut Context<Self>) {
-        let Some(tab) = self
-            .session
-            .tabs
-            .iter()
-            .find(|t| matches!(t.load, Some(Load::Recent(_))))
-        else {
+        let Some(tab) = self.session.tabs.iter().find(|t| t.recent().is_some()) else {
             return;
         };
-        let Some(search) = self.listings[&tab.id].search.as_ref() else {
-            return;
-        };
-        self.show_recents(tab.id, search.query.clone(), false, cx);
+        let listing = &self.listings[&tab.id];
+        let query = &tab.recent().unwrap().filter;
+        // A dormant restored tab materializes only when it is first activated.
+        if listing.field.is_some() {
+            self.show_recents(tab.id, query.clone(), false, cx);
+        }
     }
 
     pub(super) fn filter_recents(&mut self, id: u64, query: String, cx: &mut Context<Self>) {
@@ -261,48 +252,53 @@ impl Explorer {
                     return None;
                 }
                 Some((
-                    SearchRow {
-                        item: Hit {
-                            path,
-                            directory: true,
-                        },
-                        hidden: false,
-                        may_be_placeholder: false,
+                    path,
+                    Some(v.started_at),
+                    drift_core::v1::DirectoryEntry {
+                        directory: true,
+                        ..Default::default()
                     },
-                    v.started_at,
                 ))
             })
             .collect();
+        if self
+            .reduce(Action::FilterRecent(drift_core::v1::FilterRecent {
+                tab_id: id,
+                filter: needle,
+            }))
+            .is_none()
+        {
+            return;
+        }
         let listing = self.listings.get_mut(&id).unwrap();
-        let mut search = Search {
-            query,
-            total: Some(rows.len()),
-            ..Search::default()
-        };
+        let first_results = listing.rows.is_empty();
+        let previous: HashSet<_> = listing.selected_details().map(|d| d.path.clone()).collect();
+        let cursor = listing
+            .selection
+            .cursor
+            .and_then(|i| listing.details.entries.get(i as usize))
+            .map(|d| d.path.clone());
+        listing.set_details(SnapshotId::Query(self.session.last_id), rows.into_iter());
         if reset {
             listing.scroll = Default::default();
-        } else if let Some(old) = &listing.search {
-            for (i, (row, _)) in rows.iter().enumerate() {
-                if old.selected.values().any(|hit| hit == &row.item) {
-                    search.selected.insert(i, row.item.clone());
+        }
+        if (reset || first_results)
+            && let Some(first) = listing.rows.first()
+        {
+            listing.select(first.ordinal, false, false);
+        } else if !reset {
+            let mut selection = listing.selection.clone();
+            for (index, detail) in listing.details.entries.iter().enumerate() {
+                if previous.contains(&detail.path) {
+                    selection.ordinals.push(index as u64);
                 }
-                if old
-                    .cursor
-                    .and_then(|n| old.hit(n))
-                    .is_some_and(|old| old.item == row.item)
-                {
-                    search.cursor = Some(i);
+                if Some(&detail.path) == cursor.as_ref() {
+                    selection.cursor = Some(index as u64);
+                    selection.anchor = selection.cursor;
                 }
             }
+            listing.commit_selection(selection);
         }
-        search.recent = Some(rows);
-        let first_results = listing.search.as_ref().is_some_and(|s| s.total == Some(0));
-        if (reset || first_results) && search.total != Some(0) {
-            search.select(0, false);
-        }
-        self.next_query += 1;
-        listing.displayed_request = self.next_query;
-        listing.replace_search(search);
         if self.session.active_tab_id == id {
             if self.recent.has_entries() {
                 self.recent.tick(cx);
@@ -325,11 +321,9 @@ impl Explorer {
             .tabs
             .iter()
             .filter(|tab| {
-                !tab.is_virtual()
-                    && tab
-                        .location()
-                        .and_then(crate::filesystem::path)
-                        .is_some_and(|path| platform::path_key(&path) == key)
+                tab.location()
+                    .and_then(crate::filesystem::path)
+                    .is_some_and(|path| platform::path_key(&path) == key)
             })
             .max_by_key(|tab| self.recent.active_order.iter().position(|id| *id == tab.id))
             .map(|tab| tab.id);

@@ -1,6 +1,8 @@
 //! Sidebar expansion belongs to the window. It never changes tab history.
 mod children;
+mod hints;
 mod layout;
+mod restore;
 use layout::TreeLayout;
 
 use std::{
@@ -9,11 +11,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use async_channel::Receiver;
 use drift_core::{
     edit_shortcuts,
     v1::{
-        DirectoryChangeBatch, DirectoryError, ListDirectory, Shortcut, ShortcutDrag, ShortcutEdit,
+        DirectoryChange, DirectoryError, ListDirectory, Shortcut, ShortcutDrag, ShortcutEdit,
         ShortcutOutcome, ShortcutState, Shortcuts, directory_change::Change,
     },
 };
@@ -25,12 +26,12 @@ use gpui_kit::{
 
 use crate::{
     explorer::Explorer,
-    filesystem::{Batch, Host, location},
-    listing::{self, Rows, Sort},
+    filesystem::{ChildLocation, Host, location},
+    listing::{self, Rows},
     localization::{Message, text},
     places::Places,
     platform,
-    theme::tokens::{ROW_GAP, ROW_HEIGHT, TWO_LINE_HEIGHT},
+    theme::tokens::{ROW_GAP, ROW_HEIGHT},
     view::Caption,
 };
 
@@ -41,6 +42,9 @@ pub fn shortcut(path: &Path) -> Shortcut {
     }
 }
 
+// Stable across refreshes and disjoint from numeric folder occurrence IDs.
+pub(crate) const TRASH: &str = "trash";
+
 pub struct FolderTree {
     pub state: Entity<TreeState>,
     pub layout: TreeLayout,
@@ -49,8 +53,11 @@ pub struct FolderTree {
     pub hidden: HashSet<SharedString>,
     pub placeholders: HashSet<SharedString>,
     roots: Vec<TreeItem>,
-    fixed_count: usize,
+    // Root indices, excluding system locations on either side of the shortcuts.
+    pub(crate) shortcut_roots: Range<usize>,
     expanded: Vec<Range<usize>>,
+    restoring: HashMap<SharedString, Vec<PathBuf>>,
+    hints: hints::Hints,
     shortcuts: ShortcutState,
     checks: children::Checks,
     scans: HashMap<SharedString, Task<()>>,
@@ -95,6 +102,7 @@ impl FolderTree {
     pub fn level_names<'a>(
         &'a self,
         parent: Option<&SharedString>,
+        locale: crate::localization::Locale,
         cx: &'a App,
     ) -> impl Iterator<Item = (usize, &'a str)> + Clone + use<'a> {
         let tree = self.state.read(cx);
@@ -123,7 +131,19 @@ impl FolderTree {
                 (row, item)
             })
             .filter(|(_, item)| !item.is_disabled())
-            .map(|(row, item)| (row, item.label.as_ref()))
+            .map(move |(row, item)| (row, Self::label(item, locale)))
+    }
+
+    pub(crate) fn label(item: &TreeItem, locale: crate::localization::Locale) -> &str {
+        if item.id.as_ref() == TRASH {
+            return locale.text(text::TRASH_TITLE);
+        }
+        if item.is_disabled()
+            && let Some(label) = locale.text_id(item.label.as_ref())
+        {
+            return label;
+        }
+        item.label.as_ref()
     }
 
     pub fn forget_empty_branches(&mut self, cx: &mut Context<Explorer>) {
@@ -143,24 +163,25 @@ impl FolderTree {
     pub(crate) fn directory_changed(
         &mut self,
         key: &[u8],
-        batch: &DirectoryChangeBatch,
+        changes: Option<&[DirectoryChange]>,
         host: &Host,
         cx: &mut Context<Explorer>,
     ) {
-        let folder_update = batch.rescan
-            || batch.changes.iter().any(|event| match &event.change {
+        let folder_update = changes.is_none_or(|rows| {
+            rows.iter().any(|event| match &event.change {
                 Some(Change::Inserted(row) | Change::Modified(row)) => row.directory,
                 _ => false,
-            });
+            })
+        });
         if folder_update {
-            self.changed_children(key, batch, cx);
+            self.changed_children(key, changes, cx);
             self.refresh_folders(&HashSet::from([key.to_vec()]), host, cx);
             return;
         }
         // Removed names have no metadata. Only reload a branch that contained
         // such a child, or whose first enumeration has not finished yet.
-        let removed: HashSet<_> = batch
-            .changes
+        let removed: HashSet<_> = changes
+            .unwrap_or_default()
             .iter()
             .filter_map(|event| match &event.change {
                 Some(Change::Removed(name)) => platform::decode(name),
@@ -230,8 +251,10 @@ impl FolderTree {
             hidden: HashSet::new(),
             placeholders: HashSet::new(),
             roots: Vec::new(),
-            fixed_count: 0,
+            shortcut_roots: 0..0,
             expanded: Vec::new(),
+            restoring: Default::default(),
+            hints: Default::default(),
             shortcuts: ShortcutState::default(),
             checks: Default::default(),
             scans: HashMap::new(),
@@ -255,7 +278,6 @@ impl FolderTree {
 
     pub fn replace_places(&mut self, places: &Places, cx: &mut Context<Explorer>) {
         let mut state = std::mem::take(&mut self.shortcuts);
-        self.fixed_count = places.len();
         state.fixed_keys = places.fixed_keys();
         self.show_roots(places, state, cx);
     }
@@ -264,8 +286,29 @@ impl FolderTree {
         self.shortcuts.can_pin(&platform::path_key(path))
     }
 
+    // Both hints and navigation use displayed roots, never flattened tree rows
+    // or saved entries suppressed by a fixed location.
+    pub(crate) fn numbered_locations(&self) -> impl Iterator<Item = &SharedString> {
+        self.roots[self.shortcut_roots.clone()]
+            .iter()
+            .take(9)
+            .map(|root| &root.id)
+    }
+
     pub fn shortcut_count(&self) -> usize {
-        self.roots.len() - self.fixed_count
+        self.shortcut_roots.len()
+    }
+
+    pub fn trash_row(&self) -> usize {
+        self.layout.root_rows[self.shortcut_roots.end]
+    }
+
+    pub fn over_trash(&self, at: Point<Pixels>) -> bool {
+        self.layout.scroll.bounds().contains(&at)
+            && self
+                .layout
+                .visible_bounds(self.trash_row())
+                .is_some_and(|row| row.contains(&at))
     }
 
     pub fn pinned(&self, path: &Path) -> bool {
@@ -309,7 +352,7 @@ impl FolderTree {
         let mut roots: HashMap<_, _> = self
             .roots
             .drain(..)
-            .map(|item| (platform::path_key(&self.paths[&item.id]), item))
+            .filter_map(|item| Some((platform::path_key(self.paths.get(&item.id)?), item)))
             .collect();
         let fixed = places
             .iter()
@@ -319,10 +362,19 @@ impl FolderTree {
             let path = platform::decode(entry.folder.as_ref()?)?;
             Some((&entry.key, PathBuf::from(path), None))
         });
-        for (key, path, name) in fixed.chain(shortcuts) {
+        for (key, path, name) in fixed {
             let item = self.folder(path, name, roots.remove(key));
             self.roots.push(item);
         }
+        let start = self.roots.len();
+        for (key, path, name) in shortcuts {
+            let item = self.folder(path, name, roots.remove(key));
+            self.roots.push(item);
+        }
+        self.shortcut_roots = start..self.roots.len();
+        self.roots
+            .push(TreeItem::new(TRASH, text::TRASH_TITLE.id()));
+        self.hints.dirty = true;
         self.discard(roots.into_values().collect());
         self.shortcuts = state;
         self.publish(cx);
@@ -341,25 +393,17 @@ impl FolderTree {
         let gap = self
             .layout
             .gap_at(at.y - viewport.top() - offset)?
-            .max(self.fixed_count);
+            .clamp(self.shortcut_roots.start, self.shortcut_roots.end);
         let (row, edge) = self.layout.root_gap(gap)?;
-        let candidate = (gap - self.fixed_count) as u64;
+        let candidate = (gap - self.shortcut_roots.start) as u64;
         let preview = drag.aim(count, Some(candidate));
-        if !matches!(
-            preview.effect(),
-            drift_core::v1::placement_preview::Effect::Insert
-                | drift_core::v1::placement_preview::Effect::Move
-        ) {
+        if !preview.changes_order() {
             return None;
         }
         let top = (edge + offset).clamp(px(0.), viewport.size.height);
         // A gap before a row fits in its upper half, so pointing at the
         // opening never moves the target to the other side of that row.
-        let height = if row < self.layout.sizes.len() {
-            ROW_HEIGHT * 0.5 - ROW_GAP
-        } else {
-            TWO_LINE_HEIGHT
-        };
+        let height = ROW_HEIGHT * 0.5 - ROW_GAP;
         Some(Insertion {
             row,
             top,
@@ -409,8 +453,9 @@ impl FolderTree {
             root_rows.push(row);
             let end = index_branches(std::slice::from_ref(root), row, &mut self.expanded);
             sizes.resize(end, size(px(0.), ROW_HEIGHT * self.ui_scale));
-            sizes[row].height =
-                Caption::tree_height(&self.paths[&root.id], self.hide_paths) * self.ui_scale;
+            if let Some(path) = self.paths.get(&root.id) {
+                sizes[row].height = Caption::tree_height(path, self.hide_paths) * self.ui_scale;
+            }
         }
         self.layout.replace(sizes, root_rows);
     }
@@ -491,6 +536,7 @@ impl FolderTree {
             return;
         };
         self.scans.remove(id);
+        self.restoring.remove(id);
         let removed = std::mem::take(&mut item.children);
         item.clone().expanded(false);
         self.discard(removed);
@@ -500,6 +546,7 @@ impl FolderTree {
     fn discard(&mut self, mut removed: Vec<TreeItem>) {
         while let Some(mut child) = removed.pop() {
             self.scans.remove(&child.id);
+            self.restoring.remove(&child.id);
             self.paths.remove(&child.id);
             self.identities.remove(&child.id);
             self.hidden.remove(&child.id);
@@ -522,31 +569,23 @@ impl FolderTree {
         let Some(path) = self.paths.get(&id) else {
             return;
         };
-        use futures_util::future::Either;
         self.next_id += 1;
-        let request_id = self.next_id;
-        let read = match self.checks.for_expansion(&platform::path_key(path)) {
-            Some(rows) => Either::Left(async move {
-                let children = rows[children::directory_range(&rows)].to_vec();
-                Ok(listing::sorted(
-                    std::sync::Arc::new(children),
-                    Sort::default(),
-                ))
-            }),
-            None => {
-                let receiver = host.read(ListDirectory {
-                    request_id,
-                    location: Some(location(path)),
-                });
-                Either::Right(async move { folders(receiver?, request_id).await })
-            }
-        };
+        let cached = self.checks.for_expansion(&platform::path_key(path));
+        let read = host.list_locations(
+            ListDirectory {
+                request_id: self.next_id,
+                location: Some(location(path)),
+            },
+            cached,
+        );
 
         // Each branch owns its read. Collapsing it also drops its receiver.
         let key = id.clone();
         let task = cx.spawn(async move |view, cx| {
             let result = cx.background_executor().spawn(read).await;
-            let _ = view.update(cx, |view, cx| view.tree.loaded(&key, result, cx));
+            let _ = view.update(cx, |view, cx| {
+                view.tree.loaded(&key, result, &view.host, cx)
+            });
         });
         self.scans.insert(id, task);
     }
@@ -554,7 +593,8 @@ impl FolderTree {
     fn loaded(
         &mut self,
         id: &SharedString,
-        result: Result<Rows, DirectoryError>,
+        result: Result<Vec<ChildLocation>, DirectoryError>,
+        host: &Host,
         cx: &mut Context<Explorer>,
     ) {
         if self.scans.remove(id).is_none() {
@@ -576,23 +616,22 @@ impl FolderTree {
             self.state.read(cx),
         );
         let children = match result {
-            Ok(rows) => rows
-                .iter()
-                .map(|row| {
-                    let path = parent.join(&row.name);
-                    let existing = previous.remove(&path);
-                    let item = self.folder(path, None, existing);
-                    if let Some(identity) = &row.identity {
-                        self.identities.insert(item.id.clone(), identity.clone());
+            Ok(children) => children
+                .into_iter()
+                .map(|child| {
+                    let existing = previous.remove(&child.path);
+                    let item = self.folder(child.path, None, existing);
+                    if let Some(identity) = child.identity {
+                        self.identities.insert(item.id.clone(), identity);
                     } else {
                         self.identities.remove(&item.id);
                     }
-                    if row.hidden {
+                    if child.hidden {
                         self.hidden.insert(item.id.clone());
                     } else {
                         self.hidden.remove(&item.id);
                     }
-                    if row.may_be_placeholder {
+                    if child.may_be_placeholder {
                         self.placeholders.insert(item.id.clone());
                     } else {
                         self.placeholders.remove(&item.id);
@@ -610,6 +649,7 @@ impl FolderTree {
                 *item = item.clone().expanded(false).folder(false);
             }
             self.publish(cx);
+            self.resume_children(id, host, cx);
         }
     }
 }
@@ -644,19 +684,4 @@ fn find<'a>(items: &'a mut [TreeItem], id: &SharedString) -> Option<&'a mut Tree
         }
     }
     None
-}
-
-async fn folders(rx: Receiver<Batch>, request_id: u64) -> Result<Rows, DirectoryError> {
-    let mut entries = Vec::new();
-    while let Ok(batch) = rx.recv().await {
-        let batch = batch?;
-        if batch.request_id != request_id {
-            continue;
-        }
-        entries.extend(batch.entries.into_iter().filter(|entry| entry.directory));
-        if batch.complete {
-            return listing::append_sorted(Rows::default(), entries, Sort::default());
-        }
-    }
-    Err(DirectoryError::Io)
 }

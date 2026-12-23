@@ -1,0 +1,19 @@
+syntax = "proto3";
+package drift.v1;
+
+// Path and entry names share one lossless representation. Prefer text whenever
+// possible. Only the filesystem adapter interprets separators and root syntax.
+message PathValue {
+  oneof representation {
+    string text = 1;
+    bytes octets = 2;   // Uninterpreted bytes when a name is not valid UTF-8.
+    bytes units_le = 3; // Little-endian 16-bit units, including unpaired surrogates.
+  }
+}
+
+// Same numeric values as the file and folder kinds in older menu recordings.
+enum ItemKind {
+  ITEM_KIND_UNSPECIFIED = 0;
+  ITEM_KIND_FILE = 1;
+  ITEM_KIND_FOLDER = 2;
+}

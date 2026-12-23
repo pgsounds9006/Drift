@@ -3,7 +3,7 @@
 use std::thread;
 
 use async_channel::Sender;
-use drift_core::v1::{SearchAvailability, SearchError, SearchHit, SearchRequest, SearchResult};
+use drift_core::v1::{SearchAvailability, SearchError, SearchHit, SearchPage, SearchRequest};
 use everything_ipc::{
     IpcWindow,
     wm::{EVERYTHING_IPC_GET_MINOR_VERSION, EverythingClient, IpcError, RequestFlags},
@@ -74,16 +74,11 @@ pub fn start() -> Option<Sender<Job>> {
                 if reply.is_closed() {
                     continue;
                 }
-                let mut result = SearchResult {
-                    query_id: request.query_id,
-                    offset: request.offset,
-                    ..Default::default()
-                };
-                if let Err(error) = query(&mut client, &request, &mut result) {
+                let page = query(&mut client, &request);
+                if page.is_err() {
                     client = None; // Rediscover the IPC window after an engine restart.
-                    result.error = Some(error.into());
                 }
-                let _ = reply.try_send(result);
+                let _ = reply.try_send(request.reply(page));
             }
         })
         .ok()?;
@@ -93,19 +88,39 @@ pub fn start() -> Option<Sender<Job>> {
 fn query(
     client: &mut Option<EverythingClient>,
     request: &SearchRequest,
-    result: &mut SearchResult,
-) -> Result<(), SearchError> {
+) -> Result<SearchPage, SearchError> {
+    if !request.valid() {
+        return Err(SearchError::InvalidResult);
+    }
     if client.is_none() {
         *client = Some(EverythingClient::new().map_err(|err| match err {
             IpcError::NoIpcWindow => SearchError::Unavailable,
             _ => SearchError::Disconnected,
         })?);
     }
+    use drift_core::v1::search_request::Order;
+    use everything_ipc::wm::Sort;
+    let order = match (request.order(), request.descending) {
+        (Order::Name, false) => Sort::NameAscending,
+        (Order::Name, true) => Sort::NameDescending,
+        (Order::Location, false) => Sort::PathAscending,
+        (Order::Location, true) => Sort::PathDescending,
+        (Order::Size, false) => Sort::SizeAscending,
+        (Order::Size, true) => Sort::SizeDescending,
+        (Order::Modified, false) => Sort::DateModifiedAscending,
+        (Order::Modified, true) => Sort::DateModifiedDescending,
+    };
     let list = client
         .as_ref()
         .unwrap()
         .query_wait(&request.query)
-        .request_flags(RequestFlags::FullPathAndFileName | RequestFlags::Attributes)
+        .sort(order)
+        .request_flags(
+            RequestFlags::FullPathAndFileName
+                | RequestFlags::Attributes
+                | RequestFlags::Size
+                | RequestFlags::DateModified,
+        )
         .offset(request.offset)
         .max_results(request.limit)
         .call()
@@ -116,7 +131,7 @@ fn query(
     if list.offset() != request.offset || list.len() > request.limit as usize {
         return Err(SearchError::InvalidResult);
     }
-    result.hits = list
+    let hits = list
         .iter()
         .map(|item| {
             let path = item
@@ -131,11 +146,22 @@ fn query(
                 directory: attributes & FILE_ATTRIBUTE_DIRECTORY != 0,
                 hidden: attributes & FILE_ATTRIBUTE_HIDDEN != 0,
                 may_be_placeholder: super::cloud::needs_check(attributes),
+                size_bytes: item
+                    .get_size(RequestFlags::Size)
+                    .filter(|&n| n != u64::MAX && attributes & FILE_ATTRIBUTE_DIRECTORY == 0),
+                modified_unix_ms: item.get_time(RequestFlags::DateModified).and_then(|time| {
+                    let ticks =
+                        u64::from(time.dwHighDateTime) << 32 | u64::from(time.dwLowDateTime);
+                    (ticks != 0 && ticks != u64::MAX)
+                        .then_some((ticks / 10_000) as i64 - 11_644_473_600_000)
+                }),
             })
         })
         .collect::<Result<_, SearchError>>()?;
-    result.total = list.total_len() as u32;
-    Ok(())
+    Ok(SearchPage {
+        total: list.total_len() as u32,
+        hits,
+    })
 }
 
 #[test]
@@ -161,14 +187,13 @@ fn native_everything_pages() {
             query: text.clone(),
             offset,
             limit: 1,
+            ..Default::default()
         };
         let mut result = loop {
             let result = gpui_kit::block_on(provider.request(request.clone())).unwrap();
-            assert_eq!(result.error, None);
-            assert_eq!(result.query_id, request.query_id);
-            assert_eq!(result.offset, offset);
-            if result.total == 2 || std::time::Instant::now() >= until {
-                break result;
+            let page = request.check_page(&result).unwrap();
+            if page.total == 2 || std::time::Instant::now() >= until {
+                break page.clone();
             }
             std::thread::sleep(std::time::Duration::from_millis(100));
         };

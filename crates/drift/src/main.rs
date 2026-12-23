@@ -6,6 +6,7 @@ mod explorer;
 mod feedback;
 mod filesystem;
 mod icons;
+pub mod index;
 mod lifetime;
 mod listing;
 mod localization;
@@ -13,7 +14,7 @@ mod menu;
 #[cfg(feature = "onboarding")]
 mod onboarding;
 mod places;
-#[path = "platform/windows.rs"]
+#[path = "platform/windows/mod.rs"]
 mod platform;
 mod search;
 mod settings;
@@ -22,6 +23,7 @@ mod storage;
 mod theme;
 mod tree;
 mod view;
+mod window_state;
 
 #[cfg(test)]
 mod tests;
@@ -57,7 +59,7 @@ fn main() {
         return;
     }
     let guard = platform::launch::installation_guard();
-    let quick = lifetime::enabled();
+    let quick = drift_launch::quick_enabled();
     if background {
         if !quick {
             return;
@@ -121,14 +123,16 @@ fn open_window(folders: Vec<PathBuf>, address: Option<String>, cx: &mut App) -> 
     let headless = cfg!(all(feature = "driver", debug_assertions))
         && std::env::var("GPUI_KIT_DRIVER").as_deref() == Ok("stdin")
         && std::env::var("GPUI_KIT_DRIVER_FOREGROUND").as_deref() != Ok("1");
+    let placement = (!headless).then(window_state::Placement::load).flatten();
     let options = WindowOptions {
         show: !headless,
         focus: !headless,
-        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-            None,
-            size(px(1080.), px(680.)),
-            cx,
-        ))),
+        window_bounds: Some(
+            placement
+                .as_ref()
+                .and_then(|s| s.bounds(cx))
+                .unwrap_or_else(|| WindowBounds::centered(None, size(px(1080.), px(680.)), cx)),
+        ),
         window_min_size: Some(size(px(540.), px(320.))),
         ..TitleBar::window_options()
     };
@@ -145,6 +149,9 @@ fn open_window(folders: Vec<PathBuf>, address: Option<String>, cx: &mut App) -> 
             }
             view
         });
+        if let Some(placement) = placement {
+            view.update(cx, |view, cx| view.track_placement(placement, window, cx));
+        }
         lifetime::attach(&view, window, cx);
         if let Some(text) = address {
             view.update(cx, |view, cx| view.submit_address(&text, window, cx));

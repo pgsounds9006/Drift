@@ -2,7 +2,19 @@ use super::*;
 use gpui_kit::component::Disableable;
 
 pub(super) fn show_hints(modifiers: Modifiers) -> bool {
-    modifiers.control && !modifiers.alt && !modifiers.shift && !modifiers.platform
+    modifiers.control
+        && !modifiers.alt
+        && !modifiers.shift
+        && !modifiers.platform
+        && !modifiers.function
+}
+
+pub(super) fn show_alt_hints(modifiers: Modifiers) -> bool {
+    modifiers.alt
+        && !modifiers.control
+        && !modifiers.shift
+        && !modifiers.platform
+        && !modifiers.function
 }
 
 pub(super) fn title(view: &Explorer, command: Control) -> String {
@@ -59,7 +71,11 @@ pub(super) fn toolbar_button(
     });
     if let Some(reason) = disabled {
         return button
-            .accessibility_label(format!("{title}  {reason}"))
+            .accessibility_label(if reason.is_empty() {
+                title
+            } else {
+                format!("{title}  {reason}")
+            })
             .disabled(true);
     }
     button

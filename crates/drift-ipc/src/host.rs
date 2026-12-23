@@ -11,17 +11,14 @@ use std::{
     io::{self, Read, Write},
     os::windows::{fs::OpenOptionsExt, io::AsRawHandle},
 };
-use windows::{
-    Win32::{
-        Foundation::{HANDLE, HWND, LPARAM, LRESULT, WPARAM},
-        Storage::FileSystem::SECURITY_ANONYMOUS,
-        System::{Performance::QueryPerformanceCounter, Pipes::GetNamedPipeServerProcessId},
-        UI::{
-            Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
-            WindowsAndMessaging::*,
-        },
+use windows::Win32::{
+    Foundation::{HANDLE, HWND, LPARAM, LRESULT, WPARAM},
+    Storage::FileSystem::SECURITY_ANONYMOUS,
+    System::{Performance::QueryPerformanceCounter, Pipes::GetNamedPipeServerProcessId},
+    UI::{
+        Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
+        WindowsAndMessaging::*,
     },
-    core::GUID,
 };
 
 pub struct Request {
@@ -84,6 +81,7 @@ impl Reply {
         self.pipe.read_exact(message)?;
         ReadResource::decode(&*message)?
             .query
+            .filter(Query::valid)
             .ok_or_else(|| io::ErrorKind::InvalidData.into())
     }
 
@@ -116,10 +114,9 @@ struct Listener {
     legacy: u32,
 }
 
-pub fn listen(hwnd: HWND) -> Option<(String, Receiver<Request>)> {
+pub fn listen(hwnd: HWND) -> Option<Receiver<Request>> {
     let id = message::<ReadResource>()? as usize;
     let legacy = message::<ReadCurrentContext>()?;
-    let window_id = format!("{:032x}", GUID::new().ok()?.to_u128());
     let (tx, rx) = async_channel::bounded::<Request>(8);
     // SAFETY: the GUI thread owns this HWND. The subclass owns the sender
     // until WM_NCDESTROY, including when the window is closed to the tray.
@@ -133,7 +130,7 @@ pub fn listen(hwnd: HWND) -> Option<(String, Receiver<Request>)> {
             activated(hwnd);
         }
     }
-    Some((window_id, rx))
+    Some(rx)
 }
 
 unsafe extern "system" fn receive(

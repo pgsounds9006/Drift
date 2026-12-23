@@ -381,7 +381,10 @@ impl Player {
         if self.pickup.is_none() {
             let source = if from_list {
                 anchors::folder(view, &path, true)
-            } else if platform::path_key(&view.path()) == target.key {
+            } else if view
+                .current_path()
+                .is_some_and(|p| platform::path_key(&p) == target.key)
+            {
                 anchors::tab(view, view.session.active_tab_id)
             } else {
                 None

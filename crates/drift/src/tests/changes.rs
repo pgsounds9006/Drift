@@ -7,20 +7,92 @@ fn apply(app: &Fixture, cx: &mut TestAppContext, events: Vec<Change>) {
         app.view.update(cx, |view, cx| {
             view.update_directory(
                 platform::path_key(LOCAL.as_ref()),
-                DirectoryChangeBatch {
-                    changes: events
+                Some(
+                    &events
                         .into_iter()
                         .map(|change| DirectoryChange {
                             change: Some(change),
                         })
-                        .collect(),
-                    ..Default::default()
-                },
+                        .collect::<Vec<_>>(),
+                ),
                 cx,
             );
         })
     });
     cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+fn created_folder_stays_editable_when_its_watch_event_arrives_late(cx: &mut TestAppContext) {
+    for replaced in [false, true] {
+        let app = open(cx, &[LOCAL]);
+        scan(&app, vec![]);
+        cx.run_until_parked();
+        keys(&app, cx, &["ctrl-shift-n"]);
+        let (Transfer::CreateFolder(request), reply) = app.transfers.try_recv().unwrap() else {
+            panic!()
+        };
+        let name = format!("{} (2)", request.name);
+        let mut folder = DirectoryEntry {
+            directory: true,
+            identity: Some(drift_core::v1::EntryIdentity {
+                folder_key: vec![1],
+                entry_key: vec![2],
+            }),
+            ..entry(7, &name)
+        };
+        let mut target = filesystem::item_target(&PathBuf::from(LOCAL).join(&name), true);
+        target.expected_identity = folder.identity.clone().map(Box::new);
+        reply
+            .try_send(drift_core::v1::TransferResult::created(
+                target.clone(),
+                Some(folder.clone()),
+            ))
+            .unwrap();
+        cx.run_until_parked();
+        assert!(app.requests.is_empty(), "no enumeration before editing");
+        cx.update_window(app.window.into(), |_, w, cx| {
+            w.render_frame(cx);
+            let edit = app.view.read(cx).rename.as_ref().unwrap();
+            assert_eq!(edit.input.read(cx).selected_range(), 0..name.len());
+            w.input("보고", cx);
+        })
+        .unwrap();
+        folder.ordinal = 0;
+        if replaced {
+            folder.identity.as_mut().unwrap().entry_key = vec![3];
+        }
+        apply(&app, cx, vec![Change::Inserted(folder)]);
+        if replaced {
+            cx.update(|cx| {
+                let view = app.view.read(cx);
+                assert!(view.rename.is_none() && view.active().selection.ordinals.is_empty());
+                assert!(app.transfers.is_empty());
+            });
+            continue;
+        }
+        cx.update_window(app.window.into(), |_, w, cx| {
+            w.render_frame(cx);
+            assert!(
+                app.view.read(cx).rename.is_some(),
+                "late notification dismissed the editor"
+            );
+            w.input("서", cx);
+            w.press("enter", cx);
+        })
+        .unwrap();
+        let (Transfer::Rename(edit), done) = app.transfers.try_recv().unwrap() else {
+            panic!()
+        };
+        assert_eq!(edit.name, "보고서");
+        assert_eq!(edit.item, Some(target));
+        done.try_send(drift_core::v1::TransferResult {
+            result: Some(ActionResult::completed()),
+            ..Default::default()
+        })
+        .unwrap();
+        cx.run_until_parked();
+    }
 }
 
 #[gpui_kit::test]
@@ -30,7 +102,7 @@ fn f2_rename_keeps_the_extension_and_follows_the_new_row(cx: &mut TestAppContext
     cx.run_until_parked();
     cx.update_window(app.window.into(), |_, w, cx| {
         w.render_frame(cx);
-        w.click(("entry", 1_u64), cx);
+        w.click(("entry-name", 1_u64), cx);
         w.press("f2", cx);
         w.render_frame(cx);
         let edit = app.view.read(cx).rename.as_ref().unwrap();
@@ -54,7 +126,7 @@ fn f2_rename_keeps_the_extension_and_follows_the_new_row(cx: &mut TestAppContext
     finish
         .try_send(drift_core::v1::TransferResult {
             result: Some(ActionResult::completed()),
-            source_folders: vec![],
+            ..Default::default()
         })
         .unwrap();
     cx.run_until_parked();
@@ -89,7 +161,7 @@ fn rename_ignores_multiple_targets_and_respects_escape_and_extension_cancel(
         w.press("ctrl-a", cx);
         w.press("f2", cx);
         assert!(app.view.read(cx).rename.is_none());
-        w.click(("entry", 1_u64), cx);
+        w.click(("entry-name", 1_u64), cx);
         w.press("f2", cx);
         w.render_frame(cx);
         w.press("delete", cx);
@@ -132,7 +204,7 @@ fn rename_from_context_menu_and_tree_selects_a_whole_folder_name(cx: &mut TestAp
     cx.update_window(app.window.into(), |_, w, cx| {
         w.render_frame(cx);
         w.click_with_options(
-            ("entry", 4_u64),
+            ("entry-name", 4_u64),
             ClickOptions::new().with_button(MouseButton::Right),
             cx,
         );
@@ -191,7 +263,7 @@ fn rename_from_context_menu_and_tree_selects_a_whole_folder_name(cx: &mut TestAp
     reply
         .try_send(drift_core::v1::TransferResult {
             result: Some(ActionResult::completed()),
-            source_folders: vec![],
+            ..Default::default()
         })
         .unwrap();
     cx.run_until_parked();
@@ -211,7 +283,7 @@ fn a_new_row_can_move_under_a_held_pointer_without_taking_the_click(cx: &mut Tes
     let at = cx
         .update_window(app.window.into(), |_, w, cx| {
             w.render_frame(cx);
-            w.click(("entry", 7_u64), cx);
+            w.click(("entry-name", 7_u64), cx);
             let position = w.find(("entry-name", 3_u64)).bounds().center();
             w.simulate_mouse_move(position, cx);
             w.dispatch_event(
@@ -254,12 +326,69 @@ fn a_new_row_can_move_under_a_held_pointer_without_taking_the_click(cx: &mut Tes
             view.session
                 .active_tab()
                 .unwrap()
-                .snapshot
+                .snapshot()
                 .unwrap()
                 .entry_count,
             3
         );
         assert!(app.requests.is_empty() && app.opened.is_empty());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn hidden_system_items_leave_the_snapshot_and_cannot_inherit_selection(cx: &mut TestAppContext) {
+    let app = open(cx, &[LOCAL]);
+    let hidden = |id, name: &str, system_managed| DirectoryEntry {
+        hidden: true,
+        system_managed,
+        ..entry(id, name)
+    };
+    scan(
+        &app,
+        vec![
+            hidden(0, "desktop.ini", false),
+            hidden(1, "other.ini", true),
+        ],
+    );
+    cx.run_until_parked();
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        assert_eq!(app.view.read(cx).active().rows.len(), 1);
+        w.click(("entry-name", 0_u64), cx);
+        w.press("ctrl-f", cx);
+        w.render_frame(cx);
+        w.input("ini", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    apply(
+        &app,
+        cx,
+        vec![
+            Change::Modified(hidden(0, "desktop.ini", true)),
+            Change::Inserted(hidden(2, "new.ini", true)),
+        ],
+    );
+    cx.update(|cx| {
+        let list = app.view.read(cx).active();
+        assert!(list.unfiltered_rows().is_empty() && list.rows.is_empty());
+        assert!(list.selection.ordinals.is_empty());
+    });
+    apply(
+        &app,
+        cx,
+        vec![Change::Modified(hidden(0, "desktop.ini", false))],
+    );
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        w.press("escape", cx);
+        w.render_frame(cx);
+        let list = app.view.read(cx).active();
+        assert_eq!(list.rows.len(), 1);
+        assert!(list.rows[0].hidden);
+        assert_ne!(list.rows[0].ordinal, 0);
+        assert!(list.selection.ordinals.is_empty());
     })
     .unwrap();
 }
@@ -274,7 +403,7 @@ fn edits_keep_selection_but_replacements_retire_it_even_after_filter_exit(cx: &m
     cx.run_until_parked();
     cx.update_window(app.window.into(), |_, w, cx| {
         w.render_frame(cx);
-        w.click(("entry", 4_u64), cx);
+        w.click(("entry-name", 4_u64), cx);
         w.press("ctrl-f", cx);
         w.render_frame(cx);
         w.input("[", cx);
@@ -337,10 +466,7 @@ fn changes_during_a_scan_are_reconciled_and_overflow_requests_one_rescan(cx: &mu
         app.view.update(cx, |view, cx| {
             view.update_directory(
                 platform::path_key(LOCAL.as_ref()),
-                DirectoryChangeBatch {
-                    rescan: true,
-                    ..Default::default()
-                },
+                DirectoryChangeBatch::observed(1, None).changes(),
                 cx,
             );
         });
@@ -376,6 +502,43 @@ fn a_background_tab_reconciles_once_on_activation(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert!(app.requests.is_empty());
     cx.update(|cx| assert_eq!(app.view.read(cx).active().rows.len(), 2));
+}
+
+#[gpui_kit::test]
+fn watcher_before_delete_reply_keeps_the_neighbor_but_never_a_replacement(cx: &mut TestAppContext) {
+    for replaced in [false, true] {
+        let app = open(cx, &[LOCAL]);
+        scan(&app, vec![entry(8, "a"), entry(1, "b"), entry(5, "c")]);
+        cx.run_until_parked();
+        cx.update_window(app.window.into(), |_, w, cx| {
+            w.render_frame(cx);
+            w.click(("entry-name", 1_u64), cx);
+            w.press("delete", cx);
+        })
+        .unwrap();
+        let (Transfer::Delete(_), reply) = app.transfers.try_recv().unwrap() else {
+            panic!()
+        };
+        let mut events = vec![Change::Removed(platform::encode("b".as_ref()))];
+        if replaced {
+            events.push(Change::Removed(platform::encode("c".as_ref())));
+            events.push(Change::Inserted(entry(5, "c")));
+        }
+        apply(&app, cx, events);
+        reply
+            .try_send(drift_core::v1::TransferResult {
+                result: Some(ActionResult::completed()),
+                ..Default::default()
+            })
+            .unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert_eq!(
+                app.view.read(cx).active().selection.single(),
+                (!replaced).then_some(5)
+            )
+        });
+    }
 }
 
 #[gpui_kit::test]

@@ -5,13 +5,18 @@ use drift_core::v1::{OpenTerminal, control_binding::Command as Key};
 pub(crate) fn control_name(locale: Locale, command: Key) -> &'static str {
     locale.text(match command {
         Key::NewTab => text::TABS_NEW,
+        Key::NewFolder => text::MENU_NEW_FOLDER,
         Key::Search => text::SEARCH_GLOBAL,
         Key::Recent => text::SETTINGS_HISTORY,
+        Key::Undo => text::FILE_UNDO,
+        Key::Redo => text::FILE_REDO,
         Key::CloseTab => text::TABS_CLOSE,
         Key::ActivateTab => text::SETTINGS_SWITCH_TABS,
+        Key::OpenCustomLocation => text::SETTINGS_OPEN_LOCATION,
         Key::Terminal => text::TERMINAL_OPEN,
         Key::Settings => text::SETTINGS_OPEN_SHORTCUT,
         Key::Address => text::SETTINGS_EDIT_ADDRESS,
+        Key::CompletePath => text::SETTINGS_COMPLETE_PATH,
         Key::Filter => text::SEARCH_FILTER,
         Key::RevealResult => text::SETTINGS_SEARCH_LOCATION,
         Key::SelectAll => text::SELECT_ALL,
@@ -28,13 +33,27 @@ pub(crate) fn control_name(locale: Locale, command: Key) -> &'static str {
 }
 
 impl Explorer {
+    pub(crate) fn new_tab_target(&self) -> Option<Location> {
+        self.session
+            .active_tab()
+            .and_then(|tab| tab.new_tab_location())
+            .cloned()
+            .or_else(|| {
+                dirs::home_dir()
+                    .or_else(|| std::env::current_dir().ok())
+                    .map(|p| location(&p))
+            })
+    }
+
     pub(crate) fn new_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.dispatch(Action::OpenTab(location(&self.path())), window, cx);
+        if let Some(place) = self.new_tab_target() {
+            self.dispatch(Action::OpenTab(place), window, cx);
+        }
     }
 
     pub(crate) fn terminal_target(&self) -> Option<OpenTerminal> {
         let tab = self.session.active_tab()?;
-        if self.page.is_some() || tab.is_virtual() {
+        if self.page.is_some() {
             return None;
         }
         let folder = tab.location()?.path_value()?.into_owned();
@@ -46,39 +65,63 @@ impl Explorer {
     pub(crate) fn invoke_control(
         &mut self,
         command: Key,
-        tab_index: Option<u32>,
+        position: Option<u32>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
         if self.menu_session.is_some() || self.area.is_some() || cx.has_active_drag() {
             return false;
         }
-        let global = self.active().search.is_some();
+        let global = self.active().is_query_tab();
         match command {
-            Key::ShowShortcuts => self.show_page(Some(InternalUri::Shortcuts), window, cx),
+            Key::ShowShortcuts => self.show_page(Some(InternalPage::Shortcuts), window, cx),
             Key::Back if self.page.is_some() => self.show_page(None, window, cx),
             Key::Recent => self.dispatch(Action::OpenRecent(Empty {}), window, cx),
-            Key::Settings => self.show_page(Some(InternalUri::Settings), window, cx),
+            Key::Settings => self.show_page(Some(InternalPage::Settings), window, cx),
             Key::Address if self.page.is_some() || !global => self.edit_address(window, cx),
+            Key::CompletePath => return self.complete_path(window, cx),
             _ if self.page.is_some() => return false,
+            Key::Undo => self.replay(Direction::Undo, window, cx),
+            Key::Redo => self.replay(Direction::Redo, window, cx),
             Key::Back => self.dispatch(Action::Back(Empty {}), window, cx),
             Key::Forward => self.dispatch(Action::Forward(Empty {}), window, cx),
             Key::Refresh => self.dispatch(Action::Refresh(Empty {}), window, cx),
             Key::Parent if !global => {
-                let Some(parent) = crate::platform::parent(&self.path()) else {
+                let Some(parent) = self
+                    .current_path()
+                    .as_deref()
+                    .and_then(crate::platform::parent)
+                else {
                     return false;
                 };
                 self.dispatch(Action::Navigate(location(&parent)), window, cx)
             }
-            Key::Filter | Key::Address => self.focus_query(window, cx),
-            Key::RevealResult if global => self.open_result(true, window, cx),
+            Key::Filter | Key::Address if global || self.active().is_directory() => {
+                self.focus_query(window, cx)
+            }
+            Key::RevealResult if global => self.invoke_selection(ListInput::Reveal, window, cx),
             Key::Search => self.dispatch(Action::OpenSearch(Empty {}), window, cx),
+            Key::NewFolder if !global && self.page.is_none() => {
+                let Some(folder) = self.current_path() else {
+                    return false;
+                };
+                self.create_folder(&folder, window, cx)
+            }
             Key::NewTab => self.new_tab(window, cx),
             Key::CloseTab => {
                 self.dispatch(Action::CloseTab(self.session.active_tab_id), window, cx)
             }
+            Key::OpenCustomLocation => {
+                let Some(path) = position
+                    .and_then(|i| self.tree.numbered_locations().nth(i as usize))
+                    .and_then(|id| self.tree.paths.get(id))
+                else {
+                    return false;
+                };
+                self.dispatch(Action::Navigate(location(path)), window, cx)
+            }
             Key::ActivateTab => {
-                let Some(tab) = tab_index.and_then(|i| self.session.tabs.get(i as usize)) else {
+                let Some(tab) = position.and_then(|i| self.session.tabs.get(i as usize)) else {
                     return false;
                 };
                 self.dispatch(Action::ActivateTab(tab.id), window, cx)
@@ -89,14 +132,17 @@ impl Explorer {
                 };
                 self.watch_action((self.host.terminal)(request), window, cx);
             }
-            Key::SelectAll if !global && self.focus.is_focused(window) => {
+            Key::SelectAll if self.focus.is_focused(window) || self.active().trash().is_some() => {
                 let view = self.listings.get_mut(&self.session.active_tab_id).unwrap();
+                self.focus.focus(window, cx);
                 view.reveal = None;
+                let order = view.row_order();
+                let hits = order.ordinals(0..order.len());
                 let input = drift_core::v1::SelectionInput {
-                    request_id: view.displayed_request,
-                    hits: view.rows.iter().map(|row| row.ordinal).collect(),
-                    anchor: view.rows.first().map(|row| row.ordinal),
-                    cursor: view.rows.last().map(|row| row.ordinal),
+                    request_id: view.displayed.sequence(),
+                    anchor: hits.first().copied(),
+                    cursor: hits.last().copied(),
+                    hits,
                     ..Default::default()
                 };
                 if let Some(next) = view.selection.preview(input) {

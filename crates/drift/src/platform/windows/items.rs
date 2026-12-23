@@ -34,13 +34,6 @@ pub(super) fn item_array<'a>(
         // SAFETY: the item is live on this STA through the call.
         return unsafe { SHCreateShellItemArrayFromShellItem(&item) };
     }
-    struct Id(*mut Common::ITEMIDLIST);
-    impl Drop for Id {
-        fn drop(&mut self) {
-            // SAFETY: each PIDL returned by SHParseDisplayName is owned here once.
-            unsafe { CoTaskMemFree(Some(self.0.cast())) };
-        }
-    }
     let mut ids = Vec::with_capacity(paths.len());
     for path in paths {
         let name: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
@@ -49,6 +42,30 @@ pub(super) fn item_array<'a>(
         unsafe { SHParseDisplayName(PCWSTR(name.as_ptr()), None, &mut id, 0, None)? };
         ids.push(Id(id));
     }
+    selection(ids)
+}
+
+pub(super) fn virtual_items<'a>(
+    items: impl Iterator<Item = &'a IShellItem>,
+) -> windows::core::Result<IShellItemArray> {
+    let ids = items
+        .map(|item| {
+            // SAFETY: the enumerated virtual item belongs to this STA. Keep the
+            // full PIDL so the shell selects the recycled record, not its path.
+            unsafe { SHGetIDListFromObject(item) }.map(Id)
+        })
+        .collect::<windows::core::Result<Vec<_>>>()?;
+    selection(ids)
+}
+
+struct Id(*mut Common::ITEMIDLIST);
+impl Drop for Id {
+    fn drop(&mut self) {
+        // SAFETY: each Shell PIDL is owned here once.
+        unsafe { CoTaskMemFree(Some(self.0.cast())) };
+    }
+}
+fn selection(ids: Vec<Id>) -> windows::core::Result<IShellItemArray> {
     let pointers: Vec<_> = ids.iter().map(|id| id.0.cast_const()).collect();
     // SAFETY: all PIDLs remain alive for the call. Use only an array that represents the complete requested group.
     unsafe {

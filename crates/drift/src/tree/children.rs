@@ -1,7 +1,7 @@
 //! One level of lookahead. The directory and branch readers own foreground I/O.
 use super::*;
 use crate::filesystem::{self, PROBE_WORKERS};
-use drift_core::v1::{child_probe_result::Outcome, tab::Load};
+use drift_core::v1::{child_probe_result::Outcome, navigation_session::Load};
 use std::collections::VecDeque;
 
 type Key = Vec<u8>;
@@ -14,17 +14,9 @@ struct Source {
     folders: Range<usize>,
 }
 
-pub(super) fn directory_range(rows: &Rows) -> Range<usize> {
-    if rows.first().is_some_and(|row| row.directory) {
-        0..rows.partition_point(|row| row.directory)
-    } else {
-        rows.partition_point(|row| !row.directory)..rows.len()
-    }
-}
-
 impl Source {
     fn new(parent: PathBuf, rows: Rows) -> Self {
-        let folders = directory_range(&rows);
+        let folders = listing::directory_range(&rows);
         Self {
             parent,
             rows,
@@ -34,7 +26,7 @@ impl Source {
 
     fn next(&mut self) -> Option<PathBuf> {
         let i = self.folders.next()?;
-        Some(self.parent.join(&self.rows[i].name))
+        self.rows[i].resolve_location(&self.parent)
     }
 }
 
@@ -125,12 +117,17 @@ impl FolderTree {
 
     // An insertion can replace a directory at the same path. Discard that
     // answer and its pending reply before publishing the next generation.
-    pub(super) fn changed_children(&mut self, key: &[u8], batch: &DirectoryChangeBatch, cx: &App) {
-        if batch.rescan {
+    pub(super) fn changed_children(
+        &mut self,
+        key: &[u8],
+        changes: Option<&[DirectoryChange]>,
+        cx: &App,
+    ) {
+        let Some(changes) = changes else {
             self.checks.answers.retain(|path, _| !path.starts_with(key));
             self.checks.running.retain(|path, _| !path.starts_with(key));
             return;
-        }
+        };
         let folder = self
             .checks
             .source
@@ -143,7 +140,7 @@ impl FolderTree {
             })
             .map(Path::to_owned);
         let Some(folder) = folder else { return };
-        for event in &batch.changes {
+        for event in changes {
             if let Some(Change::Inserted(row) | Change::Modified(row)) = &event.change
                 && row.directory
                 && let Some(name) = row.name.as_ref().and_then(platform::decode)
@@ -242,15 +239,18 @@ impl Explorer {
         let Some(tab) = self.session.active_tab() else {
             return;
         };
-        let ready = matches!(tab.load, Some(Load::Ready(_)));
-        let snapshot = tab.snapshot.filter(|_| ready).map(|s| s.id);
+        let ready = matches!(tab.directory_load(), Some(Load::Ready(_)));
+        let snapshot = tab.snapshot().filter(|_| ready).map(|s| s.id);
         let checks = &mut self.tree.checks;
         // Keep the body cursor independent of sorting and filtering.
         if snapshot != checks.snapshot {
             checks.snapshot = snapshot;
             checks.source = snapshot.and_then(|_| {
                 let parent = filesystem::path(tab.location()?)?;
-                Some(Source::new(parent, self.listings[&tab.id].source().clone()))
+                Some(Source::new(
+                    parent,
+                    self.listings[&tab.id].unfiltered_rows().clone(),
+                ))
             });
             let parent = checks
                 .source
@@ -266,7 +266,7 @@ impl Explorer {
         // occurrence of its folder, including shortcuts and inactive tabs.
         checks.listings.clear();
         for tab in &self.session.tabs {
-            if !matches!(tab.load, Some(Load::Ready(_))) {
+            if !matches!(tab.directory_load(), Some(Load::Ready(_))) {
                 continue;
             }
             let Some(path) = tab.location().and_then(filesystem::path) else {
@@ -276,7 +276,7 @@ impl Explorer {
             if !listing.pending.current() {
                 continue;
             }
-            let rows = listing.source();
+            let rows = listing.unfiltered_rows();
             let any = rows.first().is_some_and(|r| r.directory)
                 || rows.last().is_some_and(|r| r.directory);
             let key = platform::path_key(&path);
@@ -288,10 +288,12 @@ impl Explorer {
 
     fn pump_checks(&mut self, cx: &mut Context<Self>) {
         if self.tree.is_loading()
-            || self
-                .session
-                .active_tab()
-                .is_none_or(|tab| matches!(tab.load, Some(Load::Pending(_) | Load::Search(_))))
+            || matches!(
+                self.session
+                    .active_tab()
+                    .and_then(|tab| tab.directory_load()),
+                None | Some(Load::Pending(_))
+            )
         {
             return;
         }
@@ -308,7 +310,7 @@ impl Explorer {
                     let answer = match result.await.outcome {
                         Some(Outcome::HasChildren(found)) => Some(Ok(found)),
                         Some(Outcome::Failed(code)) => Some(Err(
-                            DirectoryError::try_from(code).unwrap_or(DirectoryError::Io)
+                            DirectoryError::known(code).unwrap_or(DirectoryError::Io)
                         )),
                         Some(Outcome::Cancelled(_)) => None,
                         None => Some(Err(DirectoryError::Io)),

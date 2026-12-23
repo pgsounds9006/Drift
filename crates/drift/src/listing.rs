@@ -1,6 +1,15 @@
+pub(crate) mod analysis;
 mod changes;
+pub(crate) mod details;
 mod history;
+mod identity;
+mod order;
+mod sizes;
+pub(crate) use identity::{ListingOrigin, ScanId, SnapshotId};
+pub(crate) use sizes::{DirectoryOrder, FolderSizes, MeasuredSize, SizeCache, SizeStatus, Sizes};
+mod source;
 pub(crate) use changes::{Merged, merge};
+pub(crate) use source::{ListingSource, Trash};
 
 use std::{
     cmp::Ordering,
@@ -20,7 +29,7 @@ use crate::{
     filesystem::item_target,
     localization::{Locale, text},
     platform,
-    search::{Hit, QueryField, Search},
+    search::{Hit, QueryField},
 };
 
 #[derive(Clone, Copy, Default, Eq, PartialEq)]
@@ -53,12 +62,7 @@ impl Sort {
                 Ordering::Greater
             };
         }
-        let by_name = || natord::compare(&a.key, &b.key).then_with(|| a.name.cmp(&b.name));
-        let order = match self.column {
-            Column::Name => by_name(),
-            Column::Size => a.size.cmp(&b.size).then_with(by_name),
-            Column::Modified => a.modified.cmp(&b.modified).then_with(by_name),
-        };
+        let order = a.compare(b, self.column);
         if self.descending {
             order.reverse()
         } else {
@@ -78,6 +82,7 @@ pub struct Row {
     key: String,
     modified: Option<i64>,
     size: Option<u64>,
+    size_identity: std::sync::OnceLock<Box<sizes::Key>>,
     display: Mutex<Option<Box<RowDisplay>>>,
 }
 
@@ -86,20 +91,23 @@ struct RowDisplay {
     date: Option<SharedString>,
     short_date: Option<SharedString>,
     size: SharedString,
+    measured: Option<(MeasuredSize, SharedString)>,
 }
 
-impl TryFrom<DirectoryEntry> for Row {
-    type Error = DirectoryError;
+impl Row {
+    fn compare(&self, other: &Self, column: Column) -> Ordering {
+        let by_name =
+            || natord::compare(&self.key, &other.key).then_with(|| self.name.cmp(&other.name));
+        match column {
+            Column::Name => by_name(),
+            Column::Size => self.size.cmp(&other.size).then_with(by_name),
+            Column::Modified => self.modified.cmp(&other.modified).then_with(by_name),
+        }
+    }
 
-    fn try_from(record: DirectoryEntry) -> Result<Self, Self::Error> {
-        let name = record
-            .name
-            .as_ref()
-            .and_then(platform::decode)
-            .filter(|name| Path::new(name).file_name() == Some(name.as_os_str()))
-            .ok_or(DirectoryError::UnsupportedLocation)?;
+    pub(crate) fn new(name: OsString, record: DirectoryEntry) -> Self {
         let label = name.to_string_lossy();
-        Ok(Self {
+        Self {
             identity: record.identity.map(Arc::new),
             ordinal: record.ordinal,
             key: label.to_lowercase(),
@@ -110,12 +118,11 @@ impl TryFrom<DirectoryEntry> for Row {
             may_be_placeholder: record.may_be_placeholder,
             modified: record.modified_unix_ms,
             size: record.size_bytes,
+            size_identity: Default::default(),
             display: Mutex::new(None),
-        })
+        }
     }
-}
 
-impl Row {
     pub(crate) fn target(&self, path: &Path) -> ItemTarget {
         ItemTarget {
             expected_identity: self.identity.as_deref().cloned().map(Box::new),
@@ -123,9 +130,9 @@ impl Row {
         }
     }
 
-    pub fn display(&self, locale: Locale, show_date: bool) -> (SharedString, SharedString) {
-        // Rows can be sorted and shared without formatting them. Only a row that
-        // reaches the viewport needs a cached caption.
+    // Formatting is shared by column sizing and visible cells. Background
+    // scans and sort comparisons never format sizes or timestamps.
+    fn with_display<T>(&self, locale: Locale, read: impl FnOnce(&mut RowDisplay) -> T) -> T {
         let mut cache = self.display.lock().unwrap();
         let display = cache.get_or_insert_with(|| {
             Box::new(RowDisplay {
@@ -133,76 +140,137 @@ impl Row {
                 date: None,
                 short_date: None,
                 size: self.size_label(locale),
+                measured: None,
             })
         });
         if display.locale != locale {
             display.locale = locale;
             display.size = self.size_label(locale);
+            display.measured = None;
         }
-        let date = if show_date {
+        read(display)
+    }
+
+    pub fn display(&self, locale: Locale, show_date: bool) -> (SharedString, SharedString) {
+        self.with_display(locale, |display| {
+            let date = if show_date {
+                display
+                    .date
+                    .get_or_insert_with(|| {
+                        self.modified
+                            .and_then(platform::region::date_time)
+                            .unwrap_or_default()
+                            .into()
+                    })
+                    .clone()
+            } else {
+                SharedString::default()
+            };
+            (date, display.size.clone())
+        })
+    }
+
+    pub fn short_date(&self, locale: Locale) -> SharedString {
+        self.with_display(locale, |display| {
             display
-                .date
+                .short_date
                 .get_or_insert_with(|| {
                     self.modified
-                        .and_then(platform::region::date_time)
+                        .and_then(platform::region::date_only)
                         .unwrap_or_default()
                         .into()
                 })
                 .clone()
-        } else {
-            SharedString::default()
-        };
-        (date, display.size.clone())
+        })
     }
 
-    pub fn short_date(&self, locale: Locale) -> SharedString {
-        let mut cache = self.display.lock().unwrap();
-        cache
-            .get_or_insert_with(|| {
-                Box::new(RowDisplay {
-                    locale,
-                    date: None,
-                    short_date: None,
-                    size: self.size_label(locale),
-                })
-            })
-            .short_date
-            .get_or_insert_with(|| {
-                self.modified
-                    .and_then(platform::region::date_only)
-                    .unwrap_or_default()
-                    .into()
-            })
-            .clone()
+    pub(crate) fn modified_since(&self, time: i64) -> bool {
+        self.modified.is_some_and(|modified| modified > time)
+    }
+
+    pub(crate) fn measured_label(&self, locale: Locale, value: MeasuredSize) -> SharedString {
+        self.with_display(locale, |display| {
+            if let Some((cached, label)) = &display.measured
+                && *cached == value
+            {
+                return label.clone();
+            }
+            let label = match value.amount() {
+                None => "—".into(),
+                Some(bytes) if value.status.confirmed() => size_label(bytes, locale),
+                Some(bytes) => format!("≈{}", size_label(bytes, locale)).into(),
+            };
+            display.measured = Some((value, label.clone()));
+            label
+        })
     }
 
     fn size_label(&self, locale: Locale) -> SharedString {
         let Some(size) = self.size else {
             return SharedString::default();
         };
-        let mut n = size as f64;
-        for unit in ["b", "kb", "mb", "gb", "tb", "pb"] {
-            if n < 1024.0 {
-                let ascii = if unit == "b" {
-                    size.to_string()
-                } else {
-                    format!("{n:.1}")
-                };
-                let value = platform::region::number(&ascii, true);
-                return text::file_size(locale, unit, value).into();
-            }
-            n /= 1024.0;
-        }
-        text::file_size(
-            locale,
-            "eb",
-            platform::region::number(&format!("{n:.1}"), true),
-        )
-        .into()
+        size_label(size, locale)
     }
 }
 
+pub(crate) fn size_label(size: u64, locale: Locale) -> SharedString {
+    let mut n = size as f64;
+    for unit in ["b", "kb", "mb", "gb", "tb", "pb"] {
+        if n < 1024.0 {
+            let ascii = if unit == "b" {
+                size.to_string()
+            } else {
+                format!("{n:.1}")
+            };
+            let value = platform::region::number(&ascii, true);
+            return text::file_size(locale, unit, value).into();
+        }
+        n /= 1024.0;
+    }
+    text::file_size(
+        locale,
+        "eb",
+        platform::region::number(&format!("{n:.1}"), true),
+    )
+    .into()
+}
+
 pub type Rows = Arc<Vec<Arc<Row>>>;
+
+pub(crate) fn directory_range(rows: &Rows) -> std::ops::Range<usize> {
+    if rows.first().is_some_and(|row| row.directory) {
+        0..rows.partition_point(|row| row.directory)
+    } else {
+        rows.partition_point(|row| !row.directory)..rows.len()
+    }
+}
+
+pub(crate) async fn folders(
+    rx: async_channel::Receiver<crate::filesystem::Batch>,
+    request_id: u64,
+) -> Result<Rows, DirectoryError> {
+    let mut entries = Vec::new();
+    while let Ok(batch) = rx.recv().await {
+        let batch = batch?;
+        if batch.request_id != request_id {
+            continue;
+        }
+        entries.extend(batch.entries.into_iter().filter(|entry| entry.directory));
+        if batch.complete {
+            return append_sorted(Rows::default(), entries, DirectoryOrder::default());
+        }
+    }
+    Err(DirectoryError::Io)
+}
+
+pub(crate) fn folder_choices(rows: &Rows, prefix: &str) -> Vec<SharedString> {
+    let prefix = prefix.to_lowercase();
+    rows[directory_range(rows)]
+        .iter()
+        .filter(|row| row.key.starts_with(&prefix) && row.name.to_str().is_some())
+        .map(|row| row.label.clone())
+        .collect()
+}
 
 fn matching(source: &Rows, query: &str) -> Rows {
     if query.is_empty() {
@@ -218,20 +286,24 @@ fn matching(source: &Rows, query: &str) -> Rows {
 }
 
 /// Immutable row objects can be shared across sort orders and snapshot revisions.
-pub fn append_sorted(
+pub(crate) fn append_sorted(
     mut rows: Rows,
     entries: Vec<DirectoryEntry>,
-    order: Sort,
+    order: DirectoryOrder,
 ) -> Result<Rows, DirectoryError> {
     let index = Arc::make_mut(&mut rows);
     index.reserve(entries.len());
-    for entry in entries {
+    for entry in entries
+        .into_iter()
+        .filter(DirectoryEntry::visible_in_folder)
+    {
         index.push(Arc::new(Row::try_from(entry)?));
     }
     Ok(sorted(rows, order))
 }
 
-pub fn sorted(mut rows: Rows, order: Sort) -> Rows {
+pub(crate) fn sorted(mut rows: Rows, order: impl Into<DirectoryOrder>) -> Rows {
+    let order = order.into();
     Arc::make_mut(&mut rows).sort_by(|a, b| order.compare(a, b));
     rows
 }
@@ -254,35 +326,40 @@ pub struct Listing {
     pub pending: crate::changes::Pending,
     pub rows: Rows,
     pub field: Option<QueryField>,
-    pub filter: Option<Filter>,
-    pub search: Option<Search>,
+    pub(crate) source: ListingSource,
+    pub(crate) details: details::Details,
     pub(crate) visit_started: Option<i64>,
     pub reveal: Option<Hit>,
-    pub request_id: u64,
-    pub displayed_request: u64,
+    pub(crate) scan_id: Option<ScanId>,
+    pub(crate) displayed: SnapshotId,
     pub selection: EntrySelection,
+    // An ordinal is valid only in the current snapshot. User selection and
+    // navigation supersede it, but a watcher retiring the deleted rows does not.
+    pub(crate) delete_neighbor: Option<u64>,
     pub sort: Sort,
+    pub(crate) size_order: Sizes,
     pub(crate) folder_key: Vec<u8>,
     pub scroll: UniformListScrollHandle,
     pub scan: Option<Task<()>>,
+    pub waiting_for_folder: bool,
     pub sorting: Option<Task<()>>,
     pub(crate) column_metrics: std::cell::Cell<Option<crate::view::columns::ColumnMetrics>>,
 }
 
 impl Listing {
-    pub fn begin_snapshot(&mut self, request_id: u64) {
-        if self.displayed_request != request_id && !self.restoring_selection() {
+    pub fn begin_snapshot(&mut self, request_id: SnapshotId) {
+        if self.displayed != request_id && !self.restoring_selection() {
             self.revision += 1;
         }
         // Old rows must never accept a click with a new request's ordinals.
         // A nonempty filter may take another frame to publish the new rows.
-        if self.displayed_request != 0
-            && let Some(filter) = &mut self.filter
+        if self.displayed != SnapshotId::Empty
+            && let Some(filter) = self.source.filter_mut()
         {
             filter.select_first = false;
         }
         self.rows = Rows::default();
-        self.displayed_request = request_id;
+        self.displayed = request_id;
         self.column_metrics.set(None);
         self.reset_selection();
     }
@@ -291,32 +368,42 @@ impl Listing {
     // from another page or pass a partial selection to the shell.
     pub fn selected_targets(
         &self,
-        folder: impl FnOnce() -> std::path::PathBuf,
+        folder: impl FnOnce() -> Option<std::path::PathBuf>,
         check_identity: bool,
     ) -> Option<Vec<ItemTarget>> {
-        if let Some(search) = &self.search {
-            return search.selected_targets();
-        }
-        self.map_selection(&self.selection, folder, |path, row| {
-            if check_identity {
-                row.target(&path)
-            } else {
-                item_target(&path, row.directory)
+        match &self.source {
+            ListingSource::Trash(_) | ListingSource::Analysis(_) => None,
+            ListingSource::History => {
+                let items: Vec<_> = self
+                    .selected_details()
+                    .map(|d| item_target(&d.path, true))
+                    .collect();
+                (!items.is_empty() && items.len() == self.selection.ordinals.len()).then_some(items)
             }
-        })
+            ListingSource::Search(search) => search.selected_targets(),
+            ListingSource::Directory { .. } => {
+                self.map_selection(&self.selection, folder, |path, row| {
+                    if check_identity {
+                        row.target(&path)
+                    } else {
+                        item_target(&path, row.directory)
+                    }
+                })
+            }
+        }
     }
 
     pub fn map_selection<T>(
         &self,
         selection: &EntrySelection,
-        folder: impl FnOnce() -> std::path::PathBuf,
+        folder: impl FnOnce() -> Option<std::path::PathBuf>,
         item: impl Fn(std::path::PathBuf, &Row) -> T,
     ) -> Option<Vec<T>> {
         let count = selection.ordinals.len();
-        if count == 0 || selection.request_id != self.displayed_request {
+        if count == 0 || selection.request_id != self.displayed.sequence() {
             return None;
         }
-        Self::map_rows(&self.rows, selection, folder(), item)
+        Self::map_rows(&self.rows, selection, folder()?, item)
     }
 
     pub(crate) fn map_rows<T>(
@@ -330,7 +417,7 @@ impl Listing {
             .iter()
             .filter(|row| selection.contains(row.ordinal))
             .take(count)
-            .map(|row| item(parent.join(&row.name), row))
+            .map(|row| item(row.native_path(&parent), row))
             .collect();
         (items.len() == count).then_some(items)
     }
@@ -338,24 +425,29 @@ impl Listing {
     pub fn begin_filter(&mut self) {
         self.cancel_restore();
         self.reveal = None;
-        self.filter = Some(Filter {
+        let ListingSource::Directory { filter } = &mut self.source else {
+            return;
+        };
+        *filter = Some(Box::new(Filter {
             source: self.rows.clone(),
             original_selection: self.selection.clone(),
             original_scroll: self.scroll.clone(),
             ..Default::default()
-        });
+        }));
     }
 
     pub fn end_filter(&mut self) {
         self.cancel_restore();
-        if let Some(filter) = self.filter.take() {
+        if let ListingSource::Directory { filter } = &mut self.source
+            && let Some(filter) = filter.take()
+        {
             if !filter.query.is_empty() {
                 self.revision += 1;
             }
             self.field = None;
             self.rows = filter.source;
             self.scroll = filter.original_scroll;
-            if filter.original_selection.request_id == self.displayed_request {
+            if filter.original_selection.request_id == self.displayed.sequence() {
                 self.commit_selection(filter.original_selection);
             } else {
                 self.clear_selection();
@@ -363,12 +455,12 @@ impl Listing {
         }
     }
 
-    pub fn source(&self) -> &Rows {
-        self.filter.as_ref().map_or(&self.rows, |f| &f.source)
+    pub fn unfiltered_rows(&self) -> &Rows {
+        self.filter().map_or(&self.rows, |f| &f.source)
     }
 
     pub fn set_rows(&mut self, rows: Rows, id: u64, cx: &mut Context<Explorer>) {
-        if let Some(filter) = self.filter.as_mut() {
+        if let Some(filter) = self.source.filter_mut() {
             filter.source = rows;
             self.apply_filter(id, cx);
         } else {
@@ -377,7 +469,7 @@ impl Listing {
     }
 
     pub fn filter_by(&mut self, text: String, id: u64, cx: &mut Context<Explorer>) {
-        let Some(filter) = self.filter.as_mut() else {
+        let Some(filter) = self.source.filter_mut() else {
             return;
         };
         let query = text.trim().to_lowercase();
@@ -395,7 +487,7 @@ impl Listing {
     }
 
     fn apply_filter(&mut self, id: u64, cx: &mut Context<Explorer>) {
-        let filter = self.filter.as_mut().unwrap();
+        let filter = self.source.filter_mut().unwrap();
         filter.work = None;
         if filter.query.is_empty() {
             self.rows = filter.source.clone();
@@ -403,7 +495,7 @@ impl Listing {
         }
         let source = filter.source.clone();
         let query = filter.query.clone();
-        let current = self.displayed_request;
+        let current = self.displayed;
         filter.work = Some(cx.spawn(async move |this, cx| {
             let (matches, source, query) = cx
                 .background_executor()
@@ -416,10 +508,10 @@ impl Listing {
                 let Some(view) = this.listings.get_mut(&id) else {
                     return;
                 };
-                let Some(filter) = &mut view.filter else {
+                let Some(filter) = view.source.filter_mut() else {
                     return;
                 };
-                if view.displayed_request != current
+                if view.displayed != current
                     || filter.query != query
                     || !Arc::ptr_eq(&filter.source, &source)
                 {
@@ -434,7 +526,7 @@ impl Listing {
 
     fn show_matches(&mut self, matches: Rows) {
         self.rows = matches;
-        if let Some(filter) = &mut self.filter
+        if let Some(filter) = self.source.filter_mut()
             && std::mem::take(&mut filter.awaiting_query)
         {
             self.revision += 1;
@@ -442,7 +534,7 @@ impl Listing {
         if self.reveal_if_present() {
             return;
         }
-        if let Some(filter) = &mut self.filter
+        if let Some(filter) = self.source.filter_mut()
             && filter.select_first
             && !filter.query.is_empty()
             && self.selection.ordinals.is_empty()
@@ -454,29 +546,27 @@ impl Listing {
     }
 
     pub fn filtering(&self) -> bool {
-        self.filter.as_ref().is_some_and(|f| f.work.is_some())
+        self.filter().is_some_and(|f| f.work.is_some())
     }
 
     pub(crate) fn selection_pending(&self) -> bool {
         // Sorting filtered rows also runs the matcher, but the current query
         // and its selected items are still valid during that projection.
-        self.displayed_request == 0
+        self.displayed == SnapshotId::Empty
             || self.restoring_selection()
             || self.reveal.is_some()
-            || self.filter.as_ref().is_some_and(|f| f.awaiting_query)
+            || self.filter().is_some_and(|f| f.awaiting_query)
     }
 
     pub(crate) fn move_cursor(&mut self, key: &str, extend: bool) -> bool {
         if !matches!(key, "up" | "down" | "home" | "end" | "pageup" | "pagedown") {
             return false;
         }
-        let Some(last) = self.rows.len().checked_sub(1) else {
+        let order = self.row_order();
+        let Some(last) = order.len().checked_sub(1) else {
             return true;
         };
-        let cursor = self
-            .selection
-            .cursor
-            .and_then(|id| self.rows.iter().position(|r| r.ordinal == id));
+        let cursor = self.selection.cursor.and_then(|id| order.position(id));
         let page = || {
             let handle = self.scroll.0.borrow().base_handle.clone();
             handle
@@ -492,10 +582,37 @@ impl Listing {
             ("pagedown", Some(i)) => (i + page()).min(last),
             _ => 0,
         };
-        self.select(self.rows[index].ordinal, extend, false);
+        self.select(order.ordinal(index), extend, false);
         self.scroll
             .scroll_to_item(index, gpui_kit::ScrollStrategy::Nearest);
         true
+    }
+
+    pub(crate) fn prepare_delete(&mut self) {
+        self.delete_neighbor = None;
+        if !self.is_directory() || self.selection_pending() {
+            return;
+        }
+        let selected = |row: &Arc<Row>| self.selection.contains(row.ordinal);
+        let Some(first) = self.rows.iter().position(selected) else {
+            return;
+        };
+        self.delete_neighbor = self.rows[first..]
+            .iter()
+            .find(|row| !selected(row))
+            .or_else(|| first.checked_sub(1).map(|i| &self.rows[i]))
+            .map(|row| row.ordinal);
+    }
+
+    pub(crate) fn finish_delete(&mut self, completed: bool) {
+        if let Some(id) = self.delete_neighbor.take()
+            && completed
+            && let Some(index) = self.rows.iter().position(|row| row.ordinal == id)
+        {
+            self.select(id, false, false);
+            self.scroll
+                .scroll_to_item(index, gpui_kit::ScrollStrategy::Nearest);
+        }
     }
 
     pub(crate) fn reveal_if_present(&mut self) -> bool {
@@ -519,16 +636,14 @@ impl Listing {
         self.reveal = None;
         let mut anchor = ordinal;
         let mut hits = vec![ordinal];
+        let order = self.row_order();
         if range
             && let Some(start) = self.selection.anchor
-            && let Some(a) = self.rows.iter().position(|row| row.ordinal == start)
-            && let Some(b) = self.rows.iter().position(|row| row.ordinal == ordinal)
+            && let Some(a) = order.position(start)
+            && let Some(b) = order.position(ordinal)
         {
             anchor = start;
-            hits = self.rows[a.min(b)..=a.max(b)]
-                .iter()
-                .map(|row| row.ordinal)
-                .collect();
+            hits = order.ordinals(a.min(b)..a.max(b) + 1);
         }
         let mode = match (range, additive) {
             (_, false) => Mode::Replace,
@@ -536,7 +651,7 @@ impl Listing {
             (false, true) => Mode::Toggle,
         };
         if let Some(selection) = self.selection.preview(SelectionInput {
-            request_id: self.displayed_request,
+            request_id: self.displayed.sequence(),
             hits,
             anchor: Some(anchor),
             cursor: Some(ordinal),
@@ -547,6 +662,10 @@ impl Listing {
     }
 
     pub(crate) fn commit_selection(&mut self, selection: EntrySelection) {
+        if let Some(search) = self.source.search_mut() {
+            search.resolve_selection(&selection);
+        }
+        self.delete_neighbor = None;
         // Anchors and cursors can move without changing membership.
         if self.selection.ordinals != selection.ordinals {
             self.revision += 1;
@@ -562,7 +681,7 @@ impl Listing {
 
     fn reset_selection(&mut self) {
         self.commit_selection(EntrySelection {
-            request_id: self.displayed_request,
+            request_id: self.displayed.sequence(),
             ..Default::default()
         });
     }

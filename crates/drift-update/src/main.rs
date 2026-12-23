@@ -1,11 +1,19 @@
 //! Release tooling only. This binary is never installed.
 mod history;
+mod notes;
 
 use std::{env, fs, path::PathBuf};
 
 use drift_core::v1::{SignedUpdate, UpdateManifest};
 use drift_update::{Feed, INDEX, PACKAGE, SETUP, measure};
 use prost::Message;
+
+// Rechecking an archive must work with the original signed notes, even
+// after the publisher's local translation resources change.
+fn matches_installer(mut signed: UpdateManifest, installer: &UpdateManifest) -> bool {
+    signed.notes.clear();
+    signed == *installer
+}
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = env::args_os().skip(1);
@@ -29,14 +37,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .into_string()
         .map_err(|_| "invalid version")?;
     let manifest = root.join("manifest.pb");
-    let release = UpdateManifest {
+    let mut release = UpdateManifest {
         format_version: 1,
+        notes: Vec::new(),
         package_id: PACKAGE.into(),
         version,
         installer: Some(measure(&mut fs::File::open(root.join(SETUP))?)?),
     };
-    if mode == "prepare" {
-        fs::write(manifest, release.encode_to_vec())?;
+    if mode == "prepare" || mode == "prepare-test" {
+        release.notes = notes::for_version(&release.version, mode == "prepare-test", args.next())?;
+        let bytes = release.encode_to_vec();
+        // Reserve space for the envelope and fixed-size signature. Legacy
+        // installations accept signed indices of at most 4096 bytes.
+        if bytes.len() > 4027 {
+            return Err("release notes exceed the update index size limit".into());
+        }
+        fs::write(manifest, bytes)?;
         return Ok(());
     }
     let public_key = fs::read(args.next().ok_or("expected local public key")?)?;
@@ -66,8 +82,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("unknown command".into());
     }
     let feed = Feed { root, public_key };
-    if feed.check("0.0.0")?.as_ref() != Some(&release) {
+    let signed = feed.check("0.0.0")?.ok_or("missing signed release")?;
+    if !matches_installer(signed.clone(), &release) {
         return Err("release does not match installer".into());
+    }
+    if mode == "seal" {
+        // The public release body and internal history default to the same
+        // verified content as the in-app update offer.
+        fs::write(feed.root.join("notes.md"), notes::markdown(&signed.notes))?;
     }
     if mode == "record" {
         let mut text = || {

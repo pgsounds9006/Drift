@@ -7,6 +7,42 @@ use std::{
     path::{Component, Path, PathBuf, Prefix},
 };
 
+// Expand a leading variable once, only for typed addresses. A literal
+// percent sign elsewhere in a filename never changes its meaning.
+pub(crate) fn address_variable(text: &str) -> Option<PathBuf> {
+    let (name, tail) = text.strip_prefix('%')?.split_once('%')?;
+    if name.is_empty()
+        || name.contains(['=', '\\', '/', '\0'])
+        || !(tail.is_empty() || tail.starts_with(['\\', '/']))
+    {
+        return None;
+    }
+    let mut value = std::env::var_os(name).filter(|v| !v.is_empty())?;
+    value.push(tail);
+    Some(value.into())
+}
+
+pub(crate) fn address_path(base: Option<&Path>, text: &str) -> Option<PathBuf> {
+    if let Some(root) = address_drive(text) {
+        return Some(root);
+    }
+    let expanded = address_variable(text);
+    let input = expanded.as_deref().unwrap_or_else(|| Path::new(text));
+    (base.is_some() || input.has_root()).then(|| resolve(base, input))
+}
+
+// A bare drive in the address bar means its root, never its process-local
+// working directory. Leave drive-relative paths such as C:notes alone.
+pub(crate) fn address_drive(text: &str) -> Option<PathBuf> {
+    match text.as_bytes() {
+        [letter, b':'] if letter.is_ascii_alphabetic() => Some(PathBuf::from(format!(
+            "{}:\\",
+            char::from(letter.to_ascii_uppercase())
+        ))),
+        _ => None,
+    }
+}
+
 // Drive captions are only for the root itself, never UNC shares or drive-relative paths.
 pub fn drive_letter(path: &Path) -> Option<u8> {
     let mut parts = path.components();

@@ -1,3 +1,6 @@
+mod navigation;
+pub(crate) use navigation::ChildLocation;
+
 use std::fs::{self, DirEntry};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -25,7 +28,7 @@ pub use drift_core::v1::file_transfer::Source as Transfer;
 pub type TransferReply = Receiver<drift_core::v1::TransferResult>;
 pub type ClipboardReply = Receiver<drift_core::v1::ClipboardWrite>;
 type ShowMenu = dyn Fn(MenuRequest, Locale) -> Result<MenuContent, ActionError>;
-type FavoriteTask<T> = futures_util::future::LocalBoxFuture<'static, Result<T, ActionError>>;
+type HostTask<T> = futures_util::future::LocalBoxFuture<'static, Result<T, ActionError>>;
 
 /// Text-only clipboard requests. Native paths can contain non-Unicode names.
 pub enum ClipboardText<'a> {
@@ -36,15 +39,20 @@ pub enum ClipboardText<'a> {
 /// Keep OS effects outside the GPUI view. Tests can delay a reply without a
 /// network connection and observe copy requests without opening the clipboard.
 pub struct Host {
+    pub analyze: Box<crate::index::analysis::Analyze>,
+    pub size_cache: Option<crate::listing::SizeCache>,
     pub watches: Option<crate::changes::Watches>,
     pub icons: Option<std::rc::Rc<crate::icons::SystemIcons>>,
     pub places: crate::places::Places,
     pub shortcuts: Option<crate::shortcuts::Store>,
     #[cfg(feature = "onboarding")]
-    pub favorites: fn() -> FavoriteTask<drift_core::v1::Shortcuts>,
-    pub pin_favorite: Box<dyn Fn(PathValue) -> FavoriteTask<()>>,
+    pub favorites: fn() -> HostTask<drift_core::v1::Shortcuts>,
+    pub pin_favorite: Box<dyn Fn(PathValue) -> HostTask<()>>,
+    pub trash: fn() -> HostTask<drift_core::v1::TrashSnapshot>,
     pub scan: std::rc::Rc<Scan>,
     pub child_probe: ChildProbe,
+    pub address_file: std::rc::Rc<dyn Fn(PathBuf) -> Receiver<bool>>,
+    pub server_hints: fn(Vec<String>) -> Option<Receiver<drift_core::v1::ServerAddresses>>,
     pub search: Option<std::rc::Rc<crate::search::Provider>>,
     pub copy: Box<dyn Fn(ClipboardText<'_>) -> ActionResult>,
     pub can_paste: fn() -> bool,
@@ -62,6 +70,8 @@ impl Host {
     ) -> Self {
         platform::watch_cut_items(cx);
         Self {
+            analyze: Box::new(crate::index::analysis::start),
+            size_cache: crate::listing::SizeCache::system(),
             watches: Some(crate::changes::Watches::new(cx)),
             icons: crate::icons::SystemIcons::start(cx).map(std::rc::Rc::new),
             places: crate::places::Places::system(window, cx),
@@ -69,8 +79,11 @@ impl Host {
             #[cfg(feature = "onboarding")]
             favorites: || Box::pin(platform::quick_access::folders()),
             pin_favorite: Box::new(|folder| Box::pin(platform::quick_access::pin(folder))),
+            trash: || Box::pin(platform::trash::snapshot()),
             scan: std::rc::Rc::new(scan),
             child_probe: child_probes(),
+            address_file: std::rc::Rc::new(address_file),
+            server_hints: navigation::server_hints,
             #[cfg(feature = "everything")]
             search: Some(crate::search::Provider::new(
                 platform::everything::ID,
@@ -89,7 +102,7 @@ impl Host {
         }
     }
 
-    pub fn read(&self, request: ListDirectory) -> Result<Receiver<Batch>, DirectoryError> {
+    pub fn list_items(&self, request: ListDirectory) -> Result<Receiver<Batch>, DirectoryError> {
         let ready = self.watches.as_ref().and_then(|w| w.subscribe(&request));
         (self.scan)(request, ready)
     }
@@ -173,7 +186,9 @@ fn has_children(
         if cancelled() {
             return Ok(Outcome::Cancelled(Default::default()));
         }
-        if platform::is_directory_entry(&entry.map_err(classify)?).map_err(classify)? {
+        let metadata = entry.map_err(classify)?.metadata().map_err(classify)?;
+        let row = platform::entry_metadata(&metadata);
+        if row.directory && row.visible_in_folder() {
             return Ok(Outcome::HasChildren(true));
         }
     }
@@ -219,40 +234,152 @@ pub fn populated_folders() -> ChildProbe {
     })
 }
 
-/// A blocked OS call must not occupy a GPUI executor slot. Closing the receiver
-/// stops enumeration at the next entry or send, without waiting for the OS.
+pub(crate) const DIRECTORY_LIMIT: usize = 4;
+
+// Only a confirmed file should be launched. Let normal navigation report
+// missing or inaccessible destinations. Share the directory I/O budget.
+pub(crate) fn address_file(path: PathBuf) -> Receiver<bool> {
+    let (tx, rx) = async_channel::bounded(1);
+    directory_worker("address-file".into(), path, tx, None, |path, tx, _slot| {
+        let _ = tx.try_send(path.is_file());
+    });
+    rx
+}
+
+/// Waiting for a watch or a free slot takes no native worker. A blocked
+/// OS call keeps its slot until it actually returns, even after cancellation.
+pub(crate) fn directory_worker<T: Send + 'static>(
+    name: String,
+    folder: PathBuf,
+    output: Sender<T>,
+    ready: Option<Receiver<()>>,
+    run: impl FnOnce(PathBuf, Sender<T>, smol::lock::SemaphoreGuard<'static>) + Send + 'static,
+) {
+    let slots = platform::directory_slots(&folder);
+    bounded_worker(name, slots, output, ready, move |tx, slot| {
+        run(folder, tx, slot)
+    });
+}
+
+pub(crate) fn bounded_worker<T: Send + 'static>(
+    name: String,
+    slots: &'static smol::lock::Semaphore,
+    output: Sender<T>,
+    ready: Option<Receiver<()>>,
+    run: impl FnOnce(Sender<T>, smol::lock::SemaphoreGuard<'static>) + Send + 'static,
+) {
+    let start = move |output: Sender<T>, slot| {
+        // Spawn failure drops the sender (read error) or the watch gate
+        // (continue without a watch), just like an early worker exit.
+        let _ = thread::Builder::new().name(name).spawn(move || {
+            if !output.is_closed() {
+                run(output, slot);
+            }
+        });
+    };
+    if ready.as_ref().is_none_or(Receiver::is_closed)
+        && let Some(slot) = slots.try_acquire()
+    {
+        return start(output, slot);
+    }
+    smol::spawn(async move {
+        let cancelled = async {
+            output.closed().await;
+            None
+        };
+        let available = async {
+            // Never hold the slot needed by the registration we depend on.
+            if let Some(ready) = ready {
+                let _ = ready.recv().await;
+            }
+            Some(slots.acquire().await)
+        };
+        if let Some(slot) = smol::future::or(cancelled, available).await {
+            start(output, slot);
+        }
+    })
+    .detach();
+}
+
 pub fn scan(
     request: ListDirectory,
     ready: Option<Receiver<()>>,
 ) -> Result<Receiver<Batch>, DirectoryError> {
-    let (tx, rx) = async_channel::bounded(2);
-    thread::Builder::new()
-        .name(format!("directory-{}", request.request_id))
-        .spawn(move || {
-            // Arm before the first read so a change during enumeration isn't lost.
-            // A failed registration also closes this gate. Never wait on the UI.
-            if let Some(ready) = ready {
-                let _ = ready.recv_blocking();
-            }
-            if tx.is_closed() {
-                return;
-            }
-            if let Err(error) = enumerate(request, &tx) {
-                let _ = tx.send_blocking(Err(error));
-            }
-        })
-        .map_err(classify)?;
-    Ok(rx)
+    scan_with(request, ready, enumerate)
 }
 
-fn enumerate(request: ListDirectory, tx: &Sender<Batch>) -> Result<(), DirectoryError> {
+pub(crate) fn scan_with(
+    request: ListDirectory,
+    ready: Option<Receiver<()>>,
+    read: impl FnOnce(&Path, u64, &Sender<Batch>) -> Result<(), DirectoryError> + Send + 'static,
+) -> Result<Receiver<Batch>, DirectoryError> {
     let folder = request
         .location
         .as_ref()
         .and_then(path)
         .ok_or(DirectoryError::UnsupportedLocation)?;
-    if let Some(server) = platform::server(&folder) {
-        return platform::shares(server, request.request_id, tx);
+    let id = request.request_id;
+    let (tx, rx) = async_channel::bounded(2);
+    directory_worker(
+        format!("directory-{id}"),
+        folder,
+        tx,
+        ready,
+        move |folder, tx, _slot| {
+            if let Err(error) = read(&folder, id, &tx) {
+                let _ = tx.send_blocking(Err(error));
+            }
+        },
+    );
+    Ok(rx)
+}
+
+#[test]
+fn cancelled_reads_leave_the_watch_and_worker_queues_without_starting_io() {
+    use std::sync::mpsc::{self, RecvTimeoutError::Disconnected};
+    let (release, blocked) = async_channel::bounded::<()>(1);
+    let read = |path: &str, ready| {
+        let (started, state) = mpsc::channel();
+        let blocked = blocked.clone();
+        let request = ListDirectory {
+            request_id: 1,
+            location: Some(location(Path::new(path))),
+        };
+        let result = scan_with(request, ready, move |_, _, _| {
+            let _ = started.send(());
+            let _ = blocked.recv_blocking();
+            Ok(())
+        })
+        .unwrap();
+        (result, state)
+    };
+    // Disconnection proves the callback was discarded while its gate was
+    // still shut. The timeout only guards against a deadlock.
+    let limit = Duration::from_secs(3);
+    let (_armed, ready) = async_channel::bounded(1);
+    let (pending, state) = read(r"Q:\waiting", Some(ready));
+    drop(pending);
+    assert_eq!(state.recv_timeout(limit), Err(Disconnected));
+
+    for _ in 0..DIRECTORY_LIMIT {
+        let (pending, state) = read(r"Q:\blocked", None);
+        state.recv_timeout(limit).unwrap();
+        drop(pending); // Already inside a synchronous OS call.
+    }
+    let (queued, state) = read(r"\\?\q:\queued", None);
+    let (_local, other_drive) = read(r"R:\local", None);
+    other_drive.recv_timeout(limit).unwrap();
+    drop(queued);
+    assert_eq!(state.recv_timeout(limit), Err(Disconnected));
+
+    let (_retry, started) = read(r"Q:\retry", None);
+    drop(release);
+    started.recv_timeout(limit).unwrap();
+}
+
+fn enumerate(folder: &Path, request_id: u64, tx: &Sender<Batch>) -> Result<(), DirectoryError> {
+    if let Some(server) = platform::server(folder) {
+        return platform::shares(server, request_id, tx);
     }
     if !folder.is_absolute() {
         return Err(DirectoryError::UnsupportedLocation);
@@ -261,8 +388,10 @@ fn enumerate(request: ListDirectory, tx: &Sender<Batch>) -> Result<(), Directory
     let mut limit = 64;
     let mut since = Instant::now();
     let items: Box<dyn Iterator<Item = io::Result<DirectoryEntry>>> =
-        if let Some(items) = platform::entries(&folder) {
+        if let Some(items) = platform::entries(folder, || tx.is_closed()) {
             Box::new(items)
+        } else if tx.is_closed() {
+            return Ok(());
         } else {
             Box::new(
                 fs::read_dir(folder)
@@ -282,7 +411,7 @@ fn enumerate(request: ListDirectory, tx: &Sender<Batch>) -> Result<(), Directory
             continue;
         }
         let batch = DirectoryBatch {
-            request_id: request.request_id,
+            request_id,
             entries: std::mem::take(&mut entries),
             complete: false,
         };
@@ -293,7 +422,7 @@ fn enumerate(request: ListDirectory, tx: &Sender<Batch>) -> Result<(), Directory
         since = Instant::now();
     }
     let _ = tx.send_blocking(Ok(DirectoryBatch {
-        request_id: request.request_id,
+        request_id,
         entries,
         complete: true,
     }));
@@ -308,25 +437,27 @@ pub(crate) fn record_name(
     name: &std::ffi::OsStr,
     metadata: Option<fs::Metadata>,
 ) -> DirectoryEntry {
-    let directory = metadata.as_ref().is_some_and(|m| m.is_dir());
+    let attributes = metadata
+        .as_ref()
+        .map(platform::entry_metadata)
+        .unwrap_or_else(|| DirectoryEntry {
+            may_be_placeholder: true,
+            ..Default::default()
+        });
     let modified_unix_ms = metadata
         .as_ref()
         .and_then(|m| m.modified().ok())
         .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
         .map(|span| span.as_millis() as i64);
     DirectoryEntry {
-        identity: None,
-        ordinal: 0,
         name: Some(platform::encode(name)),
-        directory,
-        hidden: metadata.as_ref().is_some_and(platform::is_hidden),
-        may_be_placeholder: metadata.as_ref().is_none_or(platform::may_be_placeholder),
-        size_bytes: metadata.filter(|_| !directory).map(|m| m.len()),
+        size_bytes: metadata.filter(|_| !attributes.directory).map(|m| m.len()),
         modified_unix_ms,
+        ..attributes
     }
 }
 
-fn classify(error: io::Error) -> DirectoryError {
+pub(crate) fn classify(error: io::Error) -> DirectoryError {
     if let Some(specific) = error.raw_os_error().and_then(platform::native_error) {
         return specific;
     }
@@ -336,6 +467,9 @@ fn classify(error: io::Error) -> DirectoryError {
         io::ErrorKind::TimedOut => DirectoryError::TimedOut,
         io::ErrorKind::NetworkUnreachable
         | io::ErrorKind::HostUnreachable
+        | io::ErrorKind::ConnectionAborted
+        | io::ErrorKind::ConnectionReset
+        | io::ErrorKind::ConnectionRefused
         | io::ErrorKind::NotConnected => DirectoryError::Disconnected,
         _ => DirectoryError::Io,
     }

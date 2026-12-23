@@ -5,6 +5,7 @@ use drift_core::v1::{
 };
 
 pub(crate) struct SelectionArea {
+    origin: crate::listing::ListingOrigin,
     // The anchor belongs to the list. The pointer stays in the window when
     // the wheel scrolls the list underneath it.
     start: Point<Pixels>,
@@ -22,7 +23,7 @@ impl SelectionArea {
         self.preview.forget(removed);
     }
 
-    fn update(&mut self, at: Point<Pixels>, listing: &Listing, pressed: &mut Option<EntryPress>) {
+    fn update(&mut self, at: Point<Pixels>, listing: &Listing, pending_click: bool) -> bool {
         let scroll = &listing.scroll.0.borrow().base_handle;
         let viewport = scroll.bounds();
         self.pointer = at;
@@ -31,11 +32,11 @@ impl SelectionArea {
             at.clamp(&viewport.origin, &viewport.bottom_right()) - viewport.origin - self.offset;
         let area = Bounds::from_corners(self.start.min(&end), self.start.max(&end));
         let dragging = area.size.height >= px(3.) || area.size.width >= px(3.);
-        // Preserve ordinary whitespace clicks, including a small pointer jitter.
-        if pressed.is_some() && !dragging {
-            return;
+        // A press in a column outside the pickup area can still be a normal
+        // row click. Keep the existing selection until it becomes a drag.
+        if pending_click && !dragging {
+            return false;
         }
-        *pressed = None;
         let visible = Bounds::new(-self.offset, viewport.size);
         self.bounds = area.intersect(&visible);
         self.bounds.origin += self.offset;
@@ -46,11 +47,9 @@ impl SelectionArea {
             let height = row.size.height;
             let first = (area.top() / height).floor() as usize;
             let after = (area.bottom() / height).ceil() as usize;
-            let len = listing.rows.len();
-            listing.rows[first.min(len)..after.min(len)]
-                .iter()
-                .map(|r| r.ordinal)
-                .collect()
+            let order = listing.row_order();
+            let len = order.len();
+            order.ordinals(first.min(len)..after.min(len))
         } else {
             Vec::new()
         };
@@ -61,7 +60,7 @@ impl SelectionArea {
             _ => (self.base.anchor, self.base.cursor),
         };
         if let Some(next) = self.base.preview(SelectionInput {
-            request_id: listing.displayed_request,
+            request_id: listing.displayed.sequence(),
             hits,
             anchor,
             cursor,
@@ -69,6 +68,7 @@ impl SelectionArea {
         }) {
             self.preview = next;
         }
+        true
     }
 
     pub(super) fn draw(&self, accent: Hsla) -> impl IntoElement {
@@ -79,9 +79,16 @@ impl SelectionArea {
             .top(self.bounds.origin.y)
             .w(self.bounds.size.width)
             .h(self.bounds.size.height)
-            .bg(accent.opacity(0.13))
-            .border_1()
-            .border_color(accent)
+            .when(
+                self.bounds.size.width > px(0.) || self.bounds.size.height > px(0.),
+                |area| {
+                    area.min_w(px(1.))
+                        .min_h(px(1.))
+                        .bg(accent.opacity(0.13))
+                        .border_1()
+                        .border_color(accent)
+                },
+            )
             .test_support()
     }
 }
@@ -92,10 +99,17 @@ impl Explorer {
     pub(super) fn sync_area_scroll(&mut self) {
         let Some(area) = &mut self.area else { return };
         let listing = &self.listings[&self.session.active_tab_id];
-        if area.base.request_id == listing.displayed_request
-            && area.offset != listing.scroll.0.borrow().base_handle.offset()
+        if area.origin.tab() != self.session.active_tab_id
+            || area.origin.snapshot() != listing.displayed
         {
-            area.update(area.pointer, listing, &mut self.pressed);
+            self.area = None;
+            self.pressed = None;
+            return;
+        }
+        if area.offset != listing.scroll.0.borrow().base_handle.offset()
+            && area.update(area.pointer, listing, self.pressed.is_some())
+        {
+            self.pressed = None;
         }
     }
 
@@ -120,7 +134,7 @@ impl Explorer {
             .reveal = None;
         let listing = self.active();
         let press = EntryPress {
-            request_id: listing.displayed_request,
+            request_id: listing.displayed.sequence(),
             ordinal: None,
         };
         let Some(Intent::Area(base)) = listing.selection.begin_drag(press).and_then(|d| d.intent)
@@ -131,6 +145,7 @@ impl Explorer {
         let origin = event.position - scroll.bounds().origin;
         let offset = scroll.offset();
         self.area = Some(SelectionArea {
+            origin: self.listing_origin(),
             start: origin - offset,
             pointer: event.position,
             offset,
@@ -162,8 +177,8 @@ impl Explorer {
                 } else if let Some(area) = this.area.take() {
                     // Capture was lost. The re-entry point isn't the release point.
                     this.pressed = None;
-                    let listing = this.listings.get_mut(&this.session.active_tab_id).unwrap();
-                    if area.base.request_id == listing.displayed_request {
+                    if this.listing_origin() == area.origin {
+                        let listing = this.listings.get_mut(&area.origin.tab()).unwrap();
                         listing.commit_selection(area.preview);
                     }
                     cx.notify();
@@ -194,15 +209,16 @@ impl Explorer {
         let Some(mut area) = self.area.take() else {
             return;
         };
-        let listing = self.listings.get_mut(&self.session.active_tab_id).unwrap();
-        if area.base.request_id == listing.displayed_request {
-            area.update(at, listing, &mut self.pressed);
-            if commit {
-                if self.pressed.is_none() {
-                    listing.commit_selection(area.preview);
-                }
-            } else {
+        if self.listing_origin() == area.origin {
+            let listing = self.listings.get_mut(&area.origin.tab()).unwrap();
+            let selecting = area.update(at, listing, self.pressed.is_some());
+            if selecting {
+                self.pressed = None;
+            }
+            if !commit {
                 self.area = Some(area);
+            } else if selecting {
+                listing.commit_selection(area.preview);
             }
         }
         cx.notify();
@@ -216,17 +232,23 @@ impl Explorer {
         directory: bool,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
-        let selected = &self.active().selection;
-        let group =
-            selected.ordinals.len() > 1 && press.ordinal.is_some_and(|id| selected.contains(id));
-        if directory && !group && self.tree.can_pin(path) {
-            return self.shortcut_source(element, path, Some(press), cx);
-        }
-        Self::file_source(element, cx, move |view| {
-            let items = view.pick_entries(press)?;
-            view.active()
-                .map_selection(&items, || view.path(), |path, row| (path, row.directory))
-        })
+        let origin = self.listing_origin();
+        Self::file_source(
+            element,
+            cx,
+            directory && self.tree.can_pin(path),
+            move |view| {
+                if view.listing_origin() != origin {
+                    return None;
+                }
+                let items = view.pick_entries(press)?;
+                view.active().map_selection(
+                    &items,
+                    || view.current_path(),
+                    |path, row| row.target(&path),
+                )
+            },
+        )
     }
 
     pub(super) fn pick_entries(&mut self, press: EntryPress) -> Option<EntrySelection> {

@@ -49,10 +49,12 @@ impl Subscription {
         let id = request.subscription_id;
         let (armed, ready) = async_channel::bounded::<()>(1);
         let (events, input) = async_channel::bounded(MAX_EVENTS);
-        let push = events.clone();
-        thread::Builder::new()
-            .name("drift-directory-watch".into())
-            .spawn(move || {
+        filesystem::directory_worker(
+            "drift-directory-watch".into(),
+            folder,
+            events.clone(),
+            None,
+            move |folder, push, slot| {
                 let Ok(mut watcher) = notify::recommended_watcher(move |event| {
                     if let Err(TrySendError::Full(_)) = push.try_send(Some(event)) {
                         // Overflow must survive even if every pending detail is superseded.
@@ -61,9 +63,12 @@ impl Subscription {
                 }) else {
                     return;
                 };
-                if watcher.watch(&folder, RecursiveMode::NonRecursive).is_err() {
+                if input.is_closed() || watcher.watch(&folder, RecursiveMode::NonRecursive).is_err()
+                {
                     return;
                 }
+                // Long-lived watches must not hold up the next listing.
+                drop(slot);
                 drop(armed);
                 while let Ok(first) = input.recv_blocking() {
                     thread::sleep(BATCH_WINDOW);
@@ -72,15 +77,9 @@ impl Subscription {
                     }
                     let burst = std::iter::once(first)
                         .chain((0..input.len()).filter_map(|_| input.try_recv().ok()));
-                    let mut batch = DirectoryChangeBatch {
-                        subscription_id: id,
-                        ..Default::default()
-                    };
                     let mut stopped = false;
-                    match changes(&folder, burst, &mut stopped) {
-                        Some(items) => batch.changes = items,
-                        None => batch.rescan = true,
-                    }
+                    let batch =
+                        DirectoryChangeBatch::observed(id, changes(&folder, burst, &mut stopped));
                     if stopped {
                         input.close();
                     }
@@ -88,8 +87,8 @@ impl Subscription {
                         break;
                     }
                 }
-            })
-            .ok()?;
+            },
+        );
         Some(Self { id, ready, events })
     }
 }

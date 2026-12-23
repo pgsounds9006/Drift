@@ -1,10 +1,13 @@
 //! One process-owned notification icon. Its invisible top-level window also
 //! receives TaskbarCreated after Explorer restarts, even with no GPUI windows.
+use std::rc::Rc;
+
+use super::win_e::{Shortcut, ShortcutStatus};
 use async_channel::Sender;
 use drift_core::v1::ApplicationRequest as Request;
 use drift_launch::{
     activation::Server,
-    handoff::{MESSAGE, RESIDENT},
+    handoff::{MESSAGE, REGISTRATION_CHANGED, RESIDENT},
 };
 use windows::{
     Win32::{
@@ -22,13 +25,16 @@ const EXIT: usize = 2;
 
 struct Events {
     send: Sender<Request>,
+    shortcut: Shortcut,
     show: u32,
     new_tab: u32,
     recreated: u32,
+    changed: u32,
 }
 
 pub(crate) struct Resident {
     window: HWND,
+    events: Rc<Events>,
     _server: Option<Server>,
 }
 
@@ -44,15 +50,24 @@ impl Resident {
             Some(Server::listen(move || requests.try_send(Request::NewTab).is_ok()).ok()?)
         };
         // SAFETY: the app's STA pumps messages for this window. The subclass
-        // takes ownership of Events until WM_NCDESTROY.
+        // holds one reference to Events until WM_NCDESTROY.
         unsafe {
-            let events = Box::new(Events {
+            let events = Rc::new(Events {
                 send,
+                shortcut: Shortcut::default(),
                 show: RegisterWindowMessageW(RESIDENT),
                 new_tab: RegisterWindowMessageW(MESSAGE),
                 recreated: RegisterWindowMessageW(w!("TaskbarCreated")),
+                changed: RegisterWindowMessageW(REGISTRATION_CHANGED),
             });
-            if [events.show, events.new_tab, events.recreated].contains(&0) {
+            if [
+                events.show,
+                events.new_tab,
+                events.recreated,
+                events.changed,
+            ]
+            .contains(&0)
+            {
                 return None;
             }
             let window = CreateWindowExW(
@@ -72,16 +87,29 @@ impl Resident {
             .ok()?;
             let resident = Self {
                 window,
+                events: events.clone(),
                 _server: server,
             };
-            let data = Box::into_raw(events);
+            let data = Rc::into_raw(events);
             if !SetWindowSubclass(window, Some(receive), 1, data as usize).as_bool() {
-                drop(Box::from_raw(data));
+                drop(Rc::from_raw(data));
                 return None;
             }
             SetPropW(window, RESIDENT, Some(HANDLE(window.0))).ok()?;
-            add_icon(window).then_some(resident)
+            if !add_icon(window) {
+                return None;
+            }
+            resident.refresh_shortcut();
+            Some(resident)
         }
+    }
+
+    pub(crate) fn refresh_shortcut(&self) {
+        self.events.shortcut.refresh(&self.events.send);
+    }
+
+    pub(crate) fn shortcut_status(&self) -> ShortcutStatus {
+        self.events.shortcut.status.get()
     }
 }
 
@@ -162,18 +190,22 @@ unsafe extern "system" fn receive(
     id: usize,
     data: usize,
 ) -> LRESULT {
-    // SAFETY: the installed subclass owns one Box. Clone the sender before
+    // SAFETY: the installed subclass owns one Rc. Clone the sender before
     // entering the popup's nested message loop, which can destroy the window.
     unsafe {
-        let raw = data as *mut Events;
+        let raw = data as *const Events;
         if msg == WM_NCDESTROY {
             let _ = RemoveWindowSubclass(window, Some(receive), id);
-            drop(Box::from_raw(raw));
+            drop(Rc::from_raw(raw));
             return DefSubclassProc(window, msg, wp, lp);
         }
         let events = &*raw;
-        if msg == events.recreated {
-            add_icon(window);
+        if msg == events.recreated || msg == events.changed {
+            // Messages can only trigger a fresh read of the actual registration.
+            events.shortcut.refresh(&events.send);
+            if msg == events.recreated {
+                add_icon(window);
+            }
             return LRESULT(0);
         }
         if msg == CALLBACK && (lp.0 as u32 >> 16) == 1 {

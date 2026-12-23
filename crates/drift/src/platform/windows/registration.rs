@@ -1,12 +1,9 @@
 //! Per-user file-manager launch association shared by Drift and its launcher.
 //! Never take over an existing user class. Its original state must be absent.
-#[path = "activation.rs"]
 pub mod activation;
-#[path = "handoff.rs"]
 pub mod handoff;
-#[path = "quick.rs"]
-mod quick;
-pub use quick::{BACKGROUND, configure_quick};
+mod quick_launch;
+pub use quick_launch::{BACKGROUND, configure_quick, quick_enabled};
 
 use std::{
     io,
@@ -15,7 +12,7 @@ use std::{
 };
 
 use drift_core::v1::{
-    ActionError, ConfigureLaunchShortcut, LaunchShortcut, launch_shortcut::State,
+    ActionError, ConfigureRegistration, LaunchShortcut, RegistrationState as State,
 };
 use windows::{
     Win32::{
@@ -151,7 +148,7 @@ impl Binding<'_> {
         let delegate = value(DELEGATE)?;
         if owner.as_ref() == Some(&expected)
             && (delegate == Some(Value::from(""))
-                || delegate == Some(Value::from(quick::id().as_str())))
+                || delegate == Some(Value::from(quick_launch::id().as_str())))
         {
             return Ok(State::On);
         }
@@ -240,6 +237,11 @@ fn notify(user: &Key) {
     if user.as_raw() == CURRENT_USER.as_raw() {
         // SAFETY: association changes carry no item pointers.
         unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_FLUSHNOWAIT, None, None) };
+        // A separate folder window or --restore-defaults can change the
+        // registration while another process owns the notification icon.
+        if let Some(installation) = Installation::current() {
+            handoff::registration_changed(&installation.app);
+        }
     }
 }
 
@@ -266,7 +268,7 @@ pub fn launch() -> bool {
 }
 
 pub fn configure(
-    request: ConfigureLaunchShortcut,
+    request: ConfigureRegistration,
 ) -> std::result::Result<LaunchShortcut, ActionError> {
     let state = match Installation::current() {
         Some(paths) => {
@@ -302,7 +304,7 @@ pub fn restore_defaults() -> bool {
     matches!(
         binding.change(Some(false)),
         Ok(State::Off | State::Conflict)
-    ) && matches!(quick, Ok(quick::State::Off | quick::State::Conflict))
+    ) && matches!(quick, Ok(State::Off | State::Conflict))
 }
 
 #[cfg(test)]
@@ -342,14 +344,14 @@ mod tests {
         std::fs::write(&paths.launcher, []).unwrap();
         let binding = paths.binding(&root).unwrap();
         assert_eq!(binding.change(Some(true)), Ok(State::On));
-        assert_eq!(paths.quick(&root, Some(true)), Ok(quick::State::On));
+        assert_eq!(paths.quick(&root, Some(true)), Ok(State::On));
         std::fs::remove_dir(app).unwrap();
         assert!(paths.launcher.is_file());
 
         // A missing target selects the fallback on the first activation.
         assert!(!paths.try_launch(&root));
         assert_eq!(binding.change(None), Ok(State::Off));
-        assert_eq!(paths.quick(&root, None), Ok(quick::State::Off));
+        assert_eq!(paths.quick(&root, None), Ok(State::Off));
         assert!(optional(root.open(CLASS)).unwrap().is_none());
         assert!(optional(install.get_value(OWNER)).unwrap().is_none());
 
@@ -364,7 +366,6 @@ mod tests {
 
     #[test]
     fn quick_launch_switches_only_our_delegate_and_preserves_foreign_startup_entries() {
-        use quick::State as Quick;
         let temp = Sandbox(format!(
             r"Software\Drift-Launch-Test-{:?}",
             GUID::new().unwrap()
@@ -384,16 +385,19 @@ mod tests {
                 .get_string(DELEGATE)
                 .unwrap()
         };
-        let server = format!(r"Software\Classes\CLSID\{}\LocalServer32", quick::id());
+        let server = format!(
+            r"Software\Classes\CLSID\{}\LocalServer32",
+            quick_launch::id()
+        );
         let run = root
             .create(r"Software\Microsoft\Windows\CurrentVersion\Run")
             .unwrap();
 
-        assert_eq!(paths.quick(&root, None), Ok(Quick::Off));
+        assert_eq!(paths.quick(&root, None), Ok(State::Off));
         assert_eq!(binding.change(Some(true)), Ok(State::On));
         assert_eq!(delegate(), "");
-        assert_eq!(paths.quick(&root, Some(true)), Ok(Quick::On));
-        assert_eq!(delegate(), quick::id());
+        assert_eq!(paths.quick(&root, Some(true)), Ok(State::On));
+        assert_eq!(delegate(), quick_launch::id());
         assert_eq!(
             root.open(&server).unwrap().get_string("").unwrap(),
             binding.command
@@ -402,20 +406,20 @@ mod tests {
             run.get_string("Drift").unwrap(),
             format!(r#""{}" --background"#, paths.app.display())
         );
-        assert_eq!(paths.quick(&root, Some(false)), Ok(Quick::Off));
+        assert_eq!(paths.quick(&root, Some(false)), Ok(State::Off));
         assert_eq!(delegate(), "");
         assert!(optional(root.open(&server)).unwrap().is_none());
         assert!(optional(run.get_value("Drift")).unwrap().is_none());
 
         assert_eq!(binding.change(Some(false)), Ok(State::Off));
-        assert_eq!(paths.quick(&root, Some(true)), Ok(Quick::On));
+        assert_eq!(paths.quick(&root, Some(true)), Ok(State::On));
         assert_eq!(binding.change(None), Ok(State::Off));
         assert_eq!(binding.change(Some(true)), Ok(State::On));
-        assert_eq!(delegate(), quick::id());
+        assert_eq!(delegate(), quick_launch::id());
         run.set_string("Drift", "other program").unwrap();
-        assert_eq!(paths.quick(&root, None), Ok(Quick::RepairRequired));
-        assert_eq!(paths.quick(&root, Some(false)), Ok(Quick::Conflict));
-        assert_eq!(paths.quick(&root, Some(true)), Ok(Quick::Conflict));
+        assert_eq!(paths.quick(&root, None), Ok(State::RepairRequired));
+        assert_eq!(paths.quick(&root, Some(false)), Ok(State::Conflict));
+        assert_eq!(paths.quick(&root, Some(true)), Ok(State::Conflict));
         assert_eq!(run.get_string("Drift").unwrap(), "other program");
         assert_eq!(delegate(), "");
     }

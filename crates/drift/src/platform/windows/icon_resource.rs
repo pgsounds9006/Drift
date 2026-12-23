@@ -1,4 +1,4 @@
-//! Read local shell icon resources on a worker. No native handles escape.
+//! Read shell items and local icon resources on a worker. No native handles escape.
 use std::{
     ffi::{OsStr, OsString},
     os::windows::ffi::{OsStrExt, OsStringExt},
@@ -10,12 +10,47 @@ use windows::{
     Win32::{
         Graphics::Gdi::*,
         UI::{
-            Shell::{PathIsNetworkPathW, PathParseIconLocationW, SHDefExtractIconW},
+            Shell::{
+                PathIsNetworkPathW, PathParseIconLocationW, SHDefExtractIconW, SHFILEINFOW,
+                SHGFI_ADDOVERLAYS, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_SMALLICON, SHGetFileInfoW,
+            },
             WindowsAndMessaging::*,
         },
     },
-    core::{PCWSTR, PWSTR},
+    core::{HSTRING, PCWSTR, PWSTR},
 };
+
+// Ask the shell to composite the registered per-item overlay. Providers and
+// overlay slots vary by machine and can change for the same path on refresh.
+pub(super) fn item(path: &Path, pixels: u16) -> Option<RgbaImage> {
+    if !path.is_absolute()
+        || path.as_os_str().as_encoded_bytes().contains(&0)
+        || !(1..=256).contains(&pixels)
+    {
+        return None;
+    }
+    let mut info = SHFILEINFOW::default();
+    // SAFETY: the worker owns its apartment. The path and output buffer live
+    // through the call. SHGFI_ICON transfers ownership of the returned icon.
+    unsafe {
+        let size = if i32::from(pixels) <= GetSystemMetrics(SM_CXSMICON) {
+            SHGFI_SMALLICON
+        } else {
+            SHGFI_LARGEICON
+        };
+        if SHGetFileInfoW(
+            &HSTRING::from(path),
+            Default::default(),
+            Some(&mut info),
+            size_of::<SHFILEINFOW>() as u32,
+            SHGFI_ICON | SHGFI_ADDOVERLAYS | size,
+        ) == 0
+        {
+            return None;
+        }
+        take_icon(info.hIcon, 256)
+    }
+}
 
 pub(super) fn extract(source: &OsStr, pixels: u16) -> Option<RgbaImage> {
     if source.is_empty() || source.as_encoded_bytes().contains(&0) || !(1..=256).contains(&pixels) {
@@ -43,14 +78,22 @@ pub(super) fn extract(source: &OsStr, pixels: u16) -> Option<RgbaImage> {
         SHDefExtractIconW(name, index, 0, Some(&mut icon), None, u32::from(pixels))
             .ok()
             .ok()?;
-        if icon.is_invalid() {
-            return None;
-        }
+        take_icon(icon, u32::from(pixels).max(32))
+    }
+}
+
+// SAFETY: the caller must transfer a non-shared icon. GetIconInfo creates
+// two owned bitmaps, both of which must be released even on conversion failure.
+unsafe fn take_icon(icon: HICON, limit: u32) -> Option<RgbaImage> {
+    if icon.is_invalid() {
+        return None;
+    }
+    unsafe {
         let mut info = ICONINFO::default();
         let result = GetIconInfo(icon, &mut info);
         let _ = DestroyIcon(icon);
         result.ok()?;
-        let image = bitmap(info.hbmColor, Some(info.hbmMask), u32::from(pixels).max(32));
+        let image = bitmap(info.hbmColor, Some(info.hbmMask), limit);
         for handle in [info.hbmColor, info.hbmMask] {
             if !handle.is_invalid() {
                 let _ = DeleteObject(handle.into());
@@ -152,5 +195,35 @@ fn standalone_and_embedded_icons_keep_the_same_pixels_at_each_scale() {
         "C:\\bad\0name.ico",
     ] {
         assert!(extract(OsStr::new(invalid), 16).is_none());
+    }
+}
+
+#[test]
+#[ignore = "set DRIFT_TEST_OVERLAY_FILE to a local file with a visible shell overlay"]
+fn file_icon_contains_the_registered_overlay() {
+    let _session = super::icon_session().unwrap();
+    let path = std::path::PathBuf::from(std::env::var_os("DRIFT_TEST_OVERLAY_FILE").unwrap());
+    // SAFETY: GetSystemMetrics reads the shell's icon size without a pointer.
+    let small = unsafe { GetSystemMetrics(SM_CXSMICON) } as u16;
+    for (pixels, size) in [(small, SHGFI_SMALLICON), (small * 2, SHGFI_LARGEICON)] {
+        let icon = item(&path, pixels).unwrap();
+        let mut base = SHFILEINFOW::default();
+        // SAFETY: request an undecorated icon for this same file and release it
+        // through the same conversion path used by the worker.
+        let plain = unsafe {
+            assert_ne!(
+                SHGetFileInfoW(
+                    &HSTRING::from(path.as_path()),
+                    Default::default(),
+                    Some(&mut base),
+                    size_of::<SHFILEINFOW>() as u32,
+                    SHGFI_ICON | size,
+                ),
+                0
+            );
+            take_icon(base.hIcon, 256).unwrap()
+        };
+        assert_eq!(icon.dimensions(), plain.dimensions());
+        assert!(icon != plain, "missing overlay at {pixels}px");
     }
 }

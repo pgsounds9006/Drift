@@ -48,6 +48,8 @@ fn open(
     let mut result = None;
     let window = cx.open_window(size(px(960.), px(540.)), |w, cx| {
         let host = Host {
+            analyze: Box::new(|_| panic!("unexpected folder analysis")),
+            size_cache: None,
             watches: None,
             icons: None,
             search: None,
@@ -55,6 +57,7 @@ fn open(
             shortcuts: Some(Store::new(file.to_owned())),
             favorites: || Box::pin(std::future::pending()),
             pin_favorite: Box::new(|_| panic!("unexpected system pin")),
+            trash: || panic!("unexpected trash query"),
             open: Box::new(|_| panic!("unexpected launch")),
             terminal: Box::new(|_| panic!("unexpected terminal")),
             menu: Box::new(|_, _| panic!("unexpected native menu")),
@@ -63,6 +66,8 @@ fn open(
             transfer: Box::new(|_| panic!("unexpected file transfer")),
             item_command: Box::new(|_| panic!("unexpected item command")),
             child_probe: crate::filesystem::populated_folders(),
+            address_file: std::rc::Rc::new(|_| panic!("unexpected address probe")),
+            server_hints: |_| None,
             scan: std::rc::Rc::new(|request, _| {
                 let (tx, rx) = async_channel::bounded(1);
                 let parent = request
@@ -481,7 +486,7 @@ fn first_import_commits_before_the_demo_and_speeds_up_without_input(cx: &mut Tes
             live.update(cx, |v, _| {
                 drop(v.host.shortcuts.take());
                 drop(v.tab_memory.take());
-                assert_eq!(v.settings.values.favorites_import_accepted, Some(true));
+                assert_eq!(v.settings.profile.favorites_import_accepted, Some(true));
                 v.settings = Default::default();
             });
             shell.read(cx).copy.clone().unwrap()
@@ -613,11 +618,14 @@ fn settings_import_keeps_existing_but_filters_fixed_and_duplicate_paths(cx: &mut
         assert_eq!(live.read(cx).tree.snapshot(), expected);
         assert!(shell.read(cx).player.is_none());
         assert!(live.read(cx).settings.values.skip_import_demo);
-        assert_eq!(live.read(cx).page, Some(drift_core::InternalUri::Settings));
+        assert_eq!(live.read(cx).page, Some(drift_core::InternalPage::Settings));
         w.press("f1", cx);
         w.render_frame(cx);
         assert!(shell.read(cx).picker.is_none());
-        assert_eq!(live.read(cx).page, Some(drift_core::InternalUri::Shortcuts));
+        assert_eq!(
+            live.read(cx).page,
+            Some(drift_core::InternalPage::Shortcuts)
+        );
         w.press("escape", cx);
         assert!(live.read(cx).page.is_none());
         assert_eq!(live.read(cx).tree.snapshot(), expected);
@@ -628,9 +636,9 @@ fn settings_import_keeps_existing_but_filters_fixed_and_duplicate_paths(cx: &mut
     })
     .unwrap();
     let mut store = Store::new(file);
-    let values = crate::settings::Settings::load(Some(&store)).values;
-    assert!(values.skip_import_demo && values.pin_in_system_favorites);
-    assert_eq!(values.favorites_import_accepted, Some(true));
+    let settings = crate::settings::Settings::load(Some(&store));
+    assert!(settings.values.skip_import_demo && settings.values.pin_in_system_favorites);
+    assert_eq!(settings.profile.favorites_import_accepted, Some(true));
     assert_eq!(store.load().unwrap(), expected);
 }
 
@@ -766,7 +774,7 @@ fn upgrade_offers_only_missing_folders_once_and_preserves_the_workspace(cx: &mut
         live.update(cx, |v, _| {
             v.settings = Default::default();
             v.settings = crate::settings::Settings::load(v.host.shortcuts.as_ref());
-            assert_eq!(v.settings.values.favorites_import_accepted, Some(false));
+            assert_eq!(v.settings.profile.favorites_import_accepted, Some(false));
         });
         shell.update(cx, |s, cx| s.choose(Entry::Upgrade, w, cx));
         assert!(shell.read(cx).picker.is_none());
@@ -806,7 +814,7 @@ fn upgrade_import_appends_to_existing_shortcuts_and_remembers_acceptance(cx: &mu
         live.update(cx, |v, _| {
             v.settings = Default::default();
             v.settings = crate::settings::Settings::load(v.host.shortcuts.as_ref());
-            assert_eq!(v.settings.values.favorites_import_accepted, Some(true));
+            assert_eq!(v.settings.profile.favorites_import_accepted, Some(true));
         });
         shell.update(cx, |s, cx| s.choose(Entry::Upgrade, w, cx));
         assert!(shell.read(cx).picker.is_none());
@@ -847,7 +855,7 @@ fn skipping_first_import_keeps_only_the_two_defaults_on_restart(cx: &mut TestApp
     })
     .unwrap();
     let settings = crate::settings::Settings::load(Some(&Store::new(file.clone())));
-    assert_eq!(settings.values.favorites_import_accepted, Some(false));
+    assert_eq!(settings.profile.favorites_import_accepted, Some(false));
     assert_eq!(
         Store::new(file).load().unwrap().folders,
         [HOME, DOWNLOADS].map(|p| platform::encode(p.as_ref()))

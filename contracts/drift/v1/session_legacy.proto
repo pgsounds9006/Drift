@@ -1,0 +1,44 @@
+syntax = "proto3";
+package drift.v1;
+
+import "drift/v1/directory.proto";
+import "drift/v1/selection.proto";
+import "drift/v1/session.proto";
+
+// Read-only views of the retired repeated fields. Window metadata is decoded
+// by the current messages. Never write these entries into a new session.
+message LegacySavedEntries {
+  repeated LegacySavedTab tabs = 1;
+}
+
+message LegacySavedTab {
+  uint32 position = 1;
+  Location location = 2;
+  optional string search_query = 3;
+  optional uint32 return_index = 4;
+  bool recent = 5;
+  repeated Location back = 6;
+  repeated Location forward = 7;
+  SelectionBookmark bookmark = 8;
+  uint32 top_row = 9;
+}
+
+message LegacyReplayEntries {
+  repeated LegacyTab tabs = 3;
+}
+
+message LegacyTab {
+  uint64 id = 1;
+  repeated Location history = 2;
+  uint32 cursor = 3;
+  SnapshotRef snapshot = 4;
+  oneof load {
+    Pending pending = 5;
+    Empty ready = 6;
+    DirectoryError failed = 7;
+    Empty cancelled = 8;
+    uint64 search = 9;
+    Empty dormant = 10;
+    uint64 recent = 11;
+  }
+}

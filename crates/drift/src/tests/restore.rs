@@ -3,6 +3,27 @@ use crate::shortcuts::Store;
 use drift_core::v1::{MoveTab, event::Action};
 
 #[gpui_kit::test]
+fn app_quit_saves_latest_bounds_before_the_window_is_released(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::new(dir.path().join("shortcuts.pb"));
+    let app = open(cx, &[LOCAL]);
+    let placement = crate::window_state::Placement::from_store(&store).unwrap();
+    cx.update_window(app.window.into(), |_, window, cx| {
+        app.view
+            .update(cx, |view, cx| view.track_placement(placement, window, cx));
+    })
+    .unwrap();
+    cx.simulate_window_resize(app.window.into(), size(px(764.), px(481.)));
+    cx.run_until_parked();
+    cx.quit();
+    let saved = store
+        .sibling::<drift_core::v1::WindowPlacement>("window.pb")
+        .read(|_| true)
+        .unwrap();
+    assert_eq!((saved.width, saved.height), (764, 481));
+}
+
+#[gpui_kit::test]
 fn folder_order_and_widths_follow_the_path_across_restart(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let store = || Some(Store::new(dir.path().join("shortcuts.pb")));
@@ -39,33 +60,86 @@ fn folder_order_and_widths_follow_the_path_across_restart(cx: &mut TestAppContex
 }
 
 #[gpui_kit::test]
-fn invalid_tab_order_cannot_overwrite_the_saved_file(cx: &mut TestAppContext) {
+fn old_window_reopens_empty_search_and_links_history_to_a_later_tab(cx: &mut TestAppContext) {
+    use drift_core::v1::SavedTabs;
+    use prost::Message;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tabs.pb");
+    let store = || Some(Store::new(dir.path().join("shortcuts.pb")));
+    // Frozen v1 wire data in creation order. Display order is History, C, D, Search.
+    // History returns to D, while the empty search's original caller was closed.
+    let old = b"\x0a\x0b\x08\x01\x12\x07\x1a\x05\x0a\x03C:\\\
+                 \x0a\x0d\x08\x03\x12\x07\x1a\x05\x0a\x03E:\\\x1a\x00\
+                 \x0a\x0d\x12\x07\x1a\x05\x0a\x03D:\\\x20\x03\x28\x01\
+                 \x0a\x0b\x08\x02\x12\x07\x1a\x05\x0a\x03D:\\";
+    std::fs::write(&path, old).unwrap();
+    let first = open_with_store(cx, &[] as &[&str], store());
+    cx.update(|cx| {
+        first.view.update(cx, |v, _| {
+            assert!(v.is_recent() && v.session.tabs.len() == 4);
+            assert_eq!(v.session.tabs[3].search().unwrap().query, "");
+            assert_eq!(v.session.tabs[3].return_to, None);
+            v.flush_tabs();
+        });
+    });
+    assert!(first.requests.is_empty() && first.searches.is_empty());
+    let current = std::fs::read(&path).unwrap();
+    assert_eq!(SavedTabs::decode(current.as_slice()).unwrap().tabs.len(), 4);
+    let next = open_with_store(cx, &[] as &[&str], store());
+    cx.update_window(next.window.into(), |_, w, cx| {
+        w.press("ctrl-w", cx);
+        let v = next.view.read(cx);
+        assert_eq!(v.path(), PathBuf::from(r"D:\"));
+        assert_eq!(next.requests.len(), 1);
+        w.press("ctrl-3", cx);
+        assert!(next.view.read(cx).active().search().is_some());
+        w.press("ctrl-t", cx);
+        assert_eq!(next.view.read(cx).path(), PathBuf::from(r"E:\"));
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn invalid_or_ambiguous_tabs_cannot_overwrite_the_saved_file(cx: &mut TestAppContext) {
     use drift_core::v1::{SavedTab, SavedTabs};
     use prost::Message;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("tabs.pb");
     let tab = SavedTab {
-        location: Some(filesystem::location(LOCAL.as_ref())),
+        content: Some(drift_core::v1::saved_tab::Content::Navigation(
+            drift_core::v1::SavedNavigation {
+                location: Some(filesystem::location(LOCAL.as_ref())),
+                ..Default::default()
+            },
+        )),
         ..Default::default()
     };
-    let corrupt = SavedTabs {
+    let duplicate = SavedTabs {
         tabs: vec![tab.clone(), tab],
         active_position: 0,
+        ..Default::default()
     }
     .encode_to_vec();
-    std::fs::write(&path, &corrupt).unwrap();
-    let app = open_with_store(
-        cx,
-        &[] as &[&str],
-        Some(Store::new(dir.path().join("shortcuts.pb"))),
-    );
-    cx.update_window(app.window.into(), |_, w, cx| {
-        assert_eq!(app.view.read(cx).session.tabs.len(), 1);
-        w.press("ctrl-t", cx);
-        assert!(app.view.read(cx).tab_memory.is_none());
-    })
-    .unwrap();
-    assert_eq!(std::fs::read(path).unwrap(), corrupt);
+    let mixed = b"\x0a\x0d\x12\x07\x1a\x05\x0a\x03C:\\\x1a\x00\x28\x01";
+    // An old analysis without a source remains invalid, and
+    // future session kinds must still leave the stored bytes untouched.
+    let missing_source = b"\x32\x02\x6a\x00";
+    let unknown = b"\x32\x03\xfa\x07\x00";
+    for corrupt in [duplicate.as_slice(), mixed, missing_source, unknown] {
+        std::fs::write(&path, corrupt).unwrap();
+        let app = open_with_store(
+            cx,
+            &[] as &[&str],
+            Some(Store::new(dir.path().join("shortcuts.pb"))),
+        );
+        cx.update_window(app.window.into(), |_, w, cx| {
+            assert_eq!(app.view.read(cx).session.tabs.len(), 1);
+            w.press("ctrl-t", cx);
+            assert!(app.view.read(cx).tab_memory.is_none());
+        })
+        .unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), corrupt);
+    }
 }
 
 #[gpui_kit::test]
@@ -100,7 +174,7 @@ fn restart_keeps_duplicates_order_and_search_origin_without_scanning_inactive_ta
         assert_eq!(v.session.tabs.len(), 4);
         assert_eq!(v.session.active_tab_id, v.session.tabs[1].id);
         let dormant = &v.session.tabs[2];
-        assert!(matches!(dormant.load, Some(Load::Dormant(_))));
+        assert!(matches!(dormant.directory_load(), Some(Load::Dormant(_))));
         let read = drift_core::v1::read_resource::Query::Tab(drift_core::v1::ReadTabContext {
             tab: Some(drift_core::v1::TabRef {
                 window_id: "restored".into(),
@@ -174,7 +248,7 @@ fn folder_order_applies_to_open_and_new_tabs_without_reversing_groups_or_losing_
     cx.update_window(app.window.into(), |_, w, cx| {
         w.render_frame(cx);
         assert!(!app.view.read(cx).active().rows[0].directory);
-        w.click(("entry", 1_u64), cx);
+        w.click(("entry-name", 1_u64), cx);
         w.click("settings", cx);
         w.render_frame(cx);
         w.click("folders-first", cx);
@@ -201,4 +275,62 @@ fn folder_order_applies_to_open_and_new_tabs_without_reversing_groups_or_losing_
     .unwrap();
     cx.run_until_parked();
     cx.update(|cx| assert!(app.view.read(cx).active().rows[0].directory));
+}
+
+#[gpui_kit::test]
+fn restart_expands_only_matching_children_under_the_original_root(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = || Some(Store::new(dir.path().join("shortcuts.pb")));
+    let folders = || {
+        vec![DirectoryEntry {
+            directory: true,
+            ..entry(0, "first")
+        }]
+    };
+    let app = open_with_store(cx, &[LOCAL], store());
+    scan(&app, folders());
+    cx.run_until_parked();
+    let toggle = |index: usize, cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            app.view.update(cx, |v, cx| {
+                let id = v
+                    .tree
+                    .state
+                    .read(cx)
+                    .entry(index)
+                    .unwrap()
+                    .item()
+                    .id
+                    .clone();
+                v.tree.toggle(&id, &v.host, cx);
+            })
+        });
+        cx.run_until_parked();
+        if !app.requests.is_empty() {
+            scan(&app, folders());
+            cx.run_until_parked();
+        }
+    };
+    toggle(0, cx);
+    toggle(1, cx);
+    cx.update(|cx| app.view.update(cx, |v, _| v.flush_tabs()));
+    let again = open_with_store(cx, &[] as &[&str], store());
+    for _ in 0..3 {
+        if again.requests.is_empty() {
+            break;
+        }
+        scan(&again, folders());
+        cx.run_until_parked();
+    }
+    cx.update(|cx| {
+        let v = again.view.read(cx);
+        let paths: Vec<_> = v.tree.expanded_paths(cx).collect();
+        assert_eq!(
+            paths,
+            [
+                std::path::Path::new(LOCAL),
+                std::path::Path::new(r"C:\work\first")
+            ]
+        );
+    });
 }

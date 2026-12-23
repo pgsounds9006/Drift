@@ -1,33 +1,41 @@
 use super::*;
 mod appearance;
+mod keyboard;
 use gpui_kit::component::{
     Disableable, Selectable,
     button::ButtonGroup,
     menu::{DropdownMenu, PopupMenuItem},
+    slider::{Slider, SliderState},
     switch::Switch,
 };
 
 // Stable URI names and the visible settings navigation evolve independently.
-pub(super) const CATEGORIES: [InternalUri; 5] = [
-    InternalUri::Settings,
-    InternalUri::Appearance,
-    InternalUri::Tabs,
-    InternalUri::Shortcuts,
-    InternalUri::About,
+pub(super) const CATEGORIES: [InternalPage; 6] = [
+    InternalPage::Settings,
+    InternalPage::Interaction,
+    InternalPage::Appearance,
+    InternalPage::Tabs,
+    InternalPage::Shortcuts,
+    InternalPage::About,
 ];
 
-pub(crate) fn category_index(page: InternalUri) -> Option<usize> {
+pub(crate) fn category_index(page: InternalPage) -> Option<usize> {
     CATEGORIES.iter().position(|&item| item == page)
 }
 
-pub(super) fn label(page: InternalUri, locale: Locale) -> (&'static str, IconName) {
+pub(super) fn label(
+    page: InternalPage,
+    locale: Locale,
+) -> (&'static str, gpui_kit::assets::IconName) {
+    use gpui_kit::assets::IconName;
     let (label, icon) = match page {
-        InternalUri::Settings => (text::SETTINGS_GENERAL, IconName::Settings2),
-        InternalUri::Appearance => (text::SETTINGS_APPEARANCE, IconName::Palette),
-        InternalUri::Tabs => (text::SETTINGS_TABS, IconName::PanelLeft),
-        InternalUri::Shortcuts => (text::SETTINGS_SHORTCUTS, IconName::BookOpen),
-        InternalUri::History => (text::SETTINGS_HISTORY, IconName::RotateCw),
-        InternalUri::About => (text::SETTINGS_ABOUT, IconName::Info),
+        InternalPage::Settings => (text::SETTINGS_GENERAL, IconName::Settings2),
+        InternalPage::Interaction => (text::SETTINGS_INTERACTION, IconName::MousePointerClick),
+        InternalPage::Appearance => (text::SETTINGS_APPEARANCE, IconName::Palette),
+        InternalPage::Tabs => (text::SETTINGS_TABS, IconName::PanelLeft),
+        InternalPage::Shortcuts => (text::SETTINGS_SHORTCUTS, IconName::BookOpen),
+        InternalPage::OpenTabs => (text::TABS_OPEN, IconName::PanelLeft),
+        InternalPage::About => (text::SETTINGS_ABOUT, IconName::Info),
     };
     (locale.text(label), icon)
 }
@@ -51,11 +59,100 @@ fn row(title: impl IntoElement, control: impl IntoElement, p: Palette) -> Div {
         .child(control)
 }
 
+fn slider_row(
+    id: &'static str,
+    label: &'static str,
+    state: &Entity<SliderState>,
+    value: String,
+    enabled: bool,
+    p: Palette,
+) -> Div {
+    horizontal()
+        .w(px(208.))
+        .max_w_full()
+        .gap(GROUP_GAP)
+        .flex_shrink_0()
+        .when(!enabled, |el| el.opacity(0.5))
+        .child(
+            div()
+                .id(id)
+                .flex_1()
+                .min_w_0()
+                .child(
+                    Slider::new(state)
+                        .accessibility_label(label)
+                        .bg(p.ink)
+                        .text_color(p.paper)
+                        .disabled(!enabled),
+                )
+                .test_support(),
+        )
+        .child(
+            div()
+                .min_w(px(52.))
+                .text_right()
+                .text_color(p.dim)
+                .child(value),
+        )
+}
+
 impl Explorer {
+    // Only read existing state here. A dormant tab starts loading on activation.
+    fn open_tabs_view(&self, content: Div, p: Palette, cx: &Context<Self>) -> Div {
+        let copy_label = self.locale.text(text::TABS_COPY_ADDRESS);
+        content.children(self.session.tabs.iter().map(|tab| {
+            let id = tab.id;
+            let title = tab
+                .location()
+                .and_then(crate::filesystem::path)
+                .map(|path| path.to_string_lossy().into_owned())
+                .unwrap_or_else(|| self.context_title(tab));
+            let label = if tab.analysis().is_some() {
+                format!("{} · {title}", self.locale.text(text::MENU_ANALYZE))
+            } else {
+                title
+            };
+            horizontal()
+                .w_full()
+                .gap(INSET)
+                .child(
+                    list_row(p, self.session.active_tab_id == id, false)
+                        .id(("open-tab", id))
+                        .role(Role::Button)
+                        .aria_label(label.clone())
+                        .flex_1()
+                        .min_w_0()
+                        .px(PANE_INSET)
+                        .h(ROW_HEIGHT * p.zoom)
+                        .rounded(ROW_RADIUS)
+                        .hover(|row| row.bg(p.states.hover))
+                        .active(|row| row.bg(p.states.pressed))
+                        .child(div().truncate().child(label))
+                        .on_click(cx.listener(move |view, _, window, cx| {
+                            view.dispatch(Intent::ActivateTab(id), window, cx);
+                        }))
+                        .test_support(),
+                )
+                .child(
+                    Button::new(("copy-tab", id))
+                        .small()
+                        .ghost()
+                        .icon(IconName::Copy)
+                        .tooltip(copy_label)
+                        .accessibility_label(copy_label)
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            let uri = view.tab_address(id).to_string();
+                            view.copy_text(crate::filesystem::ClipboardText::Text(&uri), cx);
+                        })),
+                )
+        }))
+    }
+
     pub(super) fn page_view(
         &self,
-        page: InternalUri,
+        page: InternalPage,
         p: Palette,
+        window: &Window,
         cx: &Context<Self>,
     ) -> AnyElement {
         let content = div()
@@ -71,21 +168,27 @@ impl Explorer {
                     .mb(SECTION_GAP)
                     .child(label(page, self.locale).0),
             )
-            .when_some(self.settings.warning, |body, message| {
-                body.child(
-                    div()
-                        .text_color(p.error)
-                        .mb(GROUP_GAP)
-                        .child(self.locale.text(message)),
-                )
-            });
+            .when_some(
+                self.settings
+                    .warning
+                    .filter(|_| page != InternalPage::OpenTabs),
+                |body, message| {
+                    body.child(
+                        div()
+                            .text_color(p.error)
+                            .mb(GROUP_GAP)
+                            .child(self.locale.text(message)),
+                    )
+                },
+            );
 
         let content = match page {
-            InternalUri::Settings => self.general_settings(content, p, cx),
-            InternalUri::Appearance => self.appearance_settings(content, p, cx),
-            InternalUri::Tabs => self.tab_settings(content, p, cx),
-            InternalUri::Shortcuts => self.keyboard_settings(content, p, cx),
-            InternalUri::About => content
+            InternalPage::Settings => self.general_settings(content, p, cx),
+            InternalPage::Interaction => self.interaction_settings(content, p, cx),
+            InternalPage::Appearance => self.appearance_settings(content, p, window, cx),
+            InternalPage::Tabs => self.tab_settings(content, p, cx),
+            InternalPage::Shortcuts => self.keyboard_settings(content, p, window, cx),
+            InternalPage::About => content
                 .child(row(
                     self.locale.text(text::SETTINGS_VERSION),
                     env!("CARGO_PKG_VERSION"),
@@ -104,13 +207,7 @@ impl Explorer {
                                     p,
                                 ));
                             }
-                            State::Ready => {
-                                return body.child(row(
-                                    self.locale.text(text::UPDATE_TITLE),
-                                    self.locale.text(text::UPDATE_EXIT),
-                                    p,
-                                ));
-                            }
+                            State::Ready(offer) => return self.update_details(body, offer, p, cx),
                             State::Message(message) => (
                                 self.locale.text(*message).to_owned(),
                                 self.locale.text(text::UPDATE_RETRY),
@@ -134,7 +231,7 @@ impl Explorer {
                     env!("CARGO_PKG_LICENSE"),
                     p,
                 )),
-            InternalUri::History => unreachable!("history opens a tab"),
+            InternalPage::OpenTabs => self.open_tabs_view(content, p, cx),
         };
         let pane = div().flex_1().min_w_0().h_full().child(content);
         pane.overflow_y_scrollbar()
@@ -142,77 +239,131 @@ impl Explorer {
             .into_any_element()
     }
 
-    fn keyboard_settings(&self, mut content: Div, p: Palette, cx: &Context<Self>) -> Div {
-        let keyboard = &self.settings.keyboard;
-        if keyboard.path.is_some() {
-            let controls = horizontal()
-                .gap(INSET)
-                .flex_wrap()
-                .child(
-                    Button::new("edit-keybindings")
-                        .small()
-                        .label(self.locale.text(text::KEYBOARD_EDIT))
-                        .on_click(cx.listener(|this, _, window, cx| this.edit_config(window, cx))),
-                )
-                .child(
-                    Button::new("reload-keybindings")
-                        .small()
-                        .label(self.locale.text(text::KEYBOARD_RELOAD))
-                        .on_click(
-                            cx.listener(|this, _, window, cx| this.reload_config(window, cx)),
-                        ),
-                );
-            content = content.child(row("config.toml", controls, p));
-            if let Some(error) = keyboard.error.as_ref() {
-                content = content.child(
-                    div()
-                        .py(INSET)
-                        .text_color(p.error)
-                        .child(text::keyboard_error(self.locale, error.as_str())),
-                );
-            }
-        }
-        let mut groups = std::collections::BTreeMap::new();
-        for binding in &keyboard.map.bindings {
-            groups
-                .entry((binding.command(), binding.tab_index))
-                .or_insert_with(Vec::new)
-                .push(binding.chord());
-        }
-        // Keep the usual numeric range compact, but show each custom
-        // position explicitly after a remap or the addition of an alias.
-        let tabs: Vec<_> = keyboard
-            .map
-            .bindings
+    fn update_details(
+        &self,
+        mut body: Div,
+        offer: &drift_core::v1::UpdateManifest,
+        p: Palette,
+        cx: &Context<Self>,
+    ) -> Div {
+        let busy = self.file_work_pending();
+        let title = format!("{}  →  {}", env!("CARGO_PKG_VERSION"), offer.version);
+        body = body
+            .child(row(
+                title,
+                update_button("install-update", self.locale.text(text::UPDATE_NOW), p, cx)
+                    .disabled(busy)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if !this.file_work_pending() {
+                            crate::settings::update::Updates::install_now(cx)
+                        }
+                    })),
+                p,
+            ))
+            .child(
+                div()
+                    .secondary_text()
+                    .text_color(p.dim)
+                    .py(INSET)
+                    .child(self.locale.text(if busy {
+                        text::UPDATE_BUSY
+                    } else {
+                        text::UPDATE_EXIT
+                    })),
+            );
+        let local = self.locale.tag().split('-').next().unwrap_or("en");
+        let notes = offer
+            .notes
             .iter()
-            .filter(|b| b.command() == Control::ActivateTab)
-            .collect();
-        let numeric = tabs.len() == 9
-            && tabs.iter().enumerate().all(|(i, b)| {
-                b.ctrl_only()
-                    && b.tab_index == Some(i as u32)
-                    && b.key.as_bytes() == [b'1' + i as u8]
-            });
-        for ((command, index), keys) in groups {
-            let mut name = control_name(self.locale, command).to_owned();
-            let keys = if numeric && command == Control::ActivateTab {
-                if index != Some(0) {
+            .find(|n| n.language.eq_ignore_ascii_case(self.locale.tag()))
+            .or_else(|| {
+                offer
+                    .notes
+                    .iter()
+                    .find(|n| n.language.eq_ignore_ascii_case(local))
+            })
+            .or_else(|| offer.notes.iter().find(|n| n.language == "en"));
+        if let Some(notes) = notes {
+            for (label, items) in [
+                (text::UPDATE_FEATURES, &notes.features),
+                (text::UPDATE_IMPROVEMENTS, &notes.improvements),
+                (text::UPDATE_FIXES, &notes.fixes),
+            ] {
+                if items.is_empty() {
                     continue;
                 }
-                format!("{}–{}", keys[0], tabs.last().unwrap().key)
-            } else {
-                if let Some(i) = index {
-                    name.push_str(&format!(" {}", i + 1));
+                body = body.child(
+                    div()
+                        .mt(GROUP_GAP)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(self.locale.text(label)),
+                );
+                for line in items {
+                    body = body.child(div().py(TIGHT_GAP).child(format!("•  {line}")));
                 }
-                keys.join(" / ")
-            };
-            content = content.child(row(name, div().text_color(p.dim).child(keys), p));
+            }
         }
-        content.child(row(
-            self.locale.text(text::SETTINGS_ESCAPE),
-            div().text_color(p.dim).child("Esc"),
-            p,
-        ))
+        body
+    }
+
+    fn interaction_settings(&self, content: Div, p: Palette, cx: &Context<Self>) -> Div {
+        let navigation = self.locale.text(text::SETTINGS_NAVIGATION_BUTTONS);
+        let custom = self.settings.values.drag_extra_width.is_some();
+        let slider = self.settings.drag_slider();
+        let width = slider.read(cx).value().end().round() as u32;
+        let mode = ButtonGroup::new("file-drag-area")
+            .small()
+            .child(
+                Button::new("drag-columns")
+                    .label(self.locale.text(text::SETTINGS_DRAG_COLUMNS))
+                    .selected(!custom),
+            )
+            .child(
+                Button::new("drag-custom")
+                    .label(self.locale.text(text::SETTINGS_DRAG_CUSTOM))
+                    .selected(custom),
+            )
+            .on_click(cx.listener(move |this, indices: &Vec<usize>, _, cx| {
+                if let Some(&index) = indices.first() {
+                    this.change_settings(
+                        |prefs| prefs.drag_extra_width = (index == 1).then_some(width),
+                        cx,
+                    );
+                }
+            }));
+        content
+            .child(row(
+                navigation,
+                Switch::new("navigation-buttons")
+                    .checked(self.settings.values.show_navigation_buttons)
+                    .accessibility_label(navigation)
+                    .on_change(cx.listener(|this, &show: &bool, _, cx| {
+                        this.change_settings(|prefs| prefs.show_navigation_buttons = show, cx);
+                    })),
+                p,
+            ))
+            .child(row(self.locale.text(text::SETTINGS_FILE_DRAG), mode, p))
+            .when(custom, |content| {
+                let label = self.locale.text(text::SETTINGS_DRAG_EXTRA);
+                let description = div().flex().flex_col().gap(TIGHT_GAP).child(label).child(
+                    div()
+                        .secondary_text()
+                        .text_color(p.dim)
+                        .child(self.locale.text(text::SETTINGS_DRAG_HINT)),
+                );
+                content.child(row(
+                    description,
+                    slider_row(
+                        "drag-extra-width",
+                        label,
+                        slider,
+                        text::settings_pixels(self.locale, width.to_string()),
+                        true,
+                        p,
+                    ),
+                    p,
+                ))
+            })
     }
 
     fn general_settings(&self, content: Div, p: Palette, cx: &Context<Self>) -> Div {
@@ -302,7 +453,7 @@ impl Explorer {
     }
 
     fn quick_setting(&self, p: Palette, cx: &Context<Self>) -> Div {
-        use drift_core::v1::quick_launch::State;
+        use drift_core::v1::RegistrationState as State;
         let settings = &self.settings;
         let state = settings.quick.state();
         let hint = match state {
@@ -341,15 +492,27 @@ impl Explorer {
     }
 
     fn launch_setting(&self, p: Palette, cx: &Context<Self>) -> Div {
-        use drift_core::v1::launch_shortcut::State;
+        use crate::platform::launch::ShortcutStatus;
+        use drift_core::v1::RegistrationState as State;
         let settings = &self.settings;
         let state = settings.launch.state();
+        let status = crate::lifetime::tray(cx)
+            .map(|tray| tray.shortcut_status())
+            .unwrap_or_default();
+        let failed = state == State::On && status == ShortcutStatus::Failed;
         let hint = match state {
             _ if settings.launch_busy => self.locale.text(text::LAUNCH_CHECKING),
             _ if settings.launch_error => self.locale.text(text::LAUNCH_ERROR),
             State::Unavailable => self.locale.text(text::SETTINGS_INSTALLED_ONLY),
             State::Conflict => self.locale.text(text::LAUNCH_CONFLICT),
             State::RepairRequired => self.locale.text(text::LAUNCH_REPAIR),
+            State::On if failed => self.locale.text(text::LAUNCH_SHORTCUT_FAILED),
+            State::On if status == ShortcutStatus::Listening => {
+                self.locale.text(text::LAUNCH_FROM_TRAY)
+            }
+            State::On | State::Off if settings.launch_requires_quick => {
+                self.locale.text(text::LAUNCH_REQUIRES_QUICK)
+            }
             State::On | State::Off => self.locale.text(text::LAUNCH_HINT),
         };
         let keys = &settings.launch.label;
@@ -367,7 +530,7 @@ impl Explorer {
                 .child(
                     div()
                         .secondary_text()
-                        .text_color(if settings.launch_error {
+                        .text_color(if settings.launch_error || failed {
                             p.error
                         } else {
                             p.dim

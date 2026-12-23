@@ -220,10 +220,6 @@ impl Places {
             .map_or(fallback, |root| Probe::SyncRoot(root.icon.clone()))
     }
 
-    pub fn len(&self) -> usize {
-        self.drives.visible.len() + self.roots.len()
-    }
-
     pub fn fixed_keys(&self) -> Vec<Vec<u8>> {
         self.iter()
             .map(|(path, _)| platform::path_key(path))

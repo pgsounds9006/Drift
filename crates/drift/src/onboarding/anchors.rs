@@ -1,7 +1,7 @@
 //! Resolve an item's current bounds, including virtualized and scrolled rows.
 use std::path::{Path, PathBuf};
 
-use drift_core::v1::{Shortcut, tab::Load};
+use drift_core::v1::{Shortcut, navigation_session::Load};
 use gpui_kit::{App, Bounds, Pixels, Point, ScrollStrategy, UniformListScrollHandle, point, px};
 
 use crate::{explorer::Explorer, platform};
@@ -48,7 +48,7 @@ pub(super) fn tab(view: &Explorer, id: u64) -> Option<Position> {
 // Check the exact parent before matching a row by name.
 pub(super) fn folder(view: &Explorer, path: &Path, reveal: bool) -> Option<Position> {
     let parent = platform::parent(path)?;
-    if platform::path_key(&parent) != platform::path_key(&view.path()) {
+    if platform::path_key(&parent) != platform::path_key(&view.current_path()?) {
         return None;
     }
     let name = platform::folder_name(path);
@@ -89,7 +89,7 @@ pub(super) fn folder(view: &Explorer, path: &Path, reveal: bool) -> Option<Posit
 pub(super) fn loading(view: &Explorer) -> bool {
     view.session
         .active_tab()
-        .is_some_and(|t| matches!(t.load, Some(Load::Pending(_))))
+        .is_some_and(|t| matches!(t.directory_load(), Some(Load::Pending(_))))
 }
 
 pub(super) fn shortcut(view: &Explorer, target: &Shortcut, cx: &App) -> Option<Position> {
@@ -134,14 +134,14 @@ pub(super) fn lane(view: &Explorer, gap: usize, first_drop: bool, offset: Pixels
     if bounds.size.height < px(8.) {
         return None;
     }
-    let fixed = view.host.places.len();
-    let target = fixed + gap;
+    let shortcuts = &view.tree.shortcut_roots;
+    let target = shortcuts.start + gap;
     let (rows, edge) = layout.root_gap(target)?;
     let x = bounds.center().x;
     let start = if first_drop {
         px(0.)
     } else {
-        (layout.root_gap(fixed)?.1 + offset).max(px(0.))
+        (layout.root_gap(shortcuts.start)?.1 + offset).max(px(0.))
     };
     let first = point(x, bounds.top() + start + px(6.));
     let before_last = if let Some(previous) = target.checked_sub(1) {
@@ -152,13 +152,7 @@ pub(super) fn lane(view: &Explorer, gap: usize, first_drop: bool, offset: Pixels
     } else {
         first
     };
-    let end = if gap < view.tree.shortcut_count() {
-        point(x, bounds.top() + edge + offset + px(6.))
-    } else if rows > 0 {
-        point(x, bounds.top() + edge + offset + px(10.))
-    } else {
-        first
-    };
+    let end = point(x, bounds.top() + edge + offset + px(6.));
     Some(Lane {
         first,
         before_last,

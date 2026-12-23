@@ -1,8 +1,7 @@
 //! Login and shell activation are one reversible opt-in. The Run value
 //! belongs to the current user. Never overwrite a different registration.
 use super::*;
-pub(super) use drift_core::v1::quick_launch::State;
-use drift_core::v1::{ConfigureQuickLaunch, QuickLaunch};
+use drift_core::v1::{ConfigureRegistration, QuickLaunch, RegistrationState as State};
 
 pub const BACKGROUND: &str = "--background";
 const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -85,7 +84,7 @@ impl Installation {
                 .create()
                 .open(path)
         };
-        let shortcut = binding.inspect(&tx)? == super::State::On;
+        let shortcut = binding.inspect(&tx)? == State::On;
         if enable {
             if !self.launcher.is_file() || login.encode_utf16().count() >= 260 {
                 return Ok(State::Unavailable);
@@ -113,8 +112,12 @@ impl Installation {
     }
 }
 
+pub fn quick_enabled() -> bool {
+    configure_quick(ConfigureRegistration { enabled: None }).is_ok_and(|q| q.state() == State::On)
+}
+
 pub fn configure_quick(
-    request: ConfigureQuickLaunch,
+    request: ConfigureRegistration,
 ) -> std::result::Result<QuickLaunch, ActionError> {
     if super::packaged() {
         return packaged_quick(request.enabled).map_err(|_| ActionError::Unavailable);

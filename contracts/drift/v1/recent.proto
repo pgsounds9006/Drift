@@ -1,0 +1,17 @@
+syntax = "proto3";
+package drift.v1;
+
+import "drift/v1/path.proto";
+
+// History is shared across windows. Opening, filtering or closing its tab
+// must never insert, delete or rewrite visits.
+// A path is a place to revisit, not proof that a folder still exists.
+message RecentFolders {
+  repeated FolderVisit visits = 1;
+  int64 cleared_at = 2; // Ignore late scans started before Clear All.
+}
+
+message FolderVisit {
+  PathValue path = 1;
+  int64 started_at = 2; // Unix nanoseconds at navigation, not scan completion.
+}

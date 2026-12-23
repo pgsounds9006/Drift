@@ -84,7 +84,7 @@ pub(super) fn assert_no_hover_fill(
 }
 
 #[gpui_kit::test]
-fn hovering_navigation_rows_reveals_actions_without_a_gray_fill(cx: &mut TestAppContext) {
+fn only_tabs_fill_on_hover_while_lists_reveal_actions(cx: &mut TestAppContext) {
     let app = open(cx, &[r"C:\other"]);
     scan(&app, vec![entry(1, "file.txt")]);
     cx.run_until_parked();
@@ -97,7 +97,21 @@ fn hovering_navigation_rows_reveals_actions_without_a_gray_fill(cx: &mut TestApp
         assert!(w.find("place-arrow").visible());
         w.click("new", cx);
         w.render_frame(cx);
-        assert_no_hover_fill(w, cx, ("tab", first));
+        let active = app.view.read(cx).session.active_tab_id;
+        assert_no_hover_fill(w, cx, ("tab", active));
+        let row = w.find(("tab", first)).bounds();
+        w.hover(("tab", first), cx);
+        w.render_frame(cx);
+        let close = w.find(("close", first)).bounds();
+        let scale = w.scale_factor();
+        assert!(w.painted_quads().iter().any(|q| {
+            q.background.as_solid() == Some(cx.theme().button_hover)
+                && q.bounds.contains(&row.center().scale(scale))
+                && q.bounds.contains(&close.center().scale(scale))
+                && q.bounds.bottom() == (row.bottom() - px(2.)).scale(scale)
+                && q.bounds.right() == (w.find("tabs").bounds().right() - px(6.)).scale(scale)
+        }));
+        assert_eq!(w.find(("tab", first)).bounds(), row);
         assert!(w.find(("close", first)).visible());
         assert_ne!(app.view.read(cx).session.active_tab_id, first);
     })
@@ -205,9 +219,195 @@ fn active_tab_joins_the_workspace_above_and_below_the_row(cx: &mut TestAppContex
 }
 
 #[gpui_kit::test]
+fn date_width_accommodates_unsampled_two_digit_hours(cx: &mut TestAppContext) {
+    use crate::theme::tokens::{FONT_FAMILY, PANE_INSET, SECONDARY_SIZE};
+    use chrono::{Local, TimeZone};
+    let app = open(cx, &[LOCAL]);
+    let timestamp = |hour| {
+        Local
+            .with_ymd_and_hms(2026, 7, 1, hour, 23, 0)
+            .single()
+            .unwrap()
+            .timestamp_millis()
+    };
+    // 96 evenly spaced samples from 97 entries skip the penultimate row.
+    scan(
+        &app,
+        (0..97)
+            .map(|id| DirectoryEntry {
+                modified_unix_ms: Some(timestamp(if id == 95 { 10 } else { 2 })),
+                ..entry(id, &format!("row-{id:02}"))
+            })
+            .collect(),
+    );
+    cx.run_until_parked();
+    cx.simulate_window_resize(app.window.into(), size(px(1180.), px(580.)));
+    for scale in [1., 1.25, 1.5] {
+        cx.simulate_window_scale_factor_change(app.window.into(), scale);
+        cx.update_window(app.window.into(), |_, w, cx| {
+            app.view.update(cx, |view, cx| {
+                view.settings.values.ui_scale = Some(90);
+                cx.notify();
+            });
+            w.render_frame(cx);
+            let cell = w.find(("modified", 0_u64)).bounds();
+            let mut style = w.text_style();
+            style.font_family = FONT_FAMILY.into();
+            for hour in [10, 14, 22] {
+                let label = crate::platform::region::date_time(timestamp(hour)).unwrap();
+                let run = style.to_run(label.len());
+                let required = w
+                    .text_system()
+                    .shape_line(label.into(), SECONDARY_SIZE * 0.9, &[run], None)
+                    .width;
+                assert!(
+                    cell.size.width - PANE_INSET * 2. >= required,
+                    "{hour} at {scale}x"
+                );
+            }
+        })
+        .unwrap();
+    }
+}
+
+#[gpui_kit::test]
+fn fractional_tab_pitch_never_shifts_the_join_as_the_list_scrolls(cx: &mut TestAppContext) {
+    let app = open(cx, &[LOCAL; 12]);
+    cx.simulate_window_resize(app.window.into(), size(px(820.), px(310.)));
+    for scale in [1., 1.25, 1.5] {
+        cx.simulate_window_scale_factor_change(app.window.into(), scale);
+        cx.update_window(app.window.into(), |_, w, cx| {
+            app.view.update(cx, |view, cx| {
+                view.settings.values.ui_scale = Some(90);
+                cx.notify();
+            });
+            w.render_frame(cx);
+            let mut baseline = None;
+            for key in ["ctrl-1", "ctrl-3", "ctrl-8", "ctrl-3"] {
+                w.press(key, cx);
+                w.render_frame(cx);
+                let id = app.view.read(cx).session.active_tab_id;
+                let tab = w.find(("tab", id)).bounds().scale(scale);
+                let quads = w.painted_quads();
+                let surface = quads
+                    .iter()
+                    .find(|q| {
+                        q.bounds.contains(&tab.center())
+                            && q.border_widths.left.0 > 0.
+                            && q.border_widths.right.0 == 0.
+                            && q.border_widths.bottom.0 > 0.
+                    })
+                    .unwrap()
+                    .bounds;
+                let mut offsets: Vec<_> = w
+                    .painted_scene()
+                    .paths
+                    .iter()
+                    .map(|path| path.painted_bounds())
+                    .filter(|b| (b.right().0 - surface.right().0).abs() <= 1.)
+                    .map(|b| {
+                        if b.center().y < surface.center().y {
+                            (b.bottom().0 - surface.top().0).round() as i32
+                        } else {
+                            (b.top().0 - surface.bottom().0).round() as i32
+                        }
+                    })
+                    .collect();
+                offsets.sort_unstable();
+                assert_eq!(offsets.len(), 4, "{key} at {scale}x");
+                assert_eq!(
+                    &offsets,
+                    baseline.get_or_insert_with(|| offsets.clone()),
+                    "{key} at {scale}x"
+                );
+            }
+        })
+        .unwrap();
+    }
+}
+
+// Replay only surfaces and curves, without the test font atlas.
+fn surfaces(w: &Window) -> gpui_kit::Scene {
+    let mut scene = gpui_kit::Scene::default();
+    for quad in w.painted_quads() {
+        scene.insert_primitive(quad);
+    }
+    for path in &w.painted_scene().paths {
+        scene.insert_primitive(path.clone());
+    }
+    scene.finish();
+    scene
+}
+
+#[gpui_kit::test]
+fn tab_states_stay_distinct_over_tinted_surfaces(cx: &mut TestAppContext) {
+    use crate::theme::SystemAppearance;
+    use gpui_kit::{WindowAppearance, platform::current_headless_renderer, rgb};
+
+    let app = open(cx, &[LOCAL]);
+    let mut renderer = current_headless_renderer().unwrap().unwrap();
+    cx.simulate_window_resize(app.window.into(), size(px(720.), px(360.)));
+    cx.simulate_window_scale_factor_change(app.window.into(), 1.);
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        w.press("ctrl-p", cx);
+        w.render_frame(cx);
+        let search = app.view.read(cx).session.active_tab_id;
+        assert!(app.view.read(cx).active().search().is_some());
+        for mode in [WindowAppearance::Light, WindowAppearance::Dark] {
+            cx.set_global(SystemAppearance {
+                mode,
+                accent: Some(rgb(0x008040).into()),
+                transparency: false,
+            });
+            app.view.update(cx, |view, cx| view.apply_appearance(w, cx));
+            w.press("ctrl-1", cx);
+            w.render_frame(cx);
+            let tab = ("tab", search);
+            let at = w.find(tab).bounds().center();
+            let mut sample = |w: &Window| {
+                let frame = renderer
+                    .render_scene_to_image(&surfaces(w), w.viewport_size().to_device_pixels(1.))
+                    .unwrap();
+                frame
+                    .get_pixel(f32::from(at.x) as u32, f32::from(at.y) as u32)
+                    .0
+            };
+            w.hover("tab-blank", cx);
+            w.render_frame(cx);
+            let idle = sample(w);
+            w.hover(tab, cx);
+            w.render_frame(cx);
+            let hover = sample(w);
+            w.pointer_down(at, MouseButton::Left, cx);
+            w.render_frame(cx);
+            let pressed = sample(w);
+            w.pointer_up(at, MouseButton::Left, cx);
+            w.render_frame(cx);
+            assert_eq!(app.view.read(cx).session.active_tab_id, search);
+            assert_ne!(idle[0], idle[1]);
+            // A fixed grey used to differ by as little as one step on a tinted tab.
+            let sign = if mode == WindowAppearance::Dark {
+                1
+            } else {
+                -1
+            };
+            for c in 0..3 {
+                let change = |value: u8| (i16::from(value) - i16::from(idle[c])) * sign;
+                assert!(
+                    change(hover[c]) >= 10 && change(pressed[c]) > change(hover[c]),
+                    "{mode:?} {idle:?} {hover:?} {pressed:?}"
+                );
+            }
+        }
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn tab_corners_do_not_compound_the_border_color(cx: &mut TestAppContext) {
     use crate::settings::design::{ROW_GAP, TAB_BORDER};
-    use gpui_kit::{Scene, WindowAppearance, platform::current_headless_renderer};
+    use gpui_kit::{WindowAppearance, platform::current_headless_renderer};
 
     let app = open(cx, &[LOCAL]);
     let mut renderer = current_headless_renderer().unwrap().unwrap();
@@ -229,17 +429,8 @@ fn tab_corners_do_not_compound_the_border_color(cx: &mut TestAppContext) {
                 let top = pixel(tabs.top());
                 let bottom = pixel(tabs.top() + px(38.));
                 let reach = pixel(px(10.));
-                // Replay just the surfaces and curves without the test font atlas.
-                let mut scene = Scene::default();
-                for quad in w.painted_quads() {
-                    scene.insert_primitive(quad);
-                }
-                for path in &w.painted_scene().paths {
-                    scene.insert_primitive(path.clone());
-                }
-                scene.finish();
                 let image = renderer
-                    .render_scene_to_image(&scene, w.viewport_size().to_device_pixels(scale))
+                    .render_scene_to_image(&surfaces(w), w.viewport_size().to_device_pixels(scale))
                     .unwrap();
                 // A neutral theme lets us compare one channel, allowing for rounding.
                 let red = |x, y| i16::from(image.get_pixel(x, y)[0]);

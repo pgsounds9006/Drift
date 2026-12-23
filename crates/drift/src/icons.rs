@@ -36,6 +36,11 @@ assets::icon_assets!(
         Link,
         Pencil,
         Trash,
+        RotateCcwClock,
+        MousePointerClick,
+        ListX,
+        Undo2,
+        FolderOpen,
         AppWindow,
         Layers,
         Cloud,
@@ -44,6 +49,25 @@ assets::icon_assets!(
 );
 
 pub struct AppAssets;
+
+#[test]
+fn list_and_interaction_icons_are_in_the_application_bundle() {
+    use assets::IconName;
+    for icon in [
+        IconName::RotateCcwClock,
+        IconName::MousePointerClick,
+        IconName::ListX,
+        IconName::Undo2,
+        IconName::FolderOpen,
+        IconName::Folder,
+        IconName::Copy,
+        IconName::Trash,
+        IconName::Link,
+    ] {
+        let path = icon.path();
+        assert!(AppAssets.load(&path).unwrap().is_some(), "{path}");
+    }
+}
 
 impl AssetSource for AppAssets {
     fn load(&self, path: &str) -> gpui_kit::Result<Option<std::borrow::Cow<'static, [u8]>>> {
@@ -68,14 +92,33 @@ struct Key {
 }
 
 // Directory scans and index queries have independent request sequences. A
-// late icon from an earlier scan must never restore stale availability on F5.
+// late result must never restore a stale overlay or availability on F5.
+#[derive(Clone, Eq, Hash, PartialEq)]
+pub enum Scan {
+    Directory(u64),
+    Search(u64),
+}
+
+impl Scan {
+    pub fn probe(self, directory: bool, may_be_placeholder: bool) -> Probe {
+        if may_be_placeholder {
+            Probe::Placeholder(self)
+        } else if directory {
+            Probe::Ordinary
+        } else {
+            Probe::File(self)
+        }
+    }
+}
+
 #[derive(Clone, Eq, Hash, PartialEq)]
 pub enum Probe {
+    Recycled(Arc<[u8]>),
     Ordinary,
     Folder,
     SyncRoot(Option<Arc<OsStr>>),
-    Directory(u64),
-    Search(u64),
+    File(Scan),
+    Placeholder(Scan),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -107,19 +150,28 @@ impl SystemIcons {
         thread::Builder::new()
             .name("shell-icons".into())
             .spawn(move || {
+                let Some(_session) = platform::icon_session() else {
+                    return;
+                };
                 while let Ok(key) = work.recv_blocking() {
                     let artwork = match &key.probe {
+                        Probe::Recycled(id) => Artwork {
+                            image: platform::recycled_icon(id, key.pixels),
+                            ..Default::default()
+                        },
                         Probe::SyncRoot(source) => Artwork {
                             image: source
                                 .as_deref()
                                 .and_then(|s| platform::load_resource(s, key.pixels)),
                             ..Default::default()
                         },
-                        Probe::Ordinary => Artwork {
+                        Probe::Ordinary | Probe::File(_) => Artwork {
                             image: platform::load_icon(&key.path, key.pixels),
                             ..Default::default()
                         },
-                        _ => platform::checked_artwork(&key.path, key.pixels),
+                        Probe::Folder | Probe::Placeholder(_) => {
+                            platform::checked_artwork(&key.path, key.pixels)
+                        }
                     };
                     if completed.send_blocking((key, artwork)).is_err() {
                         break;
@@ -200,4 +252,19 @@ impl SystemIcons {
         }
         Artwork::default()
     }
+}
+
+#[test]
+fn file_icons_coalesce_within_a_scan_but_refresh_per_path_and_source() {
+    let (send, requests) = async_channel::bounded(8);
+    let icons = SystemIcons::new(send);
+    let request = |file: &str, scan: Scan| {
+        icons.get(Path::new(file), 1., scan.probe(false, false));
+    };
+    request("first.pdf", Scan::Directory(1));
+    request("first.pdf", Scan::Directory(1));
+    request("second.pdf", Scan::Directory(1));
+    request("first.pdf", Scan::Directory(2));
+    request("first.pdf", Scan::Search(2));
+    assert_eq!(requests.len(), 4);
 }

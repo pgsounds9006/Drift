@@ -35,6 +35,16 @@ pub fn date_only(unix_ms: i64) -> Option<String> {
     format_date(unix_ms, false)
 }
 
+// Size for both regional day periods, even when the directory sample contains
+// only single-digit hours. Keep the user's date order, separators and clock.
+pub fn date_time_samples() -> impl Iterator<Item = String> {
+    use chrono::TimeZone;
+    [11, 23].into_iter().filter_map(|hour| {
+        let local = Local.with_ymd_and_hms(2026, 12, 28, hour, 58, 0).single()?;
+        date_time(local.timestamp_millis())
+    })
+}
+
 fn format_date(unix_ms: i64, include_time: bool) -> Option<String> {
     let local = DateTime::from_timestamp_millis(unix_ms)?.with_timezone(&Local);
     let time = SYSTEMTIME {

@@ -107,8 +107,10 @@ fn native_file_clipboard() {
             let before = raw::seq_num();
             let written = data.publish(owner, before, || false).unwrap();
             let after = raw::seq_num().unwrap();
-            assert_eq!(written.result, Some(ActionResult::completed()));
-            assert_eq!(written.revision, Some(u64::from(after.get())));
+            assert_eq!(
+                written,
+                ClipboardWrite::published(Some(u64::from(after.get())))
+            );
             let moving = operation == Operation::Cut;
             assert_eq!(
                 read_cut_items(preferred).keys.len(),
@@ -118,7 +120,7 @@ fn native_file_clipboard() {
             assert_eq!(files.iter().collect::<Vec<_>>(), paths);
             assert_eq!(cut.is_some(), moving);
             let stale = data.publish(owner, before, || false).unwrap();
-            assert_eq!(stale.result, Some(ActionResult::cancelled()));
+            assert_eq!(stale, ClipboardWrite::cancelled());
             assert_eq!(raw::seq_num(), Some(after));
             if let Some(cut) = cut {
                 cut.complete();

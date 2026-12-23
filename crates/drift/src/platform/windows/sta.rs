@@ -48,6 +48,19 @@ impl Pool {
             .try_send(Box::new(move || Box::pin(start())))
             .map_err(|_| ActionError::Unavailable)
     }
+
+    pub(super) async fn request<T: Send + 'static>(
+        &self,
+        work: impl FnOnce() -> Result<T, ActionError> + Send + 'static,
+    ) -> Result<T, ActionError> {
+        let (tx, rx) = async_channel::bounded(1);
+        self.submit(move || async move {
+            if !tx.is_closed() {
+                let _ = tx.try_send(work());
+            }
+        })?;
+        rx.recv().await.map_err(|_| ActionError::Unavailable)?
+    }
 }
 
 struct Signal(OwnedHandle);
@@ -58,7 +71,7 @@ impl Wake for Signal {
     }
 }
 
-fn run(work: impl Future<Output = ()>) {
+pub(super) fn run(work: impl Future<Output = ()>) {
     // SAFETY: unnamed, initially clear event with a single owning handle.
     let Ok(event) = (unsafe { CreateEventW(None, false, false, None) }) else {
         return;

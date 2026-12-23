@@ -1,6 +1,14 @@
 syntax = "proto3";
 package drift.v1;
 
+// Local intent on successful installation. Never supplied by an update feed.
+// The default (including older callers without an explicit request) stays closed.
+enum UpdateResume {
+  UPDATE_RESUME_CLOSED = 0;
+  UPDATE_RESUME_WINDOW = 1; // Normal launch restores the saved tabs and active position.
+  UPDATE_RESUME_TRAY = 2;   // Background only, subject to the current login preference.
+}
+
 // The publisher measures the final installer, after any signing step.
 // A matching digest detects a bad copy. It does not authenticate the publisher.
 message InstallerDigest {
@@ -15,6 +23,14 @@ message UpdateManifest {
   string package_id = 2;     // Exact match with the local installation.
   string version = 3;        // Three decimal components, 0..65535, no padding.
   InstallerDigest installer = 4;
+  repeated ReleaseNotes notes = 5; // Optional, covered by the existing signature.
+}
+
+message ReleaseNotes {
+  string language = 1;
+  repeated string features = 2;
+  repeated string improvements = 3;
+  repeated string fixes = 4;
 }
 
 // latest.pb. Verify the exact serialized UpdateManifest bytes before decoding.

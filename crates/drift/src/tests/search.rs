@@ -1,5 +1,5 @@
 use super::*;
-use drift_core::v1::{SearchError, SearchHit, SearchRequest, SearchResult};
+use drift_core::v1::{SearchError, SearchHit, SearchPage, SearchRequest, SearchResult};
 
 fn hit(path: &str, directory: bool) -> SearchHit {
     SearchHit {
@@ -10,13 +10,11 @@ fn hit(path: &str, directory: bool) -> SearchHit {
 }
 
 fn page(request: &SearchRequest, hits: Vec<SearchHit>) -> SearchResult {
-    SearchResult {
-        query_id: request.query_id,
-        offset: request.offset,
-        total: hits.len() as u32,
-        hits,
-        error: None,
-    }
+    page_of(request, hits.len() as u32, hits)
+}
+
+fn page_of(request: &SearchRequest, total: u32, hits: Vec<SearchHit>) -> SearchResult {
+    request.reply(Ok(SearchPage { total, hits }))
 }
 
 #[gpui_kit::test]
@@ -36,7 +34,7 @@ fn filter_tracks_batches_and_escape_restores_the_original_list(cx: &mut TestAppC
     cx.run_until_parked();
     cx.update_window(app.window.into(), |_, w, cx| {
         w.render_frame(cx);
-        w.click(("entry", 0_u64), cx);
+        w.click(("entry-name", 0_u64), cx);
         w.press("ctrl-f", cx);
         w.render_frame(cx);
         w.input("xlsx", cx);
@@ -58,7 +56,7 @@ fn filter_tracks_batches_and_escape_restores_the_original_list(cx: &mut TestAppC
         assert_eq!(view.session.tabs.len(), 1);
         w.press("ctrl-c", cx);
         assert!(app.commands.is_empty() && app.copied.borrow().is_empty());
-        w.click(("entry", 2_u64), cx);
+        w.click(("entry-name", 2_u64), cx);
         // Returning from a page must not steal file commands for the filter editor.
         w.press("ctrl-,", cx);
         w.render_frame(cx);
@@ -175,7 +173,10 @@ fn internal_pages_isolate_search_commands_and_restore_the_live_query(cx: &mut Te
         let view = app.view.read(cx);
         assert!(view.page.is_none());
         assert_eq!(view.session.tabs.len(), 2);
-        assert_eq!(view.active().search.as_ref().unwrap().query, "견적");
+        assert_eq!(
+            view.session.active_tab().unwrap().search().unwrap().query,
+            "견적"
+        );
         assert!(w.find(("result", 0_usize)).selected().unwrap());
         assert!(w.find("query-bar").visible());
         w.press("ctrl-c", cx);
@@ -191,7 +192,7 @@ fn global_search_keeps_native_targets_and_the_origin_across_reveal(cx: &mut Test
     cx.run_until_parked();
     cx.update_window(app.window.into(), |_, w, cx| {
         w.render_frame(cx);
-        w.click(("entry", 8_u64), cx);
+        w.click(("entry-name", 8_u64), cx);
         let address = w.find("path-bar").bounds();
         w.click("new-search", cx);
         w.render_frame(cx);
@@ -202,7 +203,7 @@ fn global_search_keeps_native_targets_and_the_origin_across_reveal(cx: &mut Test
         assert!(w.try_find("tree-divider").is_none());
         assert!(w.try_find("new-search").is_some());
         let contents = w
-            .find(("contents", app.view.read(cx).active().request_id))
+            .find(("tab-contents", app.view.read(cx).session.active_tab_id))
             .bounds();
         assert_eq!(contents.left(), w.find("tabs").bounds().right());
         assert_eq!(contents.right(), w.viewport_size().width);
@@ -233,12 +234,12 @@ fn global_search_keeps_native_targets_and_the_origin_across_reveal(cx: &mut Test
         .unwrap();
     cx.run_until_parked();
     cx.update_window(app.window.into(), |_, w, cx| {
-        use crate::icons::{Availability, Probe, SystemIcons};
+        use crate::icons::{Availability, Probe, Scan, SystemIcons};
         app.view.update(cx, |view, _| {
             view.host.icons = Some(Rc::new(SystemIcons::cached(
                 a.into(),
                 w.scale_factor(),
-                Probe::Search(request.query_id),
+                Probe::Placeholder(Scan::Search(request.query_id)),
                 Availability::Pinned,
             )));
         });
@@ -258,7 +259,7 @@ fn global_search_keeps_native_targets_and_the_origin_across_reveal(cx: &mut Test
         );
         assert_eq!(
             w.find(("result", 0_usize)).bounds().top(),
-            w.find("tabs").bounds().top()
+            w.find("results").bounds().top()
         );
         let view = app.view.read(cx);
         let tab = view.session.active_tab_id;
@@ -269,15 +270,22 @@ fn global_search_keeps_native_targets_and_the_origin_across_reveal(cx: &mut Test
             hint.label(),
             Some(app.view.read(cx).locale.text(text::SEARCH_GLOBAL))
         );
-        let name = w.find(("result-title", 0_usize));
-        let parent = w.find(("result-parent", 0_usize));
+        let name = w.find(("file-name-text", 0_u64));
+        let parent = w.find(("entry-location", 0_u64));
         assert_eq!(name.label(), Some("견적.xlsx"));
         assert_eq!(parent.label(), Some(r"D:\업무"));
-        assert_eq!(name.bounds().bottom() - parent.bounds().top(), px(2.));
-        assert_eq!(name.bounds().size.height, title.bounds().size.height);
-        assert_eq!(parent.bounds().size.height, hint.bounds().size.height);
-        let row = view.active().search.as_ref().unwrap().hit(0).unwrap();
-        assert_eq!(view.icon_opacity(&row.item.path, row.hidden), 0.5);
+        let cell = w.find(("file-name-cell", 0_u64)).bounds();
+        assert_eq!(parent.bounds().left(), name.bounds().left());
+        assert!(parent.bounds().top() > name.bounds().top());
+        assert!(parent.bounds().bottom() <= cell.bottom());
+        assert!(parent.bounds().right() <= cell.right());
+        assert_eq!(w.find("item-heading").bounds().size.width, cell.size.width);
+        assert_eq!(
+            w.find(("entry-location", 1_u64)).label(),
+            Some(r"\\server\영업팀\")
+        );
+        let row = view.active().search().unwrap().hit(0).unwrap();
+        assert_eq!(view.icon_opacity(&row.item.path, row.file.hidden), 0.5);
         // The initial highlight must not steal text commands from the query.
         w.press("ctrl-c", cx);
         assert!(app.commands.is_empty() && app.copied.borrow().is_empty());
@@ -346,8 +354,23 @@ fn global_search_keeps_native_targets_and_the_origin_across_reveal(cx: &mut Test
         w.render_frame(cx);
         w.double_click(("result", 2_usize), cx);
         assert_eq!(app.view.read(cx).path(), PathBuf::from(r"D:\견적"));
-        w.press("ctrl-2", cx);
+        // Put the origin last. Closing the first tab must skip both result folders.
+        app.view.update(cx, |v, cx| {
+            let tab_id = v.session.tabs[0].id;
+            v.dispatch(
+                drift_core::v1::event::Action::MoveTab(drift_core::v1::MoveTab { tab_id, gap: 4 }),
+                w,
+                cx,
+            );
+        });
+        w.press("ctrl-1", cx);
         w.render_frame(cx);
+        let v = app.view.read(cx);
+        assert_eq!(
+            v.session.active_tab().unwrap().search().unwrap().query,
+            "견적"
+        );
+        assert_eq!(v.active().selection.single(), Some(2));
         w.press("escape", cx);
         let view = app.view.read(cx);
         assert_eq!(view.active().selection.single(), Some(8));
@@ -395,7 +418,10 @@ fn delete_search_selection_refreshes_its_query_without_switching_back(cx: &mut T
     let (Transfer::Delete(delete), finish) = app.transfers.try_recv().unwrap() else {
         panic!()
     };
-    assert_eq!(delete.mode(), drift_core::v1::delete_items::Mode::Recycle);
+    assert_eq!(
+        delete.mode(),
+        drift_core::v1::delete_items::Mode::ConfirmIfPermanent
+    );
     assert_eq!(
         delete.items,
         paths.map(|p| filesystem::item_target(p.as_ref(), false))
@@ -405,6 +431,7 @@ fn delete_search_selection_refreshes_its_query_without_switching_back(cx: &mut T
         .try_send(drift_core::v1::TransferResult {
             result: Some(ActionResult::completed()),
             source_folders: vec![crate::platform::encode(LOCAL.as_ref())],
+            ..Default::default()
         })
         .unwrap();
     app.busy_after_ms(cx, 180);
@@ -447,7 +474,10 @@ fn search_tab_reorders_without_restarting_or_pinning_the_origin(cx: &mut TestApp
         let view = app.view.read(cx);
         assert_eq!(view.session.tabs[0].id, search);
         assert_eq!(view.session.active_tab_id, search);
-        assert_eq!(view.active().displayed_request, request.query_id);
+        assert_eq!(
+            view.active().displayed,
+            crate::listing::SnapshotId::Query(request.query_id)
+        );
         assert!(w.find(("result", 1_usize)).selected().unwrap());
         w.press("ctrl-2", cx);
         w.render_frame(cx);
@@ -481,10 +511,10 @@ fn rapid_scroll_discards_queued_pages_without_losing_the_list(cx: &mut TestAppCo
     .unwrap();
     app.busy_after_ms(cx, 180);
     let (request, reply) = app.searches.try_recv().unwrap();
-    let batch = |q: &SearchRequest| SearchResult {
-        total: 100_000,
-        ..page(
+    let batch = |q: &SearchRequest| {
+        page_of(
             q,
+            100_000,
             (q.offset..q.offset + q.limit)
                 .map(|i| hit(&format!(r"C:\skills\{i}"), false))
                 .collect(),
@@ -508,12 +538,7 @@ fn rapid_scroll_discards_queued_pages_without_losing_the_list(cx: &mut TestAppCo
     while let Ok((q, reply)) = app.searches.try_recv() {
         if !reply.is_closed() {
             delivered.push(q.offset);
-            reply
-                .try_send(SearchResult {
-                    error: Some(SearchError::TimedOut.into()),
-                    ..page(&q, vec![])
-                })
-                .unwrap();
+            reply.try_send(q.reply(Err(SearchError::TimedOut))).unwrap();
         }
         cx.run_until_parked();
     }
@@ -538,11 +563,11 @@ fn rapid_scroll_discards_queued_pages_without_losing_the_list(cx: &mut TestAppCo
         assert!(w.try_find("retry-search").is_none());
         assert!(w.try_find("retry-pages").is_none());
         w.find(("result", 32 * request.limit as usize + 40));
-        let search = app.view.read(cx).active().search.as_ref().unwrap();
+        let search = app.view.read(cx).active().search().unwrap();
         assert_eq!(search.selected[&0].path, PathBuf::from(r"C:\skills\0"));
         let at = 32 * request.limit as usize + 40;
         w.click_with_options(
-            ("result", at),
+            ("entry-location", at),
             ClickOptions::new().with_modifiers(gpui_kit::Modifiers {
                 control: true,
                 ..Default::default()
@@ -580,20 +605,20 @@ fn late_search_is_discarded_and_far_scroll_requests_only_visible_pages(cx: &mut 
     assert_ne!(old.query_id, next.query_id);
     assert!(delayed.is_closed());
     assert!(next.limit > 0 && next.limit <= 256);
-    let mut first = page(
+    let first = page_of(
         &next,
+        500_000,
         (0..next.limit)
             .map(|i| hit(&format!(r"C:\new{i}"), false))
             .collect(),
     );
-    first.total = 500_000;
     reply.try_send(first).unwrap();
     cx.run_until_parked();
     cx.update_window(app.window.into(), |_, w, cx| {
         w.render_frame(cx);
         assert!(app.searches.is_empty());
         let view = app.view.read(cx);
-        assert_eq!(view.active().search.as_ref().unwrap().total, Some(500_000));
+        assert_eq!(view.active().search().unwrap().total, Some(500_000));
         view.active()
             .scroll
             .scroll_to_item_strict(400_000, gpui_kit::ScrollStrategy::Center);
@@ -684,10 +709,7 @@ fn unavailable_provider_does_not_block_navigation_and_can_retry(cx: &mut TestApp
     app.busy_after_ms(cx, 180);
     let (request, reply) = app.searches.try_recv().unwrap();
     reply
-        .try_send(SearchResult {
-            error: Some(SearchError::Unavailable.into()),
-            ..page(&request, vec![])
-        })
+        .try_send(request.reply(Err(SearchError::Unavailable)))
         .unwrap();
     cx.run_until_parked();
     cx.update_window(app.window.into(), |_, w, cx| {
@@ -785,7 +807,7 @@ fn search_availability_preserves_toolbar_and_filter_while_offline(cx: &mut TestA
         assert_eq!(field.input.read(cx).value().as_ref(), "유지");
         w.press("ctrl-p", cx);
         w.render_frame(cx);
-        assert!(app.view.read(cx).active().search.is_some());
+        assert!(app.view.read(cx).active().search().is_some());
     })
     .unwrap();
 }
@@ -829,7 +851,7 @@ fn review_filter_refresh_does_not_retarget_a_click(cx: &mut TestAppContext) {
             {
                 return false; // Hiding the old frame is also safe.
             }
-            w.click(("entry", 0_u64), cx);
+            w.click(("entry-name", 0_u64), cx);
             true
         })
         .unwrap();
@@ -891,6 +913,7 @@ fn review_cancelled_search_delete_does_not_arm_another_file(cx: &mut TestAppCont
         .try_send(drift_core::v1::TransferResult {
             result: Some(ActionResult::cancelled()),
             source_folders: vec![crate::platform::encode(r"C:\".as_ref())],
+            ..Default::default()
         })
         .unwrap();
     app.busy_after_ms(cx, 180);
@@ -910,44 +933,202 @@ fn review_cancelled_search_delete_does_not_arm_another_file(cx: &mut TestAppCont
 }
 
 #[gpui_kit::test]
-fn review_settings_preserve_the_tree_paste_destination(cx: &mut TestAppContext) {
+fn cancelling_after_a_hover_switch_refreshes_the_original_search_and_destination(
+    cx: &mut TestAppContext,
+) {
     let app = open(cx, &[LOCAL]);
-    let listing = vec![
-        entry(0, "item.txt"),
-        DirectoryEntry {
-            directory: true,
-            ..entry(1, "child")
-        },
-    ];
-    scan(&app, listing.clone());
+    scan(&app, vec![]);
     cx.run_until_parked();
     cx.update_window(app.window.into(), |_, w, cx| {
         w.render_frame(cx);
-        w.click("place-1", cx);
+        w.click("new-search", cx);
         w.render_frame(cx);
-        w.press("right", cx);
+        w.input("report", cx);
     })
     .unwrap();
-    scan(&app, listing.clone());
-    scan(&app, listing);
+    app.busy_after_ms(cx, 180);
+    let (request, reply) = app.searches.try_recv().unwrap();
+    reply
+        .try_send(page(
+            &request,
+            vec![
+                hit(r"C:\other\report.doc", false),
+                hit(r"C:\other\report.txt", false),
+            ],
+        ))
+        .unwrap();
     cx.run_until_parked();
     cx.update_window(app.window.into(), |_, w, cx| {
         w.render_frame(cx);
-        w.press("down", cx);
-        w.render_frame(cx);
-        w.press("ctrl-v", cx);
-        let (before, _reply) = app.transfers.try_recv().unwrap();
-        assert_eq!(
-            before,
-            paste_request(PathBuf::from(LOCAL).join("child"), None)
+        w.click(("result", 0_usize), cx);
+        w.click_with_options(
+            ("result", 1_usize),
+            ClickOptions::new().with_modifiers(gpui_kit::Modifiers {
+                control: true,
+                ..Default::default()
+            }),
+            cx,
         );
-        w.press("ctrl-,", cx);
         w.render_frame(cx);
-        w.press("escape", cx);
+        let at = w.find(("result", 0_usize)).bounds().center();
+        let tab = w.find(("tab", 1_u64)).bounds().center();
+        w.pointer_down(at, MouseButton::Left, cx);
+        w.pointer_move(
+            at + gpui_kit::point(px(0.), px(14.)),
+            Some(MouseButton::Left),
+            cx,
+        );
         w.render_frame(cx);
-        w.press("ctrl-v", cx);
-        let (after, _reply2) = app.transfers.try_recv().unwrap();
-        assert_eq!(after, before);
+        w.pointer_move(tab, Some(MouseButton::Left), cx);
+        w.render_frame(cx);
+    })
+    .unwrap();
+    app.busy_after_ms(cx, 650);
+    cx.update_window(app.window.into(), |_, w, cx| {
+        assert_eq!(app.view.read(cx).path(), PathBuf::from(LOCAL));
+        let tab = w.find(("tab", 1_u64)).bounds().center();
+        w.pointer_up(tab, MouseButton::Left, cx);
+    })
+    .unwrap();
+    let (Transfer::InternalDrop(drop), finish) = app.transfers.try_recv().unwrap() else {
+        panic!()
+    };
+    assert_eq!(drop.items.len(), 2);
+    finish
+        .try_send(drift_core::v1::TransferResult {
+            result: Some(ActionResult::cancelled()),
+            source_folders: vec![crate::platform::encode(r"C:\other".as_ref())],
+            ..Default::default()
+        })
+        .unwrap();
+    app.busy_after_ms(cx, 180);
+    let (next, _) = app.searches.try_recv().unwrap();
+    assert_eq!(next.query, request.query);
+    assert_ne!(next.query_id, request.query_id);
+    scan(&app, vec![entry(3, "report.txt")]);
+    assert!(app.transfers.is_empty());
+}
+
+#[gpui_kit::test]
+fn index_orders_the_entire_query_and_shift_keeps_paths(cx: &mut TestAppContext) {
+    let app = open(cx, &[LOCAL]);
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.press("ctrl-p", cx);
+        w.render_frame(cx);
+        w.input("report", cx);
+    })
+    .unwrap();
+    app.busy_after_ms(cx, 180);
+    let (request, tx) = app.searches.try_recv().unwrap();
+    let files = || {
+        vec![
+            hit(r"C:\a\report1", false),
+            hit(r"D:\b\report2", false),
+            hit(r"D:\c\report3", false),
+        ]
+    };
+    let mut original = files();
+    original.reverse();
+    tx.try_send(page(&request, original)).unwrap();
+    cx.run_until_parked();
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        w.click(("entry-location", 0_usize), cx);
+        w.click_with_options(
+            ("entry-location", 1_usize),
+            ClickOptions::new().with_modifiers(gpui_kit::Modifiers {
+                shift: true,
+                ..Default::default()
+            }),
+            cx,
+        );
+        w.press("ctrl-c", cx);
+        assert_eq!(app.commands.try_recv().unwrap().items.len(), 2);
+        w.click("sort-location", cx);
+    })
+    .unwrap();
+    app.busy_after_ms(cx, 180);
+    let (sorted, tx) = app.searches.try_recv().unwrap();
+    assert_ne!(request.query_id, sorted.query_id);
+    assert_eq!(
+        sorted.order(),
+        drift_core::v1::search_request::Order::Location
+    );
+    assert!(!sorted.descending);
+    tx.try_send(page(&sorted, files())).unwrap();
+    cx.run_until_parked();
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        let selection = &app.view.read(cx).active().selection;
+        assert_eq!(selection.ordinals, vec![1, 2]);
+        assert_eq!((selection.anchor, selection.cursor), (Some(2), Some(1)));
+        w.press("ctrl-c", cx);
+        let items = app.commands.try_recv().unwrap().items;
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].path, files()[1].path);
+        assert_eq!(items[1].path, files()[2].path);
+        w.click("sort-location", cx);
+    })
+    .unwrap();
+    app.busy_after_ms(cx, 180);
+    let (descending, tx) = app.searches.try_recv().unwrap();
+    assert!(descending.descending);
+    let mut changed = files();
+    changed.reverse();
+    changed[1].directory = true;
+    tx.try_send(page(&descending, changed)).unwrap();
+    cx.run_until_parked();
+    cx.update_window(app.window.into(), |_, w, cx| {
+        assert!(app.view.read(cx).active().selection.ordinals.is_empty());
+        w.press("delete", cx);
+        assert!(app.transfers.is_empty());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn select_all_resolves_offscreen_pages_before_running_file_actions(cx: &mut TestAppContext) {
+    let app = open(cx, &[LOCAL]);
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.press("ctrl-p", cx);
+        w.render_frame(cx);
+        w.input("report", cx);
+    })
+    .unwrap();
+    app.busy_after_ms(cx, 180);
+    let (request, tx) = app.searches.try_recv().unwrap();
+    let count = request.limit + 2;
+    let reply = |q: &SearchRequest| {
+        page_of(
+            q,
+            count,
+            (q.offset..(q.offset + q.limit).min(count))
+                .map(|n| hit(&format!(r"C:\reports\report{n}"), false))
+                .collect(),
+        )
+    };
+    tx.try_send(reply(&request)).unwrap();
+    cx.run_until_parked();
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        w.click(("result", 0_usize), cx);
+        w.press("ctrl-a", cx);
+        w.render_frame(cx);
+        w.press("ctrl-c", cx);
+        w.press("delete", cx);
+        assert!(app.commands.is_empty() && app.transfers.is_empty());
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let (next, tx) = app.searches.try_recv().unwrap();
+    assert_eq!(next.offset, request.limit);
+    tx.try_send(reply(&next)).unwrap();
+    cx.run_until_parked();
+    assert!(app.commands.is_empty() && app.transfers.is_empty());
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        w.press("ctrl-c", cx);
+        assert_eq!(app.commands.try_recv().unwrap().items.len(), count as usize);
     })
     .unwrap();
 }

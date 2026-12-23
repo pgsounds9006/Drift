@@ -19,18 +19,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     embed_resource::compile_for("resources/launcher.rc", ["DriftLauncher"], &version)
         .manifest_required()?;
 
-    // The optional feature consumes drift-core's generated contracts. Its
-    // own script is not part of the explorer's protocol or generated module.
-    #[cfg(feature = "onboarding")]
-    {
-        let root = std::path::Path::new("../../contracts");
-        let script = root.join("drift/onboarding/v1/lesson.proto");
-        println!("cargo:rerun-if-changed={}", script.display());
-        println!("cargo:rerun-if-changed={}", root.join("drift/v1").display());
-        let schema = protox::compile([script], [root])?;
-        prost_build::Config::new()
-            .extern_path(".drift.v1", "::drift_core::v1")
-            .compile_fds(schema)?;
+    // Compile private protocols in the adapter, reusing public value types.
+    let root = std::path::Path::new("../../contracts");
+    let schemas = [
+        root.join("drift/windows/v1/menu_cache.proto"),
+        #[cfg(feature = "onboarding")]
+        root.join("drift/onboarding/v1/lesson.proto"),
+    ];
+    for schema in &schemas {
+        println!("cargo:rerun-if-changed={}", schema.display());
     }
+    println!("cargo:rerun-if-changed={}", root.join("drift/v1").display());
+    prost_build::Config::new()
+        .extern_path(".drift.v1", "::drift_core::v1")
+        .compile_fds(protox::compile(schemas, [root])?)?;
     Ok(())
 }

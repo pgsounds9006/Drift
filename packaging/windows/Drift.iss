@@ -52,8 +52,10 @@ UninstallAppRunningError=파일 작업을 마치고 Drift를 종료한 뒤 확�
 [Files]
 Source: "..\..\crates\drift\locales\*.ftl"; DestDir: "{app}\locales"; Flags: ignoreversion
 Source: "{#Bin}\{#Launcher}"; DestDir: "{code:ConfigDir}"; Flags: ignoreversion
+#ifndef LocalUpdate
 Source: "{#Stage}\update.pub"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Stage}\config.toml"; DestDir: "{code:ConfigDir}"; Flags: onlyifdoesntexist uninsneveruninstall
+#endif
 Source: "..\..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Bin}\{#AppExe}"; DestDir: "{app}"; Flags: ignoreversion
 
@@ -70,6 +72,7 @@ Root: HKCU; Subkey: "{#InstallKey}"; ValueType: none; ValueName: "LaunchFromAbse
 Name: "{userprograms}\Drift"; Filename: "{app}\{#AppExe}"; WorkingDir: "{%USERPROFILE}"
 
 [Run]
+Filename: "{app}\{#AppExe}"; WorkingDir: "{%USERPROFILE}"; Flags: nowait; Check: ResumeWindow
 Filename: "{app}\{#AppExe}"; Parameters: "--background"; WorkingDir: "{%USERPROFILE}"; Flags: nowait; Check: ResumeTray
 Filename: "{app}\{#AppExe}"; WorkingDir: "{%USERPROFILE}"; Description: "Drift 실행"; Flags: nowait postinstall skipifsilent
 #endif
@@ -78,9 +81,24 @@ Filename: "{app}\{#AppExe}"; WorkingDir: "{%USERPROFILE}"; Description: "Drift �
 var
   PreviousLog: String;
 
+function ResumeMode: String;
+begin
+  Result := 'closed';
+  if not WizardSilent then Exit;
+  Result := ExpandConstant('{param:DriftResume|}');
+  // Older hosts can request the tray but cannot distinguish Update now from Quit.
+  if (Result = '') and (ExpandConstant('{param:DriftResumeTray|0}') = '1') then
+    Result := 'tray';
+end;
+
+function ResumeWindow: Boolean;
+begin
+  Result := ResumeMode = 'window';
+end;
+
 function ResumeTray: Boolean;
 begin
-  Result := WizardSilent and (ExpandConstant('{param:DriftResumeTray|0}') = '1');
+  Result := ResumeMode = 'tray';
 end;
 
 function ConfigDir(Param: String): String;
@@ -175,6 +193,11 @@ begin
 #ifndef TestId
   if CompareText(ExpandConstant('{app}'), ExpandConstant('{localappdata}\Programs\Drift')) <> 0 then
     Result := '사용자별 Drift 설치 경로를 확인하세요.'
+  else
+#endif
+#ifdef LocalUpdate
+  if not FileExists(ExpandConstant('{app}\{#AppExe}')) then
+    Result := '기존 Drift 설치본이 필요합니다.'
   else
 #endif
   if CheckForMutexes('{#Identity}.Running') then

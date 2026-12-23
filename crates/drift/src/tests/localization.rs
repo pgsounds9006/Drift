@@ -2,6 +2,31 @@ use super::*;
 use crate::localization::Locale;
 
 #[test]
+fn locations_are_distinct_from_shortcuts_and_file_paths() {
+    let en = Locale::english();
+    let ko = Locale::from_preference("ko");
+    for (id, korean, english) in [
+        (text::LOCATIONS, "로케이션", "Locations"),
+        (text::MENU_PIN, "로케이션에 추가", "Add to Locations"),
+        (
+            text::MENU_UNPIN,
+            "로케이션에서 제거",
+            "Remove from Locations",
+        ),
+        (
+            text::SETTINGS_OPEN_LOCATION,
+            "사용자 로케이션 이동",
+            "Go to Custom Location",
+        ),
+        (text::SETTINGS_SHORTCUTS, "단축키", "Keyboard Shortcuts"),
+        (text::COLUMN_LOCATION, "위치", "Location"),
+    ] {
+        assert_eq!(ko.text(id), korean);
+        assert_eq!(en.text(id), english);
+    }
+}
+
+#[test]
 fn language_tags_and_fluent_plural_forms() {
     let en = Locale::english();
     let ko = Locale::from_preference("ko-KR");
@@ -57,7 +82,7 @@ fn language_picker_preserves_live_tabs_and_persists_the_choice(cx: &mut TestAppC
     cx.run_until_parked();
     cx.update_window(app.window.into(), |_, w, cx| {
         w.render_frame(cx);
-        w.click(("entry", 1_u64), cx);
+        w.click(("entry-name", 1_u64), cx);
         assert_eq!(app.view.read(cx).active().selection.single(), Some(1));
         w.click("settings", cx);
     })
@@ -123,6 +148,6 @@ fn language_picker_preserves_live_tabs_and_persists_the_choice(cx: &mut TestAppC
             crate::settings::Settings::load(Some(&crate::shortcuts::Store::new(bookmarks)));
         assert_eq!(reloaded.values.ui_language, "ko");
         assert!(reloaded.values.folders_first);
-        assert_eq!(reloaded.values.favorites_import_accepted, Some(false));
+        assert_eq!(reloaded.profile.favorites_import_accepted, Some(false));
     });
 }

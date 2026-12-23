@@ -9,8 +9,7 @@ use std::{
 
 use clipboard_win::{Clipboard, Monitor, formats::CF_HDROP, raw};
 use drift_core::v1::{
-    ActionError, ActionResult, ClipboardWrite, CutItems, ItemCommand, ItemKind,
-    item_command::Operation,
+    ActionError, ClipboardWrite, CutItems, ItemCommand, ItemKind, item_command::Operation,
 };
 use gpui_kit::Context;
 use windows::Win32::{
@@ -29,7 +28,7 @@ use super::{items, mutable_path, path_key, presentation, sta};
 use crate::{explorer::Explorer, filesystem::ClipboardReply};
 
 #[cfg(test)]
-mod clipboard_test;
+mod tests;
 
 const PREFERRED: &str = "Preferred DropEffect";
 
@@ -119,10 +118,7 @@ impl FileDrop {
         // SAFETY: IsWindow only checks the borrowed window handle.
         if cancelled() || !unsafe { IsWindow(Some(owner)) }.as_bool() || sequence != raw::seq_num()
         {
-            return Ok(ClipboardWrite {
-                result: Some(ActionResult::cancelled()),
-                revision: None,
-            });
+            return Ok(ClipboardWrite::cancelled());
         }
         // Publish the intent first. A failed cut must never look like a copy.
         raw::set(preferred.get(), &self.effect.to_le_bytes()).map_err(|_| ActionError::Io)?;
@@ -134,10 +130,7 @@ impl FileDrop {
         let revision = raw::seq_num()
             .filter(|&new| Some(new) != sequence)
             .map(|value| u64::from(value.get()));
-        Ok(ClipboardWrite {
-            result: Some(ActionResult::completed()),
-            revision,
-        })
+        Ok(ClipboardWrite::published(revision))
     }
 }
 
@@ -156,10 +149,7 @@ pub fn item_commands(
             }
             let reply = FileDrop::prepare(&request)
                 .and_then(|drop| drop.publish(HWND(hwnd as _), sequence, || tx.is_closed()))
-                .unwrap_or_else(|error| ClipboardWrite {
-                    result: Some(ActionResult::failed(error)),
-                    revision: None,
-                });
+                .unwrap_or_else(ClipboardWrite::failed);
             let _ = tx.try_send(reply);
         })?;
         Ok(rx)

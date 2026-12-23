@@ -2,18 +2,24 @@
 #![forbid(unsafe_code)]
 
 mod action;
+mod analysis;
 mod directory;
+mod folder_size;
+mod index;
 mod internal_uri;
+mod item;
 mod keyboard;
 mod location;
+mod menu;
 mod placement;
 mod recent;
+mod search;
 mod selection;
 mod session;
 mod shortcuts;
 mod update;
 
-pub use internal_uri::InternalUri;
+pub use internal_uri::{InternalPage, InternalUri};
 pub use shortcuts::edit_shortcuts;
 
 pub mod v1 {

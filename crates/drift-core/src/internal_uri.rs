@@ -1,36 +1,65 @@
-//! Stable names only. Resolving a name neither opens a window nor reads user data.
+//! Resolve internal addresses without opening a window or reading user data.
+use crate::v1::TabRef;
+use std::fmt;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum InternalUri {
+pub enum InternalPage {
     Settings,
+    Interaction,
     Appearance,
     Tabs,
     Shortcuts,
-    History,
     About,
+    OpenTabs,
 }
 
-impl InternalUri {
-    pub const ALL: [Self; 6] = [
+impl InternalPage {
+    const ALL: [Self; 7] = [
         Self::Settings,
+        Self::Interaction,
         Self::Appearance,
         Self::Tabs,
         Self::Shortcuts,
-        Self::History,
         Self::About,
+        Self::OpenTabs,
     ];
 
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Settings => "drift://settings",
+            Self::Interaction => "drift://settings/interaction",
             Self::Appearance => "drift://settings/appearance",
             Self::Tabs => "drift://settings/tabs",
             Self::Shortcuts => "drift://settings/shortcuts",
-            Self::History => "drift://history",
             Self::About => "drift://about",
+            Self::OpenTabs => TabRef::COLLECTION,
         }
     }
+}
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InternalUri {
+    Page(InternalPage),
+    History,
+    Trash,
+    Tab(TabRef),
+}
+
+const HISTORY: &str = "drift://history";
+const TRASH: &str = "drift://trash";
+
+impl fmt::Display for InternalUri {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Page(page) => f.write_str(page.as_str()),
+            Self::History => f.write_str(HISTORY),
+            Self::Trash => f.write_str(TRASH),
+            Self::Tab(tab) => f.write_str(&tab.uri()),
+        }
+    }
+}
+
+impl InternalUri {
     /// Reserve the whole scheme, even for unknown or malformed names.
     pub fn has_scheme(text: &str) -> bool {
         text.split_once(':')
@@ -39,27 +68,59 @@ impl InternalUri {
 
     pub fn parse(text: &str) -> Option<Self> {
         let uri = text.strip_suffix('/').unwrap_or(text);
-        Self::ALL
+        if uri.eq_ignore_ascii_case(HISTORY) {
+            return Some(Self::History);
+        }
+        if uri.eq_ignore_ascii_case(TRASH) {
+            return Some(Self::Trash);
+        }
+        if let Some(page) = InternalPage::ALL
             .into_iter()
-            .find(|name| name.as_str().eq_ignore_ascii_case(uri))
+            .find(|page| page.as_str().eq_ignore_ascii_case(uri))
+        {
+            return Some(Self::Page(page));
+        }
+        TabRef::from_uri(&uri.to_ascii_lowercase()).map(Self::Tab)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::InternalUri;
+    use super::*;
 
     #[test]
     fn names_round_trip_and_unknown_drift_addresses_stay_reserved() {
-        for name in InternalUri::ALL {
-            assert!(InternalUri::has_scheme(name.as_str()));
-            assert_eq!(InternalUri::parse(name.as_str()), Some(name));
+        let window = "a123456789abcdef0123456789abcdef";
+        let tabs = [
+            InternalUri::History,
+            InternalUri::Trash,
+            InternalUri::Tab(TabRef::checked(window, u64::MAX).unwrap()),
+        ];
+        for name in InternalPage::ALL
+            .into_iter()
+            .map(InternalUri::Page)
+            .chain(tabs)
+        {
+            let uri = name.to_string();
+            assert!(InternalUri::has_scheme(&uri));
+            assert_eq!(InternalUri::parse(&uri), Some(name.clone()));
+            assert_eq!(
+                InternalUri::parse(&format!("{uri}/").to_uppercase()),
+                Some(name)
+            );
         }
         for text in [
             "DRIFT:",
             "drift://settings/../about",
             "drift://history?tab=1",
             "drift://about#details",
+            "drift://tabs//",
+            "drift://tabs/123",
+            "drift://tabs/a123456789abcdef0123456789abcdef-0",
+            "drift://tabs/a123456789abcdef0123456789abcdef-01",
+            "drift://tabs/a123456789abcdef0123456789abcdef-+2",
+            "drift://tabs/a123456789abcdef0123456789abcdef-18446744073709551616",
+            "drift://tabs/a123456789abcdef0123456789abcdef-1?scan",
         ] {
             assert!(InternalUri::has_scheme(text));
             assert_eq!(InternalUri::parse(text), None);

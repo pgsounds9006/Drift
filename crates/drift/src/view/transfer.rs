@@ -1,11 +1,141 @@
 //! GPUI keeps the in-window gesture until the pointer crosses the viewport.
-//! Freeze one native snapshot at pickup. Never re-read a later selection.
+//! The same captured items support a local drop and a native handoff.
 use super::*;
-use std::{cell::Cell, path::PathBuf};
+use crate::{filesystem::Transfer, platform};
+use drift_core::v1::{DropItems, ItemKind, ItemTarget, Tab, drop_items::Effect};
+use std::{
+    cell::{Cell, OnceCell},
+    path::PathBuf,
+    rc::Rc,
+};
 
 type Paths = Vec<(PathBuf, bool)>;
-#[derive(Default)]
-pub(super) struct Pickup(Cell<Option<Paths>>);
+#[derive(Clone, Default)]
+pub(super) struct Pickup(OnceCell<Rc<Batch>>);
+
+// Ordinary tree folders reserve internal drags for pinning.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum FileDrops {
+    ExternalOnly,
+    All,
+}
+
+impl FileDrops {
+    pub(super) fn for_tab(tab: &Tab) -> Self {
+        match tab.directory_load() {
+            Some(Load::Ready(_) | Load::Dormant(_)) => Self::All,
+            _ => Self::ExternalOnly,
+        }
+    }
+}
+
+struct Batch {
+    origin: crate::listing::ListingOrigin,
+    items: Vec<ItemTarget>,
+    sources: Option<platform::DropSources>,
+    hover: Rc<Cell<Hover>>,
+}
+
+#[derive(Clone, Copy, Default)]
+enum Hover {
+    #[default]
+    None,
+    Shortcut,
+    Folder(Effect),
+    Trash,
+}
+
+impl Hover {
+    fn effect(self, keys: Modifiers) -> Option<Effect> {
+        match self {
+            Self::Folder(default) => effect(Some(default), keys),
+            Self::Trash if !keys.control && !keys.alt => Some(Effect::Move),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone)]
+enum Destination {
+    Folder(Rc<PathBuf>),
+    Trash,
+}
+
+impl Destination {
+    fn hover(&self, pickup: &Pickup) -> Hover {
+        match self {
+            Self::Folder(folder) => pickup.target(folder).map_or(Hover::None, Hover::Folder),
+            Self::Trash if pickup.0.get().is_some_and(|batch| batch.sources.is_some()) => {
+                Hover::Trash
+            }
+            Self::Trash => Hover::None,
+        }
+    }
+
+    fn preview(&self, pickup: &Pickup, keys: Modifiers) -> Option<Effect> {
+        let hover = self.hover(pickup);
+        if let Some(batch) = pickup.0.get() {
+            batch.hover.set(hover);
+        }
+        hover.effect(keys)
+    }
+}
+
+fn accepts_transfer(keys: Modifiers) -> bool {
+    // Link gestures are not file moves.
+    !(keys.alt || keys.control && keys.shift)
+}
+
+fn effect(default: Option<Effect>, keys: Modifiers) -> Option<Effect> {
+    if !accepts_transfer(keys) {
+        return None;
+    }
+    default.map(|normal| {
+        if keys.control {
+            Effect::Copy
+        } else if keys.shift {
+            Effect::Move
+        } else {
+            normal
+        }
+    })
+}
+
+fn feedback(action: Option<Effect>, window: &mut Window, cx: &mut App) {
+    let cursor = match action {
+        Some(Effect::Move) => CursorStyle::ClosedHand,
+        Some(Effect::Copy) => CursorStyle::DragCopy,
+        _ => CursorStyle::OperationNotAllowed,
+    };
+    if cx.active_drag_cursor_style() != Some(cursor) {
+        cx.set_active_drag_cursor_style(cursor, window);
+    }
+}
+
+impl Pickup {
+    fn target(&self, folder: &Path) -> Option<Effect> {
+        self.0.get()?.sources.as_ref()?.default_effect(folder)
+    }
+
+    // Scrolling can bring a different row under a stationary pointer.
+    pub(super) fn preview_trash(&self, window: &mut Window, cx: &mut App) {
+        feedback(
+            Destination::Trash.preview(self, window.modifiers()),
+            window,
+            cx,
+        );
+    }
+
+    pub(super) fn preview_shortcut(&self, inserting: bool) {
+        if let Some(batch) = self.0.get() {
+            batch.hover.set(if inserting {
+                Hover::Shortcut
+            } else {
+                Hover::None
+            });
+        }
+    }
+}
 
 fn offer(paths: Paths, _cx: &mut App) -> Option<ExternalDragPayload> {
     // FileDragPaths can resolve relative names or omit invalid entries. Offer
@@ -29,23 +159,206 @@ impl Explorer {
     pub(super) fn file_source(
         element: Stateful<Div>,
         cx: &Context<Self>,
-        snapshot: impl Fn(&mut Self) -> Option<Paths> + 'static,
+        pin: bool,
+        snapshot: impl Fn(&mut Self) -> Option<Vec<ItemTarget>> + 'static,
     ) -> Stateful<Div> {
         let view = cx.weak_entity();
         element
-            .on_drag(Pickup::default(), move |pickup, offset, _, cx| {
-                let (paths, locale) = view
-                    .update(cx, |view, _| (snapshot(view), view.locale))
-                    .unwrap_or_else(|_| (None, Locale::english()));
-                let count = paths.as_ref().map_or(0, Vec::len);
-                pickup.0.set(paths);
+            .on_drag(Pickup::default(), move |pickup, offset, window, cx| {
+                let hover = Rc::new(Cell::new(Hover::None));
+                let (locale, shortcut) = view
+                    .update(cx, |view, cx| {
+                        let items = snapshot(view).unwrap_or_default();
+                        view.clear_drag();
+                        let mut shortcut = None;
+                        if pin
+                            && let [item] = items.as_slice()
+                            && item.kind() == ItemKind::Folder
+                            && let Some(path) = item.path.as_ref().and_then(platform::decode)
+                        {
+                            let path = Path::new(&path);
+                            view.begin_shortcut(crate::tree::shortcut(path), cx);
+                            shortcut =
+                                Some(DragPreview::new(view, path, offset, window.scale_factor()));
+                        }
+                        let sources = platform::DropSources::new(&items);
+                        let _ = pickup.0.set(Rc::new(Batch {
+                            origin: view.listing_origin(),
+                            items,
+                            sources,
+                            hover: hover.clone(),
+                        }));
+                        (view.locale, shortcut)
+                    })
+                    .unwrap_or_else(|_| (Locale::english(), None));
+                let count = pickup.0.get().map_or(0, |batch| batch.items.len());
                 cx.new(|_| CarriedEntries {
                     count,
                     offset,
                     locale,
+                    shortcut,
+                    hover,
                 })
             })
-            .external_drag_payload(|pickup: &Pickup, _, cx| offer(pickup.0.take()?, cx))
+            .external_drag_payload(|pickup: &Pickup, _, cx| {
+                let paths = pickup
+                    .0
+                    .get()?
+                    .items
+                    .iter()
+                    .map(|item| {
+                        let path = platform::decode(item.path.as_ref()?)?;
+                        Some((PathBuf::from(path), item.kind() == ItemKind::Folder))
+                    })
+                    .collect::<Option<_>>()?;
+                offer(paths, cx)
+            })
+    }
+
+    fn file_tab_at(&self, at: Point<Pixels>) -> Option<(u64, PathBuf)> {
+        let (row, _) = self.tab_at(at)?;
+        let tab = self.session.tabs.get(row)?;
+        if tab.id == self.session.active_tab_id || FileDrops::for_tab(tab) != FileDrops::All {
+            return None;
+        }
+        Some((tab.id, path(tab.location()?)?))
+    }
+
+    pub(super) fn move_pickup(
+        &mut self,
+        event: &DragMoveEvent<Pickup>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let at = event.event.position;
+        self.track_drag(DragSource::Entries(event.drag(cx).clone()), at, window, cx);
+        let tab = self.file_tab_at(at).filter(|(_, folder)| {
+            effect(event.drag(cx).target(folder), event.event.modifiers).is_some()
+        });
+        if tab.as_ref().map(|(id, _)| *id) != self.hover_tab.as_ref().map(|(id, _)| *id) {
+            self.hover_tab = tab.map(|target| {
+                let id = target.0;
+                (
+                    id,
+                    cx.spawn_in(window, async move |view, cx| {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(550))
+                            .await;
+                        let _ = view.update_in(cx, |this, w, cx| {
+                            if cx.has_active_drag()
+                                && this.page.is_none()
+                                && accepts_transfer(w.modifiers())
+                                && this.file_tab_at(w.mouse_position()).as_ref() == Some(&target)
+                            {
+                                this.dispatch(Intent::ActivateTab(id), w, cx);
+                            }
+                            this.hover_tab = None;
+                        });
+                    }),
+                )
+            });
+        }
+    }
+
+    // The entire row receives drops. Only its existing surface is painted, behind
+    // the caption and buttons, even when the pointer is in the gap between rows.
+    pub(super) fn file_target<T: InteractiveElement + ParentElement + FluentBuilder>(
+        element: T,
+        destination: &Path,
+        drops: FileDrops,
+        surface: fn(Palette) -> Div,
+        p: Palette,
+        cx: &Context<Self>,
+    ) -> T {
+        if !destination.is_absolute() || platform::server(destination).is_some() {
+            return element;
+        }
+        let folder = Rc::new(destination.to_owned());
+        let element = Self::external_target(element, folder.clone(), cx);
+        Self::entry_target(
+            element,
+            (drops == FileDrops::All).then_some(Destination::Folder(folder)),
+            surface,
+            p,
+            cx,
+        )
+    }
+
+    pub(super) fn trash_target(
+        row: Div,
+        surface: fn(Palette) -> Div,
+        p: Palette,
+        cx: &Context<Self>,
+    ) -> Div {
+        Self::entry_target(row, Some(Destination::Trash), surface, p, cx)
+    }
+
+    fn entry_target<T: InteractiveElement + ParentElement + FluentBuilder>(
+        element: T,
+        destination: Option<Destination>,
+        surface: fn(Palette) -> Div,
+        p: Palette,
+        cx: &Context<Self>,
+    ) -> T {
+        let element = element.when(cx.has_active_drag(), |row| {
+            row.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .invisible()
+                    .when(!matches!(destination, Some(Destination::Trash)), |layer| {
+                        layer.drag_over::<ExternalPaths>(|style, _, _, _| style.visible())
+                    })
+                    .when_some(destination.clone(), |layer, target| {
+                        layer.drag_over::<Pickup>(move |style, pickup, window, _| {
+                            if target.hover(pickup).effect(window.modifiers()).is_some() {
+                                style.visible()
+                            } else {
+                                style
+                            }
+                        })
+                    })
+                    .child(surface(p).bg(p.states.drop_target)),
+            )
+        });
+        let Some(destination) = destination else {
+            return element;
+        };
+        let target = destination.clone();
+        element
+            .on_drag_move(move |event: &DragMoveEvent<Pickup>, window, cx| {
+                if event.bounds.contains(&event.event.position) {
+                    let action = target.preview(event.drag(cx), event.event.modifiers);
+                    feedback(action, window, cx);
+                }
+            })
+            .on_drop(cx.listener(move |this, pickup: &Pickup, window, cx| {
+                this.clear_drag();
+                if this.page.is_some() {
+                    return;
+                }
+                let Some(action) = destination.hover(pickup).effect(window.modifiers()) else {
+                    return;
+                };
+                let Some(batch) = pickup.0.get() else {
+                    return;
+                };
+                match &destination {
+                    Destination::Trash => {
+                        this.recycle_drop(batch.items.clone(), batch.origin, window, cx)
+                    }
+                    Destination::Folder(folder) => this.transfer_from(
+                        batch.origin,
+                        Transfer::InternalDrop(DropItems {
+                            items: batch.items.clone(),
+                            destination: Some(platform::encode(folder.as_os_str())),
+                            effect: action.into(),
+                        }),
+                        window,
+                        cx,
+                    ),
+                }
+            }))
     }
 
     fn folder_payload(&self) -> Option<Paths> {
@@ -70,18 +383,30 @@ impl Explorer {
     pub(super) fn drop_target<T: InteractiveElement>(
         element: T,
         destination: &Path,
-        color: Hsla,
+        p: Palette,
         cx: &Context<Self>,
     ) -> T {
         if !destination.is_absolute() || crate::platform::server(destination).is_some() {
             return element;
         }
-        let folder = destination.to_owned();
-        element
-            .drag_over::<ExternalPaths>(move |style, _, _, _| style.bg(color))
-            .on_drop(cx.listener(move |this, files: &ExternalPaths, window, cx| {
-                this.copy_into(&folder, files, window, cx);
-            }))
+        // This parent also receives drag-over events above its child folders.
+        // Keep the background weaker than the specific destination.
+        Self::external_target(element, Rc::new(destination.to_owned()), cx)
+            .drag_over::<ExternalPaths>(move |style, _, _, _| {
+                style
+                    .rounded(design::ROW_RADIUS.pixels(&p.design))
+                    .bg(p.states.drop_area)
+            })
+    }
+
+    fn external_target<T: InteractiveElement>(
+        element: T,
+        folder: Rc<PathBuf>,
+        cx: &Context<Self>,
+    ) -> T {
+        element.on_drop(cx.listener(move |this, files: &ExternalPaths, window, cx| {
+            this.copy_into(&folder, files, window, cx);
+        }))
     }
 }
 
@@ -89,13 +414,27 @@ struct CarriedEntries {
     count: usize,
     offset: Point<Pixels>,
     locale: Locale,
+    shortcut: Option<DragPreview>,
+    hover: Rc<Cell<Hover>>,
 }
 
 impl Render for CarriedEntries {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.count == 0 {
             return div().into_any_element();
         };
+        if let Some(shortcut) = &self.shortcut
+            && matches!(self.hover.get(), Hover::Shortcut)
+        {
+            return shortcut
+                .draw(false, cx)
+                .relative()
+                .left(self.offset.x + px(14.))
+                .top(self.offset.y + px(12.))
+                .into_any_element();
+        }
+        let hover = self.hover.get();
+        let action = hover.effect(window.modifiers());
         let theme = cx.theme();
         horizontal()
             .id("carried-entries")
@@ -113,6 +452,24 @@ impl Render for CarriedEntries {
             .gap(ICON_GAP)
             .child(Icon::new(gpui_kit::assets::IconName::Layers).size(ICON_SIZE))
             .child(text::item_count(self.locale, self.count))
+            .when_some(action, |el, action| {
+                el.child(self.locale.text(if matches!(hover, Hover::Trash) {
+                    text::TRASH_MOVE
+                } else if action == Effect::Move {
+                    text::FILE_MOVE
+                } else {
+                    text::FILE_COPY
+                }))
+            })
+            .on_modifiers_changed(cx.listener(
+                |this, change: &ModifiersChangedEvent, window, cx| {
+                    let hover = this.hover.get();
+                    if matches!(hover, Hover::Folder(_) | Hover::Trash) {
+                        feedback(hover.effect(change.modifiers), window, cx);
+                        cx.notify();
+                    }
+                },
+            ))
             .test_support()
             .into_any_element()
     }

@@ -5,13 +5,16 @@ use crate::{
     settings::design::{OptionSpec, Unit},
 };
 use drift_core::v1::preferences::{ColorMode, TabBackdrop};
-use gpui_kit::component::{
-    color_picker::ColorSelect,
-    slider::{Slider, SliderState},
-};
+use gpui_kit::component::color_picker::ColorSelect;
 
 impl Explorer {
-    pub(super) fn appearance_settings(&self, content: Div, p: Palette, cx: &Context<Self>) -> Div {
+    pub(super) fn appearance_settings(
+        &self,
+        content: Div,
+        p: Palette,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Div {
         const MODES: [(ColorMode, &str, Message); 3] = [
             (
                 ColorMode::System,
@@ -56,7 +59,18 @@ impl Explorer {
                     this.apply_appearance(window, cx);
                 }
             }));
+        let placeholder = self.locale.text(text::SETTINGS_CHOOSE_COLOR);
+        // Small ColorSelect uses 0.875rem text, two icons and two gaps.
+        // Padding and border stay in px even when the UI scale changes.
+        let text_width = label_width(window, placeholder.into(), px(14.)).max(label_width(
+            window,
+            "#DDDDDD".into(),
+            px(14.),
+        ));
+        let field_width = text_width.ceil() + window.rem_size() * 3. + px(20.);
         let accent = horizontal()
+            .flex_wrap()
+            .justify_end()
             .gap(INSET)
             .child(
                 Button::new("accent-windows")
@@ -75,11 +89,17 @@ impl Explorer {
                     })),
             )
             .child(
-                ColorSelect::new(self.settings.accent_picker())
-                    .small()
-                    .w(px(112.))
-                    .placeholder(self.locale.text(text::SETTINGS_CHOOSE_COLOR))
-                    .accessibility_label(self.locale.text(text::SETTINGS_CHOOSE_COLOR)),
+                div()
+                    .id("accent-field")
+                    .w(field_width)
+                    .flex_shrink_0()
+                    .child(
+                        ColorSelect::new(self.settings.accent_picker())
+                            .small()
+                            .placeholder(placeholder)
+                            .accessibility_label(placeholder),
+                    )
+                    .test_support(),
             );
         let content = content
             .child(row(self.locale.text(text::SETTINGS_APP_MODE), modes, p))
@@ -87,6 +107,28 @@ impl Explorer {
         let content = self.backdrop_settings(content, p, cx).child(row(
             self.locale.text(text::SETTINGS_APP_SCALE),
             scales,
+            p,
+        ));
+        let ellipsis = ButtonGroup::new("name-ellipsis")
+            .small()
+            .child(
+                Button::new("ellipsis-middle")
+                    .label(self.locale.text(text::SETTINGS_ELLIPSIS_MIDDLE))
+                    .selected(!p.name_end),
+            )
+            .child(
+                Button::new("ellipsis-end")
+                    .label(self.locale.text(text::SETTINGS_ELLIPSIS_END))
+                    .selected(p.name_end),
+            )
+            .on_click(cx.listener(|this, indices: &Vec<usize>, _, cx| {
+                if let Some(&i) = indices.first() {
+                    this.change_settings(|prefs| prefs.name_ellipsis_at_end = i == 1, cx);
+                }
+            }));
+        let content = content.child(row(
+            self.locale.text(text::SETTINGS_NAME_ELLIPSIS),
+            ellipsis,
             p,
         ));
         self.design_settings(content, p, cx)
@@ -320,41 +362,4 @@ impl Explorer {
             p,
         )
     }
-}
-
-fn slider_row(
-    id: &'static str,
-    label: &'static str,
-    state: &Entity<SliderState>,
-    value: String,
-    enabled: bool,
-    p: Palette,
-) -> Div {
-    horizontal()
-        .w(px(208.))
-        .max_w_full()
-        .gap(GROUP_GAP)
-        .flex_shrink_0()
-        .when(!enabled, |el| el.opacity(0.5))
-        .child(
-            div()
-                .id(id)
-                .flex_1()
-                .min_w_0()
-                .child(
-                    Slider::new(state)
-                        .accessibility_label(label)
-                        .bg(p.ink)
-                        .text_color(p.paper)
-                        .disabled(!enabled),
-                )
-                .test_support(),
-        )
-        .child(
-            div()
-                .min_w(px(52.))
-                .text_right()
-                .text_color(p.dim)
-                .child(value),
-        )
 }

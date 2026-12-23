@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use super::{Explorer, Listing, Rows};
+use super::{Explorer, Listing, Rows, ScanId, SnapshotId};
 use drift_core::v1::{
     EntrySelection, RestoreSelection, SelectionBookmark, SelectionKeys,
     selection_restore_result::Outcome,
@@ -14,6 +14,7 @@ pub(crate) struct History {
     pending: Option<Task<Visit>>,
     restoring: Option<Task<()>>,
     retired: HashSet<u64>,
+    restart: Option<(Option<SelectionBookmark>, u32)>,
 }
 
 struct Visit {
@@ -93,6 +94,43 @@ fn restore(bookmark: SelectionBookmark, rows: &Rows, request_id: u64) -> Option<
 }
 
 impl Listing {
+    pub(crate) fn resume_folder(&mut self, tab: &drift_core::v1::SavedNavigation) {
+        if tab.bookmark.is_some() || tab.top_row != 0 {
+            self.history.restart = Some((tab.bookmark.clone(), tab.top_row));
+        }
+    }
+
+    // Avoid walking large lists during navigation. Capture the final viewport
+    // at shutdown, and keep untouched dormant tabs intact across restarts.
+    pub(crate) fn save_folder(&self, tab: &mut drift_core::v1::SavedNavigation, closing: bool) {
+        if let Some((bookmark, top)) = &self.history.restart {
+            tab.bookmark = bookmark.clone();
+            tab.top_row = *top;
+            return;
+        }
+        if !closing || !self.showing_current_scan() {
+            return;
+        }
+        let (selection, scroll) = self.filter().map_or((&self.selection, &self.scroll), |f| {
+            (&f.original_selection, &f.original_scroll)
+        });
+        tab.top_row = scroll.0.borrow().base_handle.top_item() as u32;
+        if selection.ordinals.len() > 4096 {
+            return;
+        }
+        let mut selection = selection.clone();
+        // Local to this bookmark and distinct from the next scan's request.
+        selection.request_id = u64::MAX;
+        let bookmark = capture(self.unfiltered_rows(), selection);
+        if bookmark
+            .source
+            .as_ref()
+            .is_some_and(|keys| !keys.by_ordinal.is_empty())
+        {
+            tab.bookmark = Some(bookmark);
+        }
+    }
+
     // Moving to a fresh location discards forward history. Repeated visits to
     // the same path are separate slots, just like the core's navigation history.
     pub(crate) fn discard_forward(&mut self) {
@@ -103,19 +141,21 @@ impl Listing {
 
     pub(crate) fn start_request(
         &mut self,
-        request_id: u64,
-        cursor: u32,
-        reset: bool,
+        request_id: ScanId,
+        tab: &drift_core::v1::Tab,
         cx: &Context<Explorer>,
     ) {
+        let cursor = tab.navigation().expect("directory request").cursor;
+        let reset = tab.snapshot().is_none();
+        let restart = self.history.restart.take();
         self.cancel_restore();
         let mut history = std::mem::take(&mut self.history);
-        if self.displayed_request != 0 && self.displayed_request == self.request_id {
-            let rows = self.source().clone();
+        if self.is_directory() && self.showing_current_scan() {
+            let rows = self.unfiltered_rows().clone();
             let mut visible = self.selection.clone();
-            let mut original = self.filter.as_ref().map(|f| f.original_selection.clone());
+            let mut original = self.filter().map(|f| f.original_selection.clone());
             let mut scroll = &self.scroll;
-            if reset && let Some(filter) = &self.filter {
+            if reset && let Some(filter) = self.filter() {
                 visible = filter.original_selection.clone();
                 original = None;
                 scroll = &filter.original_scroll;
@@ -134,20 +174,28 @@ impl Listing {
         }
         // A new location changes the target. A reload suspends the selection
         // until its identities have been checked against the new listing.
-        if history.cursor != cursor || self.displayed_request != 0 {
+        if history.cursor != cursor || self.displayed != SnapshotId::Empty {
             self.revision += 1;
         }
         history.cursor = cursor;
         history.pending = history.visits.remove(&cursor);
+        if let Some((bookmark, top)) = restart {
+            history.restart = Some((bookmark.clone(), top));
+            history.pending = Some(Task::ready(Visit {
+                visible: bookmark.unwrap_or_default(),
+                original: None,
+                top: top as usize,
+            }));
+        }
         if reset {
             *self = Self {
                 revision: self.revision,
                 sort: self.sort,
-                ..Default::default()
+                ..Self::for_tab(tab)
             };
         }
         self.history = history;
-        self.request_id = request_id;
+        self.scan_id = Some(request_id);
         self.pending = Default::default();
         self.reveal = None;
         self.reset_selection();
@@ -157,6 +205,7 @@ impl Listing {
         if self.restoring_selection() {
             self.revision += 1;
         }
+        self.history.restart = None;
         self.history.pending = None;
         self.history.restoring = None;
         self.history.retired = HashSet::new();
@@ -178,19 +227,19 @@ impl Listing {
         let Some(pending) = self.history.pending.take() else {
             return;
         };
-        let request = self.displayed_request;
+        let request = self.displayed;
         let cursor = self.history.cursor;
-        let rows = self.source().clone();
+        let rows = self.unfiltered_rows().clone();
         self.history.restoring = Some(cx.spawn(async move |this, cx| {
             let (visible, original, top) = cx
                 .background_executor()
                 .spawn(async move {
                     let visit = pending.await;
                     (
-                        restore(visit.visible, &rows, request),
+                        restore(visit.visible, &rows, request.sequence()),
                         visit
                             .original
-                            .and_then(|selection| restore(selection, &rows, request)),
+                            .and_then(|selection| restore(selection, &rows, request.sequence())),
                         visit.top,
                     )
                 })
@@ -199,13 +248,14 @@ impl Listing {
                 let Some(view) = this.listings.get_mut(&id) else {
                     return;
                 };
-                if view.request_id != request
-                    || view.displayed_request != request
+                if !view.showing_current_scan()
+                    || view.displayed != request
                     || view.history.cursor != cursor
                     || view.history.restoring.is_none()
                 {
                     return;
                 }
+                view.history.restart = None;
                 view.history.restoring = None;
                 view.revision += 1;
                 let retired = std::mem::take(&mut view.history.retired);
@@ -213,7 +263,7 @@ impl Listing {
                     selection.forget(&retired);
                     view.commit_selection(selection);
                 }
-                if let Some(filter) = &mut view.filter
+                if let Some(filter) = view.source.filter_mut()
                     && let Some(mut original) = original
                 {
                     original.forget(&retired);
@@ -221,7 +271,7 @@ impl Listing {
                 }
                 if top > 0 {
                     view.scroll.scroll_to_item_strict(
-                        top.min(view.source().len().saturating_sub(1)),
+                        top.min(view.unfiltered_rows().len().saturating_sub(1)),
                         ScrollStrategy::Top,
                     );
                 }

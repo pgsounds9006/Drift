@@ -1,7 +1,7 @@
 use super::*;
 use crate::context::resolve;
 use drift_core::v1::{
-    NoContextReason, ReadCurrentContext, SearchHit, SearchResult, SelectionUnavailableReason,
+    NoContextReason, ReadCurrentContext, SearchHit, SearchPage, SelectionUnavailableReason,
     WorkContext, context_result::Outcome, context_selection::State, context_target::Kind,
 };
 
@@ -87,7 +87,10 @@ fn locations_history_and_settings_are_distinct_memory_snapshots(cx: &mut TestApp
         app.view.update(cx, |v, cx| {
             let pin = std::path::Path::new(r"D:\SavedOnly");
             v.put_shortcut(pin, 0, cx);
+            use drift_core::v1::RegistrationState;
             v.settings.values.ui_scale = Some(125);
+            v.settings.launch.state = RegistrationState::Conflict.into();
+            v.settings.quick.state = RegistrationState::RepairRequired.into();
             v.settings.values.update_source = Some(r"\\hidden-host\updates".into());
             let Outcome::Locations(saved) = resource(v, Query::Locations(Default::default()))
             else {
@@ -106,7 +109,17 @@ fn locations_history_and_settings_are_distinct_memory_snapshots(cx: &mut TestApp
             else {
                 panic!()
             };
+            for (name, chord) in [("tab_1", "Ctrl+1"), ("location_1", "Alt+1")] {
+                assert!(
+                    settings
+                        .bindings
+                        .iter()
+                        .any(|b| b.command == name && b.chord == chord)
+                );
+            }
             assert_eq!(settings.ui_scale, 125);
+            assert_eq!(settings.launch_shortcut, "conflict");
+            assert_eq!(settings.quick_launch, "repair_required");
             assert!(settings.update_source_configured);
             assert!(!format!("{settings:?}").contains("hidden-host"));
             assert!(
@@ -184,7 +197,7 @@ fn capture_is_atomic_and_revision_ignores_sort_and_settings(cx: &mut TestAppCont
         panic!()
     };
     assert!(matches!(selection(old), State::Resolved(s)
-        if s.items == [filesystem::item_target(r"C:\work\b.txt".as_ref(), false)]));
+        if s.items == [filesystem::item_target(r"C:\work\b.txt".as_ref(), false).into()]));
     assert!(app.requests.is_empty() && app.searches.is_empty() && app.opened.is_empty());
 }
 
@@ -254,6 +267,40 @@ fn missing_stale_and_oversized_selections_never_return_partial_items(cx: &mut Te
 }
 
 #[gpui_kit::test]
+fn a_missing_history_selection_is_unresolved_not_empty(cx: &mut TestAppContext) {
+    let app = open(cx, &[LOCAL]);
+    scan(&app, vec![]);
+    cx.run_until_parked();
+    keys(&app, cx, &["ctrl-h"]);
+    cx.update(|cx| {
+        app.view.update(cx, |view, _| {
+            assert!(view.active().is_history());
+            let id = view.session.active_tab_id;
+            let ordinal = view.active().rows[0].ordinal;
+            view.listings
+                .get_mut(&id)
+                .unwrap()
+                .selection
+                .ordinals
+                .clear();
+            assert!(matches!(selection(read(view)), State::Resolved(s) if s.items.is_empty()));
+            view.listings.get_mut(&id).unwrap().selection.ordinals = vec![ordinal];
+            assert!(matches!(selection(read(view)), State::Resolved(s) if s.items.len() == 1));
+            view.listings
+                .get_mut(&id)
+                .unwrap()
+                .selection
+                .ordinals
+                .push(u64::MAX);
+            assert_eq!(
+                selection(read(view)),
+                State::Unavailable(SelectionUnavailableReason::Unresolved.into())
+            );
+        })
+    });
+}
+
+#[gpui_kit::test]
 fn applied_queries_do_not_inherit_the_origin_or_old_hits(cx: &mut TestAppContext) {
     let app = open(cx, &[LOCAL]);
     scan(&app, vec![entry(0, "notes.md")]);
@@ -284,15 +331,13 @@ fn applied_queries_do_not_inherit_the_origin_or_old_hits(cx: &mut TestAppContext
     let (request, reply) = app.searches.try_recv().unwrap();
     let remote = PathBuf::from(r"\\host\share\report.pdf");
     reply
-        .try_send(SearchResult {
-            query_id: request.query_id,
+        .try_send(request.reply(Ok(SearchPage {
             total: 1,
             hits: vec![SearchHit {
                 path: Some(crate::platform::encode(remote.as_os_str())),
                 ..Default::default()
             }],
-            ..Default::default()
-        })
+        })))
         .unwrap();
     cx.run_until_parked();
     let previous = cx
@@ -300,7 +345,7 @@ fn applied_queries_do_not_inherit_the_origin_or_old_hits(cx: &mut TestAppContext
             let result = read(app.view.read(cx));
             let previous = result.revision;
             assert!(matches!(selection(result), State::Resolved(s)
-            if s.items == [filesystem::item_target(&remote, false)]));
+            if s.items == [filesystem::item_target(&remote, false).into()]));
             window.input("2", cx);
             previous
         })

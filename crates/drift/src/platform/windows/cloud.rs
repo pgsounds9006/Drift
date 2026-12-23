@@ -1,8 +1,5 @@
 //! Discover existing provider registrations without configuring or contacting an account.
-use std::{
-    os::windows::fs::MetadataExt,
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 
 use windows::{
     Storage::Provider::StorageProviderSyncRootManager,
@@ -67,12 +64,8 @@ fn registered_roots() -> Result<Vec<SyncRoot>> {
     Ok(roots)
 }
 
-const RECALL: u32 =
+pub(super) const RECALL: u32 =
     FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_OPEN | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS;
-
-pub fn may_be_placeholder(metadata: &std::fs::Metadata) -> bool {
-    needs_check(metadata.file_attributes())
-}
 
 pub(super) fn needs_check(attributes: u32) -> bool {
     attributes & (FILE_ATTRIBUTE_REPARSE_POINT | RECALL | FILE_ATTRIBUTE_PINNED) != 0

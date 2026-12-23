@@ -55,72 +55,87 @@ impl FileAction {
 }
 
 impl Explorer {
-    pub(super) fn file_key(
+    pub(crate) fn create_folder(&mut self, path: &Path, window: &Window, cx: &mut Context<Self>) {
+        if !path.is_absolute()
+            || platform::server(path).is_some()
+            || self.transfers_in_flight > 0
+            || self.rename.is_some()
+        {
+            return;
+        }
+        self.transfer(
+            Transfer::CreateFolder(drift_core::v1::CreateFolder {
+                destination: Some(platform::encode(path.as_os_str())),
+                name: self.locale.text(text::MENU_NEW_FOLDER).into(),
+            }),
+            window,
+            cx,
+        );
+    }
+
+    pub(crate) fn file_key(
         &mut self,
         command: FileAction,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.is_recent() {
-            match command {
-                FileAction::Delete => self.remove_recents(cx),
-                FileAction::Copy | FileAction::CopyPath => {
-                    if let Some(items) = self.active().selected_targets(|| self.path(), false) {
-                        self.run_items(command, items, None, window, cx);
-                    }
-                }
-                _ => {}
+        if self.focus.is_focused(window) || self.is_recent() {
+            self.invoke_selection(ListInput::File(command), window, cx);
+            return;
+        }
+        let tree = self.tree.state.read(cx);
+        if !tree.focus_handle(cx).is_focused(window) {
+            return;
+        }
+        if command.changes_entry()
+            && tree
+                .selected_index()
+                .and_then(|i| tree.entry(i))
+                .is_none_or(|row| row.is_root())
+        {
+            return;
+        }
+        let Some(item) = tree.selected_item() else {
+            return;
+        };
+        let Some(path) = self.tree.paths.get(&item.id) else {
+            return;
+        };
+        if command == FileAction::Paste {
+            return self.paste_into(&path.clone(), window, cx);
+        }
+        let items = vec![self.tree.target(&item.id, path)];
+        self.run_items(command, items, Some(item.id.clone()), window, cx);
+    }
+
+    pub(super) fn run_file_selection(
+        &mut self,
+        command: FileAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let listing = self.active();
+        if command == FileAction::Paste {
+            // Search has no implicit destination, even when its originating
+            // tab or a single search result happens to be a directory.
+            if listing.is_directory()
+                && let Some(folder) = self.current_path()
+            {
+                self.paste_into(&folder, window, cx);
             }
             return;
         }
-        let mut tree_item = None;
-        let items = if self.focus.is_focused(window) {
-            let listing = self.active();
-            if command == FileAction::Paste {
-                // Search has no implicit destination, even when its originating
-                // tab or a single search result happens to be a directory.
-                if listing.search.is_none() {
-                    self.paste_into(&self.path(), window, cx);
-                }
-                return;
+        if listing.is_directory() && listing.selection.ordinals.is_empty() {
+            if matches!(command, FileAction::Copy | FileAction::CopyPath) {
+                self.dispatch(Action::CopyPath(Empty {}), window, cx);
             }
-            if listing.search.is_none() && listing.selection.ordinals.is_empty() {
-                if matches!(command, FileAction::Copy | FileAction::CopyPath) {
-                    self.dispatch(Action::CopyPath(Empty {}), window, cx);
-                }
-                return;
-            }
-            let Some(items) = listing.selected_targets(|| self.path(), command.changes_entry())
-            else {
-                return;
-            };
-            items
-        } else {
-            let tree = self.tree.state.read(cx);
-            if !tree.focus_handle(cx).is_focused(window) {
-                return;
-            }
-            if command.changes_entry()
-                && tree
-                    .selected_index()
-                    .and_then(|i| tree.entry(i))
-                    .is_none_or(|row| row.is_root())
-            {
-                return;
-            }
-            let Some(item) = tree.selected_item() else {
-                return;
-            };
-            let Some(path) = self.tree.paths.get(&item.id) else {
-                return;
-            };
-            if command == FileAction::Paste {
-                return self.paste_into(&path.clone(), window, cx);
-            }
-            tree_item = Some(item.id.clone());
-            vec![self.tree.target(&item.id, path)]
+            return;
+        }
+        let Some(items) = listing.selected_targets(|| self.current_path(), command.changes_entry())
+        else {
+            return;
         };
-        self.run_items(command, items, tree_item, window, cx);
+        self.run_items(command, items, None, window, cx);
     }
 
     pub(crate) fn run_items(
@@ -142,19 +157,35 @@ impl Explorer {
                 };
                 return self.copy_text(ClipboardText::Paths(&CopyPaths { paths }), cx);
             }
-            FileAction::Delete => return self.delete_items(items, Mode::Recycle, window, cx),
-            FileAction::DeletePermanently => {
-                return self.delete_items(items, Mode::Permanent, window, cx);
+            FileAction::Delete | FileAction::DeletePermanently => {
+                let mode = if command == FileAction::DeletePermanently {
+                    Mode::Permanent
+                } else {
+                    Mode::ConfirmIfPermanent
+                };
+                let origin = tree_item.is_none().then(|| self.listing_origin());
+                return self.delete_items(items, mode, origin, window, cx);
             }
             FileAction::Paste => return,
         };
         self.write_items(operation, items, window, cx);
     }
 
+    pub(crate) fn recycle_drop(
+        &mut self,
+        items: Vec<ItemTarget>,
+        origin: ListingOrigin,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.delete_items(items, Mode::Recycle, Some(origin), window, cx);
+    }
+
     fn delete_items(
         &mut self,
         items: Vec<ItemTarget>,
         mode: Mode,
+        origin: Option<ListingOrigin>,
         window: &Window,
         cx: &mut Context<Self>,
     ) {
@@ -165,12 +196,22 @@ impl Explorer {
             return self.notify(Notice::Message(text::FILE_DELETE_LOCATION), cx);
         }
         if self.transfers_in_flight != 0 {
-            return self.notify(Notice::Message(text::FILE_DELETE_BUSY), cx);
+            return self.notify(Notice::Message(text::FILE_OPERATION_BUSY), cx);
+        }
+        if let Some(origin) = origin
+            && let Some(list) = self.listing_at_mut(origin)
+        {
+            list.prepare_delete();
         }
         let request = DeleteItems {
             items,
             mode: mode.into(),
         };
-        self.transfer(Transfer::Delete(request), window, cx);
+        self.transfer_from(
+            origin.unwrap_or_else(|| self.listing_origin()),
+            Transfer::Delete(request),
+            window,
+            cx,
+        );
     }
 }

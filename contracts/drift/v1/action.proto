@@ -3,6 +3,7 @@ package drift.v1;
 
 import "drift/v1/directory.proto";
 import public "drift/v1/item.proto";
+import public "drift/v1/action_result.proto";
 
 // Hand off the committed folder once. The terminal owns its lifetime and
 // subsequent working directory. Completion is reported as ActionResult.
@@ -30,11 +31,30 @@ message CopyInto {
   PathValue destination = 2;
 }
 
-// A paste requested while the producer is still writing must use exactly
-// that write. The short-lived revision is opaque outside the host.
+// An internal drag captures the selected entries at pickup and resolves the
+// destination and effect at release. Never infer a move from an absent effect.
+message DropItems {
+  enum Effect {
+    EFFECT_UNSPECIFIED = 0;
+    EFFECT_COPY = 1;
+    EFFECT_MOVE = 2;
+  }
+  repeated ItemTarget items = 1;
+  PathValue destination = 2;
+  Effect effect = 3;
+}
+
+// Only a versioned publication can release a queued paste. An unversioned
+// write also succeeded, but the host could not prove a subsequent match.
 message ClipboardWrite {
-  ActionResult result = 1;
-  optional uint64 revision = 2;
+  reserved 1, 2;
+  reserved "result", "revision";
+  oneof outcome {
+    uint64 published = 3; // Nonzero, opaque and short-lived.
+    Empty unversioned = 4;
+    Empty cancelled = 5;
+    ActionError failed = 6;
+  }
 }
 
 message PasteInto {
@@ -42,16 +62,40 @@ message PasteInto {
   optional uint64 expected_revision = 2; // Absent for direct paste.
 }
 
-// Never infer permanent deletion from a missing mode or a failed recycle.
-// The host requests Shell confirmation before permanently deleting items.
+// Unspecified is invalid. Never retry a failed recycle as a permanent delete.
 message DeleteItems {
   enum Mode {
     MODE_UNSPECIFIED = 0;
-    MODE_RECYCLE = 1;
-    MODE_PERMANENT = 2;
+    MODE_RECYCLE = 1; // Explicit trash drop or replay. Refuse if recycling is unavailable.
+    MODE_PERMANENT = 2; // Require confirmation even if recycling is possible.
+    // Normal deletion. Allow the host to recycle or ask before irreversible removal.
+    MODE_CONFIRM_IF_PERMANENT = 3;
   }
   Mode mode = 1;
   repeated ItemTarget items = 2;
+}
+
+// A trash record is not a live filesystem entry. Its opaque identity is
+// specific to this deletion, including when an original name is reused.
+message TrashEntry {
+  bytes id = 1;
+  PathValue original_path = 2;
+  ItemKind kind = 3;
+  optional int64 removed_unix_ms = 4;
+  // Metadata of the recycled item. Never look up the live original path.
+  optional uint64 size_bytes = 5;
+  optional int64 modified_unix_ms = 6;
+}
+
+message TrashSnapshot {
+  repeated TrashEntry entries = 1;
+  bool incomplete = 2;
+}
+
+// Nonempty, distinct trash identities in order. The operation determines
+// how to use them. Never resolve these through the original paths.
+message TrashItems {
+  repeated bytes ids = 1;
 }
 
 // Rename one captured entry in its original parent. The name is a single
@@ -67,6 +111,18 @@ message CreateFolder {
   string name = 2;
 }
 
+// Facts about a completed placement. A missing previous path means a new item
+// (copy, creation or restore). Do not report overwritten or merged destinations.
+message FilePlacement {
+  ItemTarget current = 1;
+  PathValue previous = 2;
+}
+
+// Move each captured identity back without replacing existing contents.
+message ReturnItems {
+  repeated FilePlacement items = 1;
+}
+
 message FileTransfer {
   oneof source {
     CopyInto drop = 1;
@@ -74,14 +130,48 @@ message FileTransfer {
     DeleteItems delete = 3;
     RenameItem rename = 4;
     CreateFolder create_folder = 5;
+    DropItems internal_drop = 6;
+    TrashItems restore = 7; // Resolve the original destination. Never overwrite.
+    TrashItems purge = 8; // Confirm permanent removal of this exact group.
+    ReturnItems return_items = 9;
   }
 }
 
-// Move and deletion sources may change even on partial failure or cancellation.
-// An empty source list means the original folders need no refresh.
+// The result describes termination. The receipt describes confirmed changes,
+// including on partial completion. Neither alone authorizes a retry or undo.
+// Always refresh affected folders, even if no inverse can be established.
 message TransferResult {
   ActionResult result = 1;
   repeated PathValue source_folders = 2;
+  reserved 3 to 6;
+  reserved "created", "trash_ids", "placed", "created_entry";
+  oneof receipt {
+    FilePlacements placements = 7; // Copies, moves, renames and returns.
+    FolderCreation creation = 8;
+    TrashItems recycled = 9; // MODE_RECYCLE reports the completed prefix.
+    RestoredItems restored = 10;
+    TrashItems purged = 11; // Removed permanently. Never a restore request.
+  }
+}
+
+message FilePlacements {
+  repeated FilePlacement items = 1; // All verified destinations or no receipt.
+}
+
+message FolderCreation {
+  ItemTarget folder = 1; // Actual child name after collision handling.
+  DirectoryEntry entry = 2; // Optional metadata for the same folder, for inline editing.
+}
+
+message RestoredItems {
+  // Full success accounts for every requested ID in order. Partial success
+  // reports an ordered, nonempty subset. A missing current identity must
+  // never shift the association between the other trash IDs and items.
+  message Item {
+    bytes id = 1; // Consumed trash ID.
+    ItemTarget current = 2; // Absent when the restored identity is unverified.
+  }
+  repeated Item items = 1;
 }
 
 // Copy the path text for each item in order. This never transfers file data.
@@ -94,36 +184,4 @@ message CopyPaths {
 // This is presentation state only and never authorizes a file operation.
 message CutItems {
   repeated bytes keys = 1; // Nonempty path equality keys supplied by the host.
-}
-
-// Expected failures of host actions. Display text belongs to the caller.
-enum ActionError {
-  ACTION_ERROR_UNSPECIFIED = 0;
-  ACTION_ERROR_INVALID_INPUT = 1;
-  ACTION_ERROR_NOT_FOUND = 2;
-  ACTION_ERROR_ACCESS_DENIED = 3;
-  ACTION_ERROR_NO_ASSOCIATION = 4;
-  ACTION_ERROR_UNAVAILABLE = 5;
-  ACTION_ERROR_EXPIRED_CHOICE = 6;
-  ACTION_ERROR_DISABLED = 7;
-  ACTION_ERROR_NO_SUBMENU = 8;
-  ACTION_ERROR_INVALID_DATA = 9;
-  ACTION_ERROR_IO = 10;
-  ACTION_ERROR_INTERRUPTED = 11;
-  ACTION_ERROR_FAILED = 12;
-  // The source identity, saved list or clipboard changed, or a destination exists.
-  // Never substitute the newer data or retry the operation automatically.
-  ACTION_ERROR_CONFLICT = 13;
-}
-
-// Terminal result of opening, invoking, copying or saving. Missing outcome
-// does not confirm success. Never retry an interrupted action automatically.
-message ActionResult {
-  reserved 1;
-  reserved "error";
-  oneof outcome {
-    Empty completed = 2;
-    Empty cancelled = 3;
-    ActionError failed = 4;
-  }
 }

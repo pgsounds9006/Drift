@@ -1,8 +1,12 @@
 //! Drive visibility is a shell presentation policy. Never apply it to path
 //! resolution, explicit navigation or filesystem access.
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf, Prefix};
 
+use super::registry_watch::RegistryWatch;
 use async_channel::Sender;
+use windows_registry::{CURRENT_USER, Key, LOCAL_MACHINE};
+
+use smol::lock::Semaphore;
 use windows::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, WPARAM},
     Storage::FileSystem::{GetDiskFreeSpaceExW, GetDriveTypeW, GetVolumeInformationW},
@@ -27,6 +31,82 @@ use crate::{
     localization::text,
     places::{DriveInfo, DriveSpace, Drives},
 };
+
+const POLICIES: &str = r"Software\Microsoft\Windows\CurrentVersion\Policies";
+const EXPLORER: &str = r"Software\Microsoft\Windows\CurrentVersion\Policies\Explorer";
+
+pub(super) fn local(path: &Path) -> bool {
+    let Some(Component::Prefix(prefix)) = path.components().next() else {
+        return false;
+    };
+    let (Prefix::Disk(drive) | Prefix::VerbatimDisk(drive)) = prefix.kind() else {
+        return false;
+    };
+    let root = windows::core::HSTRING::from(format!("{}:\\", char::from(drive)));
+    // SAFETY: the root stays terminated and live for the duration of this call.
+    path.is_absolute() && unsafe { GetDriveTypeW(&root) } == DRIVE_FIXED
+}
+
+// Read both policy scopes without relying on the shell's process cache. A
+// machine policy, including an explicit zero, takes priority over the user.
+fn hidden_drives() -> u32 {
+    policy_mask([LOCAL_MACHINE, CURRENT_USER], EXPLORER)
+}
+
+fn policy_mask(hives: [&Key; 2], path: &str) -> u32 {
+    for hive in hives {
+        match hive.open(path).and_then(|key| key.get_u32("NoDrives")) {
+            Ok(mask) => return mask,
+            Err(error)
+                if error.code()
+                    == windows::Win32::Foundation::ERROR_FILE_NOT_FOUND.to_hresult() =>
+            {
+                continue;
+            }
+            // SAFETY: fixed policy identifier, no pointer arguments.
+            Err(_) => return unsafe { SHRestricted(REST_NODRIVES) },
+        }
+    }
+    0
+}
+
+fn policy_keys() -> Vec<(Key, bool)> {
+    [LOCAL_MACHINE, CURRENT_USER]
+        .into_iter()
+        .filter_map(|root| {
+            root.open(EXPLORER)
+                .map(|key| (key, false))
+                .or_else(|_| root.open(POLICIES).map(|key| (key, true)))
+                .or_else(|_| {
+                    root.open(r"Software\Microsoft\Windows\CurrentVersion")
+                        .map(|key| (key, true))
+                })
+                .ok()
+        })
+        .collect()
+}
+
+struct DriveWatch {
+    send: Sender<()>,
+    _policy: Option<RegistryWatch>,
+}
+
+// A drive can be a disconnected mapping even before its type is known.
+// Isolate each letter without querying the volume. UNC servers and shares
+// share a bounded pool, including verbatim paths and bare server names.
+pub(crate) fn directory_slots(path: &Path) -> &'static Semaphore {
+    const LIMIT: usize = crate::filesystem::DIRECTORY_LIMIT;
+    static DRIVES: [Semaphore; 26] = [const { Semaphore::new(LIMIT) }; 26];
+    static OTHER: Semaphore = Semaphore::new(LIMIT);
+    if let Some(Component::Prefix(prefix)) = path.components().next()
+        && let Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) = prefix.kind()
+        && letter.is_ascii_alphabetic()
+    {
+        &DRIVES[(letter.to_ascii_uppercase() - b'A') as usize]
+    } else {
+        &OTHER
+    }
+}
 
 // Called only on a dedicated worker. Empty readers must not open a Windows
 // "insert disk" dialog, and a disconnected mapping may block for a long time.
@@ -70,7 +150,7 @@ pub(crate) fn drive_info(letter: u8) -> DriveInfo {
 pub(crate) fn drives() -> Drives {
     // SAFETY: these return A..Z bit masks without opening individual volumes.
     let assigned = unsafe { windows_sys::Win32::Storage::FileSystem::GetLogicalDrives() };
-    let hidden = unsafe { SHRestricted(REST_NODRIVES) };
+    let hidden = hidden_drives();
     drive_list(assigned, hidden)
 }
 
@@ -94,7 +174,20 @@ pub(crate) fn watch_drives(window: &gpui_kit::Window, send: Sender<()>) {
     let Some(hwnd) = super::presentation::handle(window) else {
         return;
     };
-    let data = Box::into_raw(Box::new(send));
+    let wake = send.clone();
+    let mut previous = hidden_drives();
+    let policy = RegistryWatch::start("drift-drive-policy", policy_keys, move || {
+        let current = hidden_drives();
+        if current != previous {
+            previous = current;
+            let _ = wake.try_send(());
+        }
+        !wake.is_closed()
+    });
+    let data = Box::into_raw(Box::new(DriveWatch {
+        send,
+        _policy: policy,
+    }));
     // SAFETY: installed on the owning thread. The subclass owns the sender
     // until WM_NCDESTROY, unless installation itself fails.
     unsafe {
@@ -115,15 +208,15 @@ unsafe extern "system" fn changed(
     // SAFETY: only the window thread accesses this sender. Defer the policy
     // read until after the broadcast and coalesce bursts of notifications.
     unsafe {
-        let sender = data as *mut Sender<()>;
+        let sender = data as *mut DriveWatch;
         match msg {
             WM_SETTINGCHANGE => {
-                let _ = (*sender).try_send(());
+                let _ = (*sender).send.try_send(());
             }
             WM_DEVICECHANGE
                 if matches!(wp.0 as u32, DBT_DEVICEARRIVAL | DBT_DEVICEREMOVECOMPLETE) =>
             {
-                let _ = (*sender).try_send(());
+                let _ = (*sender).send.try_send(());
             }
             WM_NCDESTROY => {
                 let _ = RemoveWindowSubclass(hwnd, Some(changed), id);
@@ -144,6 +237,39 @@ fn native_system_drive_capacity() {
         .unwrap();
     let space = info.space.expect("system drive should report its capacity");
     assert!(space.used <= space.total && space.total > 0);
+}
+
+#[test]
+#[ignore = "uses an isolated temporary HKCU key"]
+fn drive_policy_changes_without_device_or_settings_broadcast() {
+    use std::{sync::mpsc, time::Duration};
+    let path = format!(r"Software\DriftDriveTest-{}", std::process::id());
+    assert!(CURRENT_USER.open(&path).is_err());
+    let key = CURRENT_USER.create(&path).unwrap();
+    let (tx, rx) = mpsc::channel();
+    let watched = path.clone();
+    let read = path.clone();
+    let watch = RegistryWatch::start(
+        "drive-policy-test",
+        move || vec![(CURRENT_USER.open(&watched).unwrap(), false)],
+        move || {
+            tx.send(policy_mask([CURRENT_USER, LOCAL_MACHINE], &read))
+                .is_ok()
+        },
+    )
+    .unwrap();
+    let assigned = (1 << 17) | (1 << 23);
+    let next = || drive_list(assigned, rx.recv_timeout(Duration::from_secs(5)).unwrap()).visible;
+    assert_eq!(next().len(), 2);
+    key.set_u32("NoDrives", 1 << 17).unwrap();
+    assert_eq!(next(), [PathBuf::from(r"X:\")]);
+    key.set_u32("NoDrives", 1 << 23).unwrap();
+    assert_eq!(next(), [PathBuf::from(r"R:\")]);
+    key.remove_value("NoDrives").unwrap();
+    assert_eq!(next().len(), 2);
+    drop(watch);
+    drop(key);
+    CURRENT_USER.remove_tree(path).unwrap();
 }
 
 #[test]

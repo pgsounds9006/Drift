@@ -11,6 +11,8 @@ use gpui_kit::{
     base::TreeEntry, canvas,
 };
 
+use unicode_normalization::UnicodeNormalization;
+
 use crate::{explorer::Explorer, tree::FolderTree};
 
 #[derive(Default)]
@@ -28,11 +30,34 @@ fn cursor(entry: &TreeEntry) -> (SharedString, bool) {
 }
 
 fn starts_with(label: &str, prefix: &str) -> bool {
-    let mut chars = label.chars().flat_map(char::to_lowercase);
+    // Keep the common ASCII path allocation-free. Only normalize the part
+    // of the displayed name needed for a match, never the actual file name.
+    if prefix.is_ascii()
+        && label.len() >= prefix.len()
+        && label.as_bytes()[..label.len().min(prefix.len() + 1)].is_ascii()
+    {
+        return label.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes());
+    }
+    let mut chars = label.chars().flat_map(char::to_lowercase).nfc();
     prefix.chars().all(|ch| chars.next() == Some(ch))
 }
 
 impl TypeAhead {
+    pub(crate) fn is_composing(&self) -> bool {
+        !self.marked.is_empty()
+    }
+
+    // Input methods may replace just part of the current UTF-16 preedit.
+    fn replacement(&self, range: Option<Range<usize>>, text: &str) -> Option<String> {
+        let Some(range) = range else {
+            return Some(text.to_owned());
+        };
+        let mut units: Vec<_> = self.marked.encode_utf16().collect();
+        units.get(range.clone())?;
+        units.splice(range, text.encode_utf16());
+        String::from_utf16(&units).ok()
+    }
+
     // Capture the level once. Selecting an expanded match while typing must
     // not redirect the rest of the prefix (or an IME update) into its children.
     fn begin(&mut self, now: Instant, tree: Option<(&FolderTree, &App)>) {
@@ -72,9 +97,8 @@ impl TypeAhead {
         if composing {
             self.marked.push_str(text);
         }
-        let key = text.to_lowercase();
-        let mut query = self.prefix.clone();
-        query.push_str(&key);
+        let key: String = text.chars().flat_map(char::to_lowercase).nfc().collect();
+        let mut query: String = self.prefix.chars().chain(key.chars()).nfc().collect();
         let first = |prefix: &str, from: usize| {
             names
                 .clone()
@@ -141,9 +165,9 @@ impl Explorer {
         let tree = self.tree.state.read(cx);
         if tree.focus_handle(cx).is_focused(window) {
             self.type_ahead.begin(now, Some((&self.tree, cx)));
-            let names = self
-                .tree
-                .level_names(self.type_ahead.tree_parent.as_ref(), cx);
+            let names =
+                self.tree
+                    .level_names(self.type_ahead.tree_parent.as_ref(), self.locale, cx);
             let Some(index) = self.type_ahead.find(text, composing, names) else {
                 return;
             };
@@ -189,27 +213,33 @@ impl Explorer {
 impl EntityInputHandler for Explorer {
     fn replace_text_in_range(
         &mut self,
-        _: Option<Range<usize>>,
+        range: Option<Range<usize>>,
         text: &str,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.find_name(text, false, w, cx);
+        if let Some(value) = self.type_ahead.replacement(range, text) {
+            self.find_name(&value, false, w, cx);
+        }
     }
 
     fn replace_and_mark_text_in_range(
         &mut self,
-        _: Option<Range<usize>>,
+        range: Option<Range<usize>>,
         text: &str,
         _: Option<Range<usize>>,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.find_name(text, true, w, cx);
+        if let Some(value) = self.type_ahead.replacement(range, text) {
+            self.find_name(&value, true, w, cx);
+        }
     }
 
     fn unmark_text(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        let text = std::mem::take(&mut self.type_ahead.marked);
+        // Keep the mark until find() commits it. The live selection is a
+        // preview, not the starting point for another cycle.
+        let text = self.type_ahead.marked.clone();
         if !text.is_empty() {
             self.find_name(&text, false, w, cx);
         }

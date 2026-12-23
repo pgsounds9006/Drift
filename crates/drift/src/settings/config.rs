@@ -1,9 +1,9 @@
 //! Portable settings. Only keys changed in the UI are patched into the original
 //! document. The store compares its snapshot under lock before replacing it.
-use super::keyboard;
+use super::{MAX_DRAG_EXTRA_WIDTH, keyboard};
 use crate::storage::Store;
 use drift_core::v1::{
-    ActionError, Keymap, Preferences, ProfileState,
+    ActionError, Keymap, LegacyImportDecision, Preferences, ProfileState,
     preferences::{ColorMode, TabBackdrop},
 };
 use prost::Message;
@@ -21,7 +21,7 @@ pub(super) fn defaults() -> Preferences {
     }
 }
 
-fn text(bytes: &[u8]) -> Result<&str, ActionError> {
+pub(super) fn text(bytes: &[u8]) -> Result<&str, ActionError> {
     Ok(std::str::from_utf8(bytes)
         .map_err(|_| BAD)?
         .trim_start_matches('\u{feff}'))
@@ -49,6 +49,7 @@ fn preferences(doc: &Table) -> Result<Preferences, ActionError> {
         None => Ok(&empty),
     };
     let general = group("general")?;
+    let interaction = group("interaction")?;
     let appearance = group("appearance")?;
     let tabs = group("tabs")?;
     macro_rules! read {
@@ -61,6 +62,11 @@ fn preferences(doc: &Table) -> Result<Preferences, ActionError> {
     read!(general, "language", ui_language);
     read!(general, "folders_first", folders_first);
     read!(general, "hide_tree_paths", hide_tree_paths);
+    read!(general, "show_navigation_buttons", show_navigation_buttons);
+    read!(interaction, "drag_extra_width", drag_extra_width);
+    // Keep existing in-range values exact until the user moves the slider.
+    // A wider value from a development build must not invalidate other preferences.
+    prefs.drag_extra_width = prefs.drag_extra_width.map(|n| n.min(MAX_DRAG_EXTRA_WIDTH));
     read!(appearance, "ui_scale", ui_scale);
     if prefs.ui_scale.is_some_and(|v| !super::SCALES.contains(&v)) {
         return Err(BAD);
@@ -110,6 +116,7 @@ fn preferences(doc: &Table) -> Result<Preferences, ActionError> {
             .ok_or(BAD)?;
         prefs.accent_color = Some(u32::from_str_radix(hex, 16).map_err(|_| BAD)?);
     }
+    read!(appearance, "name_ellipsis_at_end", name_ellipsis_at_end);
     read!(doc, "design", design);
     read!(doc, "file_columns", file_columns);
     Ok(prefs)
@@ -119,6 +126,10 @@ fn fields(p: &Preferences) -> Result<Table, ActionError> {
     let mut sections = Table::new();
     let mut general = Table::new();
     general.insert("hide_tree_paths".into(), p.hide_tree_paths.into());
+    general.insert(
+        "show_navigation_buttons".into(),
+        p.show_navigation_buttons.into(),
+    );
     general.insert("language".into(), p.ui_language.as_str().into());
     general.insert("folders_first".into(), p.folders_first.into());
     general.insert(
@@ -130,6 +141,11 @@ fn fields(p: &Preferences) -> Result<Table, ActionError> {
         general.insert("update_source".into(), source.as_str().into());
     }
     sections.insert("general".into(), Value::Table(general));
+    let mut interaction = Table::new();
+    if let Some(width) = p.drag_extra_width {
+        interaction.insert("drag_extra_width".into(), i64::from(width).into());
+    }
+    sections.insert("interaction".into(), Value::Table(interaction));
     let mut appearance = Table::new();
     if let Some(scale) = p.ui_scale {
         appearance.insert("ui_scale".into(), (scale as i64).into());
@@ -152,6 +168,7 @@ fn fields(p: &Preferences) -> Result<Table, ActionError> {
     if let Some(rgb) = p.accent_color {
         appearance.insert("accent_color".into(), format!("#{rgb:06X}").into());
     }
+    appearance.insert("name_ellipsis_at_end".into(), p.name_ellipsis_at_end.into());
     sections.insert("appearance".into(), Value::Table(appearance));
     let mut tabs = Table::new();
     tabs.insert(
@@ -229,6 +246,7 @@ pub(super) struct Files {
 
 pub(super) struct Loaded {
     pub values: Preferences,
+    pub profile: ProfileState,
     pub keys: Keymap,
     pub files: Files,
 }
@@ -255,7 +273,13 @@ pub(super) fn load(path: &Path, seed: Option<String>) -> Result<Loaded, String> 
             let keys = legacy(&path.with_file_name("keybindings.toml"))?;
             if old.is_some() || keys.is_some() || seed.is_some() {
                 let mut prefs = match old {
-                    Some(bytes) => Preferences::decode(&*bytes).map_err(|_| BAD)?,
+                    Some(bytes) => {
+                        profile.favorites_import_accepted =
+                            LegacyImportDecision::decode(bytes.as_slice())
+                                .map_err(|_| BAD)?
+                                .favorites_import_accepted;
+                        Preferences::decode(bytes.as_slice()).map_err(|_| BAD)?
+                    }
                     None => defaults(),
                 };
                 if ColorMode::try_from(prefs.color_mode).is_err()
@@ -265,7 +289,6 @@ pub(super) fn load(path: &Path, seed: Option<String>) -> Result<Loaded, String> 
                 {
                     return Err(BAD);
                 }
-                profile.favorites_import_accepted = prefs.favorites_import_accepted;
                 prefs.update_source = seed;
                 contents =
                     String::from_utf8(patch(raw, &defaults(), &prefs, true)?).map_err(|_| BAD)?;
@@ -284,8 +307,7 @@ pub(super) fn load(path: &Path, seed: Option<String>) -> Result<Loaded, String> 
         load().map_err(|e| format!("{e:?}"))?;
     let doc = toml::from_str::<Table>(&raw).map_err(|e| e.to_string())?;
     let keys = keyboard::bindings(&doc)?;
-    let mut values = preferences(&doc).map_err(|_| "config.toml".to_string())?;
-    values.favorites_import_accepted = profile.favorites_import_accepted;
+    let values = preferences(&doc).map_err(|_| "config.toml".to_string())?;
     if migrate {
         crate::storage::write(path, &mut snapshot, raw.as_bytes().to_vec())
             .map_err(|e| format!("{e:?}"))?;
@@ -305,6 +327,7 @@ pub(super) fn load(path: &Path, seed: Option<String>) -> Result<Loaded, String> 
     }
     Ok(Loaded {
         values,
+        profile,
         keys,
         files: Files { config, state },
     })
@@ -314,6 +337,52 @@ pub(super) fn load(path: &Path, seed: Option<String>) -> Result<Loaded, String> 
 mod tests {
     use super::*;
     use drift_core::v1::preferences::{Design, FileColumns};
+
+    #[test]
+    fn drag_width_preserves_explicit_zero_and_existing_navigation_preferences() {
+        let mut raw = b"[general]\nshow_navigation_buttons = true\n".to_vec();
+        let mut prefs = preferences(&table(text(&raw).unwrap()).unwrap()).unwrap();
+        assert_eq!(prefs.drag_extra_width, None);
+        for width in [Some(0), Some(37), Some(MAX_DRAG_EXTRA_WIDTH), None] {
+            prefs.drag_extra_width = width;
+            raw = encode(&prefs, Some(&raw)).unwrap();
+            let reloaded = preferences(&table(text(&raw).unwrap()).unwrap()).unwrap();
+            assert!(reloaded.show_navigation_buttons);
+            assert_eq!(reloaded.drag_extra_width, width);
+        }
+        let old = table(
+            "[general]\nshow_navigation_buttons = true\n[interaction]\ndrag_extra_width = 128",
+        )
+        .unwrap();
+        let loaded = preferences(&old).unwrap();
+        assert_eq!(loaded.drag_extra_width, Some(64));
+        assert!(loaded.show_navigation_buttons);
+        let invalid = table("[interaction]\ndrag_extra_width = -1").unwrap();
+        assert_eq!(preferences(&invalid).unwrap_err(), BAD);
+    }
+
+    #[test]
+    fn migrating_the_profile_preserves_unasked_skipped_and_accepted() {
+        for (bytes, decision) in [
+            (&[0x30, 1][..], None),
+            (&[0x30, 1, 0x48, 0], Some(false)),
+            (&[0x30, 1, 0x48, 1], Some(true)),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(FILE);
+            std::fs::write(dir.path().join("preferences.pb"), bytes).unwrap();
+            let loaded = load(&path, None).unwrap();
+            assert!(loaded.values.folders_first);
+            assert_eq!(loaded.profile.favorites_import_accepted, decision);
+            assert!(loaded.profile.config_migrated);
+            drop(loaded);
+            std::fs::write(dir.path().join("preferences.pb"), []).unwrap();
+            assert_eq!(
+                load(&path, None).unwrap().profile.favorites_import_accepted,
+                decision
+            );
+        }
+    }
 
     #[test]
     fn migrate_once_then_preserve_user_layout_and_detect_external_edits() {
@@ -331,14 +400,11 @@ mod tests {
                 hide_size: true,
                 ..Default::default()
             }),
-            favorites_import_accepted: Some(false),
             ..Default::default()
         };
-        std::fs::write(
-            path.with_file_name("preferences.pb"),
-            original.encode_to_vec(),
-        )
-        .unwrap();
+        let mut legacy = original.encode_to_vec();
+        legacy.extend_from_slice(&[0x48, 0]); // Explicitly skipped, old field 9.
+        std::fs::write(path.with_file_name("preferences.pb"), legacy).unwrap();
         std::fs::write(
             path.with_file_name("keybindings.toml"),
             "copy = ['Ctrl+K']\n",
@@ -356,6 +422,7 @@ feature = 1
         let mut expected = original;
         expected.update_source = Some(r"\\server\share\Drift".into());
         assert_eq!(loaded.values, expected);
+        assert_eq!(loaded.profile.favorites_import_accepted, Some(false));
         expected.folders_first = true;
         let save = |file: &mut Store<Preferences>| {
             file.save_with(expected.clone(), encode)
@@ -378,6 +445,6 @@ feature = 1
         let reset = load(&path, Some(r"\\old\share".into())).unwrap();
         assert_eq!(reset.values.update_source, None);
         assert_eq!(reset.values.design, None);
-        assert_eq!(reset.values.favorites_import_accepted, Some(false));
+        assert_eq!(reset.profile.favorites_import_accepted, Some(false));
     }
 }

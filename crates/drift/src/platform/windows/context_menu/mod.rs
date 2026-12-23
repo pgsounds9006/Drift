@@ -77,7 +77,19 @@ pub fn menu_provider(
     window: &gpui_kit::Window,
 ) -> impl Fn(MenuRequest, Locale) -> Result<MenuContent, ActionError> + use<> {
     let hwnd = super::presentation::handle(window).map(|handle| handle.0 as isize);
-    let cache = Cache::system();
+    provider(hwnd, Cache::system())
+}
+
+#[cfg(test)]
+pub(crate) fn isolated_menu_provider()
+-> impl Fn(MenuRequest, Locale) -> Result<MenuContent, ActionError> {
+    provider(Some(0), Cache::new(None))
+}
+
+fn provider(
+    hwnd: Option<isize>,
+    cache: Arc<Cache>,
+) -> impl Fn(MenuRequest, Locale) -> Result<MenuContent, ActionError> {
     let modern = Provider::packaged(cache.clone());
     let classic = Provider::classic(cache);
     move |request, locale| {
@@ -87,10 +99,7 @@ pub fn menu_provider(
             request.request_id,
             query.single_path().map(Path::to_owned),
         ));
-        let mut immediate = MenuPage {
-            request_id: actions.id,
-            ..Default::default()
-        };
+        let mut immediate = MenuPage::finished(actions.id, vec![], None);
         if kind == MenuKind::File {
             immediate
                 .items
@@ -106,13 +115,14 @@ pub fn menu_provider(
         let _ = unsafe { GetCursorPos(&mut at) };
         // Classic needs a common parent. Cross-folder clipboard commands
         // are already in the immediate group and use the same item port.
+        let key = cache::Category::new(&query, locale);
         let sections = std::iter::once(&modern)
             .chain((!query.spans_folders()).then_some(&classic))
             .map(|provider| {
                 provider.load(
                     hwnd.map(|hwnd| Invocation { hwnd, at }),
                     query.clone(),
-                    locale,
+                    &key,
                     &actions,
                 )
             })

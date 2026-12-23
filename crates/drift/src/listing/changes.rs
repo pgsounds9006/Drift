@@ -17,7 +17,7 @@ pub(crate) fn merge(
     source: Rows,
     changes: Vec<DirectoryChange>,
     mut next: u64,
-    order: Sort,
+    order: DirectoryOrder,
     sorting: bool,
     query: Option<String>,
 ) -> Option<Merged> {
@@ -30,10 +30,27 @@ pub(crate) fn merge(
                 edits.insert(platform::decode(&name)?, (None, true));
             }
             Change::Inserted(entry) | Change::Modified(entry) => {
+                // Hiding an existing name retires its selection, even if another
+                // change makes that name visible again in the same batch.
+                if !entry.visible_in_folder() {
+                    edits.insert(platform::decode(entry.name.as_ref()?)?, (None, true));
+                    continue;
+                }
                 let row = Row::try_from(entry).ok()?;
                 let edit = edits.entry(row.name.clone()).or_default();
+                // The create reply and the watcher may announce the same entry.
+                // Only equal, verified identities can survive a duplicate insert.
+                // An explicit removal above still retires the old ordinal.
+                edit.1 |= inserted
+                    && row
+                        .identity
+                        .as_ref()
+                        .is_none_or(|key| key.folder_key.is_empty() || key.entry_key.is_empty())
+                    || edit
+                        .0
+                        .as_ref()
+                        .is_some_and(|prior| prior.identity != row.identity);
                 edit.0 = Some(row);
-                edit.1 |= inserted;
             }
         }
     }
@@ -95,7 +112,7 @@ pub(crate) fn merge(
 }
 
 impl Merged {
-    pub fn project(mut self, order: Sort, resort: bool, query: Option<String>) -> Self {
+    pub fn project(mut self, order: DirectoryOrder, resort: bool, query: Option<String>) -> Self {
         if resort {
             self.rows = sorted(self.rows, order);
         }
@@ -107,7 +124,7 @@ impl Merged {
 
 impl Listing {
     pub(crate) fn filter_query(&self) -> Option<String> {
-        self.filter.as_ref().map(|filter| filter.query.clone())
+        self.filter().map(|filter| filter.query.clone())
     }
 
     pub(crate) fn publish(&mut self, merged: Merged) {
@@ -119,7 +136,7 @@ impl Listing {
             self.revision += 1;
         }
         keep_position(&self.scroll, &self.rows, &merged.visible);
-        if let Some(filter) = &mut self.filter {
+        if let Some(filter) = self.source.filter_mut() {
             filter.work = None;
             filter.original_selection.forget(&merged.removed);
             if !std::rc::Rc::ptr_eq(&self.scroll.0, &filter.original_scroll.0) {

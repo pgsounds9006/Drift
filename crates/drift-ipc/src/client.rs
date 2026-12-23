@@ -1,8 +1,8 @@
 //! One ephemeral pipe per read. Send the query only after checking the app PID.
 use crate::{ACTIVATED, Endpoint, MAX_REPLY, MAX_REQUEST, message, peer::Peer};
 use drift_context::v1::{
-    ContextError, ContextResult, CurrentContextReply, NoContextReason, ReadResource,
-    context_result::Outcome, read_resource::Query,
+    ContextError, CurrentContextReply, NoContextReason, ReadResource, context_result::Outcome,
+    read_resource::Query,
 };
 use prost::Message;
 use std::{os::windows::io::AsRawHandle, process, time::Duration};
@@ -109,7 +109,7 @@ impl Endpoint {
         mut pipe: NamedPipeServer,
         pid: u32,
         query: Query,
-    ) -> Result<ContextResult, ContextError> {
+    ) -> Result<Outcome, ContextError> {
         pipe.connect()
             .await
             .map_err(|_| ContextError::Unavailable)?;
@@ -120,7 +120,8 @@ impl Endpoint {
         if owner != pid {
             return Err(ContextError::AccessDenied);
         }
-        let bytes = ReadResource { query: Some(query) }.encode_to_vec();
+        let request = ReadResource { query: Some(query) };
+        let bytes = request.encode_to_vec();
         if bytes.len() > MAX_REQUEST {
             return Err(ContextError::Unavailable);
         }
@@ -143,21 +144,16 @@ impl Endpoint {
             .map_err(|_| ContextError::Unavailable)?;
         let reply =
             CurrentContextReply::decode(bytes.as_slice()).map_err(|_| ContextError::Unavailable)?;
-        if reply.request_id != self.nonce as u64 {
-            return Err(ContextError::Unavailable);
-        }
-        reply
-            .result
-            .filter(|r| r.outcome.is_some())
-            .ok_or(ContextError::Unavailable)
+        reply.for_request(
+            self.nonce as u64,
+            request.query.as_ref().ok_or(ContextError::Unavailable)?,
+        )
     }
 }
 
-async fn read(query: Query) -> Result<ContextResult, ContextError> {
+async fn read(query: Query) -> Result<Outcome, ContextError> {
     let Some(window) = current_window()? else {
-        return Ok(ContextResult {
-            outcome: Some(Outcome::NoContext(NoContextReason::NoWindow.into())),
-        });
+        return Ok(Outcome::NoContext(NoContextReason::NoWindow.into()));
     };
     // The first read of a new process hashes its image off the stdio runtime.
     let peer = tokio::task::spawn_blocking(move || Peer::explorer(window.pid))
@@ -176,7 +172,7 @@ async fn read(query: Query) -> Result<ContextResult, ContextError> {
     Ok(result)
 }
 
-pub async fn read_resource(query: Query) -> Result<ContextResult, ContextError> {
+pub async fn read_resource(query: Query) -> Result<Outcome, ContextError> {
     timeout(Duration::from_secs(2), read(query))
         .await
         .unwrap_or(Err(ContextError::TimedOut))
@@ -185,12 +181,10 @@ pub async fn read_resource(query: Query) -> Result<ContextResult, ContextError> 
 #[cfg(all(test, feature = "host"))]
 #[tokio::test]
 async fn a_reply_is_bound_to_its_pipe_process_and_request() {
-    let result = ContextResult {
-        outcome: Some(Outcome::NoContext(NoContextReason::Settings.into())),
-    };
+    let result = Outcome::NoContext(NoContextReason::Settings.into());
     let query = Query::Tab(drift_context::v1::ReadTabContext {
         tab: Some(drift_context::v1::TabRef {
-            window_id: "window".into(),
+            window_id: "0123456789abcdef0123456789abcdef".into(),
             tab_id: u64::MAX,
         }),
     });
@@ -203,7 +197,9 @@ async fn a_reply_is_bound_to_its_pipe_process_and_request() {
         let pipe = endpoint.create_pipe().unwrap();
         assert!(endpoint.create_pipe().is_err());
         let mut reply = endpoint.open_reply(false).unwrap();
-        let sent = result.clone();
+        let sent = drift_context::v1::ContextResult {
+            outcome: Some(result.clone()),
+        };
         let request = query.clone();
         let worker = tokio::task::spawn_blocking(move || {
             if pid == 0 {

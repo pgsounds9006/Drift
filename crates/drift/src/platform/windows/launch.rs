@@ -14,9 +14,10 @@ use windows::{
     },
     core::{PCWSTR, w},
 };
-#[path = "tray.rs"]
 mod tray;
+mod win_e;
 pub(crate) use tray::Resident;
+pub(crate) use win_e::{ShortcutStatus, direct_launch};
 
 pub(crate) fn language_error(error: &std::io::Error) {
     eprintln!("Drift: {error}");

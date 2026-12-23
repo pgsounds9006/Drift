@@ -121,14 +121,19 @@ impl Workspace {
         // A disposable view has its own focus, tree, requests and scroll
         // handles. No writer or shell commands can escape this view.
         let host = Host {
+            analyze: Box::new(|_| Err(drift_core::v1::DirectoryError::UnsupportedLocation)),
+            size_cache: None,
             watches: None,
             places: live.host.places.clone(),
             icons: live.host.icons.clone(),
             shortcuts: None,
             favorites: || Box::pin(async { Err(ActionError::Unavailable) }),
             pin_favorite: Box::new(|_| Box::pin(async { Err(ActionError::Unavailable) })),
+            trash: || Box::pin(async { Err(ActionError::Unavailable) }),
             scan: live.host.scan.clone(),
             child_probe: live.host.child_probe.clone(),
+            address_file: live.host.address_file.clone(),
+            server_hints: live.host.server_hints,
             search: None,
             copy: Box::new(|_| ActionResult::failed(ActionError::Unavailable)),
             can_paste: || false,
@@ -151,27 +156,37 @@ impl Workspace {
             // Show the search tab's originating folder in the preview. Its
             // real query and results stay in the live explorer.
             if !live.tab_has_tree()
+                && let Some(origin) = live.new_tab_target()
                 && let Some(tab) = view
                     .session
                     .tabs
                     .iter_mut()
                     .find(|tab| tab.id == live.session.active_tab_id)
             {
-                tab.load = None;
+                tab.content = Some(drift_core::v1::tab::Content::Navigation(
+                    drift_core::v1::NavigationSession::dormant(origin),
+                ));
+                tab.return_to = None;
             }
             view.next_snapshot = live.next_snapshot;
-            for (&id, list) in &live.listings {
-                view.listings.insert(
-                    id,
-                    crate::listing::Listing {
-                        rows: list.rows.clone(),
-                        request_id: list.request_id,
-                        displayed_request: list.displayed_request,
-                        selection: list.selection.clone(),
-                        sort: list.sort,
-                        ..Default::default()
-                    },
-                );
+            for tab in &view.session.tabs {
+                let mut copy = crate::listing::Listing::for_tab(tab);
+                if let Some(list) = live.listings.get(&tab.id)
+                    && !list.is_query_tab()
+                {
+                    copy.rows = list.rows.clone();
+                    copy.scan_id = list.scan_id;
+                    copy.displayed = list.displayed;
+                    copy.selection = list.selection.clone();
+                    copy.sort = list.sort;
+                    if let crate::listing::ListingSource::Trash(copy_trash) = &mut copy.source
+                        && let Some(trash) = list.trash()
+                    {
+                        copy_trash.clone_from(trash);
+                        copy.details = list.details.clone();
+                    }
+                }
+                view.listings.insert(tab.id, copy);
             }
             view.show_page(None, window, cx);
             view

@@ -2,8 +2,15 @@ syntax = "proto3";
 package drift.v1;
 
 import public "drift/v1/item.proto";
+import public "drift/v1/path.proto";
+import public "drift/v1/empty.proto";
 
-message Empty {}
+// Resolved addresses are hints, never the identity of a location or evidence
+// of which endpoint is in use. No addresses means the lookup failed.
+message ServerAddresses {
+  string host = 1;
+  repeated string addresses = 2;
+}
 
 // A filesystem path is independent of whether its target exists. Virtual
 // locations never acquire a synthetic path. Tag 1 reads early v1 recordings.
@@ -20,8 +27,8 @@ message ListDirectory {
   Location location = 2;
 }
 
-// One Location in, one result out. Stop at the first directory or visible
-// share. Only a successful complete scan may establish that a node is a leaf.
+// One Location in, one result out. Stop at the first directory or share
+// visible in the listing. Only a completed probe may establish a leaf.
 message ChildProbeResult {
   oneof outcome {
     bool has_children = 1;
@@ -46,9 +53,13 @@ message DirectoryEntry {
   optional uint64 size_bytes = 4;
   optional int64 modified_unix_ms = 5;
   PathValue name = 6; // Single child name, not an absolute path.
-  bool hidden = 7; // Presentation hint. The entry remains visible and actionable.
+  bool hidden = 7; // Dim the icon. Ordinary hidden items remain actionable.
   bool may_be_placeholder = 8; // Check availability before asking for path-specific artwork.
   EntryIdentity identity = 9; // Absent when the source cannot establish identity.
+  // Independent of permissions and naming. Only hidden AND system-managed
+  // items are omitted from folder snapshots, filters, trees and child probes.
+  // A change crossing this boundary removes or adds the row by name.
+  bool system_managed = 10; // False when the provider has no such classification.
 }
 
 // Watch one level. The last consumer releases the subscription. Names are relative
@@ -60,9 +71,18 @@ message WatchDirectory {
 
 message DirectoryChangeBatch {
   uint64 subscription_id = 1;
-  // When detail is lost, discard the changes and obtain a fresh snapshot.
-  bool rescan = 2;
-  repeated DirectoryChange changes = 3;
+  reserved 2, 3;
+  reserved "rescan", "changes";
+  // One complete delta (possibly empty) or the instruction to read again.
+  // Missing or unusable detail cannot establish that nothing changed.
+  oneof update {
+    DirectoryDelta delta = 4;
+    Empty invalidated = 5;
+  }
+}
+
+message DirectoryDelta {
+  repeated DirectoryChange changes = 1;
 }
 
 // Final state per name. A rename removes the old name and inserts the new one.

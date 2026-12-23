@@ -38,10 +38,13 @@ struct Request {
 
 impl Request {
     fn save(&self, source: Source, hints: Vec<Hint>) {
-        if !self.updates.is_closed()
-            && let Some(path) = self.query.single_path()
-        {
+        if self.updates.is_closed() {
+            return;
+        }
+        if let Some(path) = self.query.single_path() {
             self.cache.save(self.key.clone(), source, path, hints);
+        } else {
+            self.cache.remember_selection(&self.key, source, hints);
         }
     }
 
@@ -61,8 +64,8 @@ impl Request {
             && let Some(actions) = self.actions.upgrade()
         {
             let hints = session.hints();
-            let mut page = actions.page(&hints, Some(0), &send);
-            for (hint, item) in hints.iter().zip(&mut page.items) {
+            let mut rows = actions.rows(&hints, Some(0), &send);
+            for (hint, item) in hints.iter().zip(&mut rows) {
                 if hint.identity.is_some()
                     && let Some((_, old)) = self.preview.iter().find(|(old, _)| old.unchanged(hint))
                     && hints.iter().filter(|h| h.identity == hint.identity).count() == 1
@@ -70,8 +73,8 @@ impl Request {
                     item.choice = old.choice;
                 }
             }
-            page.failure = session.failure.map(Into::into);
-            if page.failure.is_none() {
+            let page = MenuPage::finished(self.id, rows, session.failure);
+            if page.failure().is_none() {
                 self.save(Source::Classic, hints);
             }
             let _ = self.updates.try_send(page);
@@ -218,6 +221,19 @@ impl Batch {
             separator = hint.after;
             items.push(item);
         }
+        // A user may dismiss the popup as soon as the first usable rows
+        // arrive. Preserve these hints for that selection while other handlers run.
+        if pending && self.request.query.kind == MenuKind::Selection && !items.is_empty() {
+            self.request.save(
+                Source::Packaged,
+                state
+                    .rows
+                    .iter()
+                    .flatten()
+                    .map(|(h, _)| h.clone())
+                    .collect(),
+            );
+        }
         if !pending {
             let mut hints: Vec<_> = state
                 .rows
@@ -229,16 +245,12 @@ impl Batch {
             self.request.save(Source::Packaged, hints);
         }
         // Even under backpressure the last page contains every confirmed row.
-        let _ = self.request.updates.force_send(MenuPage {
-            request_id: self.request.id,
-            items,
-            pending,
-            failure: if pending {
-                None
-            } else {
-                state.failure.map(Into::into)
-            },
-        });
+        let page = if pending {
+            MenuPage::progress(self.request.id, items)
+        } else {
+            MenuPage::finished(self.request.id, items, state.failure)
+        };
+        let _ = self.request.updates.force_send(page);
     }
 }
 
@@ -263,16 +275,12 @@ impl Provider {
         &self,
         place: Option<Invocation>,
         query: Arc<Query>,
-        locale: Locale,
+        key: &Category,
         actions: &Arc<Commands>,
     ) -> Section {
         let id = actions.id;
         let (updates, additional) = async_channel::bounded(1);
-        let mut preview = MenuPage {
-            request_id: id,
-            pending: true,
-            ..Default::default()
-        };
+        let mut preview = MenuPage::progress(id, vec![]);
         let Some(place) = place else {
             let _ = updates.try_send(MenuPage::failed(id, ActionError::Unavailable));
             return Section {
@@ -280,15 +288,14 @@ impl Provider {
                 additional,
             };
         };
-        let key = Category::new(&query, locale);
         let source = if self.catalog.is_some() {
             Source::Packaged
         } else {
             Source::Classic
         };
-        let cached = self.cache.get(&key, source);
+        let cached = self.cache.get(key, source);
         let mut request = Request {
-            key,
+            key: key.clone(),
             preview: Vec::new(),
             place,
             query,
@@ -317,7 +324,7 @@ impl Provider {
                 .submit(move || request.packaged(catalog, pool, routes))
         } else {
             let route = Route::new();
-            preview = actions.page(&cached, None, &route.send);
+            preview.items = actions.rows(&cached, None, &route.send);
             request.preview = cached
                 .iter()
                 .cloned()
@@ -354,13 +361,29 @@ mod tests {
             ("packaged", Provider::packaged(cache.clone())),
             ("classic", Provider::classic(cache)),
         ];
-        for id in 1..=3 {
+        let mut prior = HashMap::new();
+        for id in 1..=6 {
             let ext = if id == 2 { "TXT" } else { "txt" };
             let path = dir.path().join(format!("drift-menu-probe-{id}.{ext}"));
             std::fs::write(&path, []).unwrap();
-            let target = crate::filesystem::item_target(&path, false);
-            let actions = Arc::new(Commands::new(id, Some(path.clone())));
-            let query = Arc::new(Query::from_items(std::slice::from_ref(&target), false).unwrap());
+            let query = Arc::new(match id {
+                4 => Query {
+                    kind: MenuKind::Background,
+                    extended: false,
+                    items: vec![(dir.path().to_owned(), MenuKind::Background)],
+                },
+                5 | 6 => {
+                    let mut targets = ["drift-menu-probe-1.txt", "drift-menu-probe-2.TXT"]
+                        .map(|name| crate::filesystem::item_target(&dir.path().join(name), false));
+                    if id == 6 {
+                        targets.reverse();
+                    }
+                    Query::from_items(&targets, false).unwrap()
+                }
+                _ => Query::from_items(&[crate::filesystem::item_target(&path, false)], false)
+                    .unwrap(),
+            });
+            let actions = Arc::new(Commands::new(id, query.single_path().map(Path::to_owned)));
             let (tx, rx) = std::sync::mpsc::channel();
             let start = Instant::now();
             for &(name, ref provider) in &providers {
@@ -370,9 +393,11 @@ mod tests {
                         at: POINT::default(),
                     }),
                     query.clone(),
-                    Locale::english(),
+                    &Category::new(&query, Locale::english()),
                     &actions,
                 );
+                assert!(section.preview.items.iter().all(|item| item.provisional
+                    && item.choice.is_some_and(|choice| choice.request_id == id)));
                 let tx = tx.clone();
                 thread::spawn(move || {
                     let mut first = None;
@@ -380,13 +405,13 @@ mod tests {
                     let mut finished = false;
                     while let Ok(page) = section.additional.recv_blocking() {
                         assert!(!finished);
-                        finished = !page.pending;
+                        finished = !page.is_pending();
                         first.get_or_insert(start.elapsed());
                         assert_eq!(page.request_id, id);
                         assert!(
-                            page.failure.is_none(),
+                            page.failure().is_none(),
                             "section={name} failure={:?} rows={}",
-                            page.failure,
+                            page.failure(),
                             page.items.len()
                         );
                         assert!(
@@ -410,6 +435,11 @@ mod tests {
             for _ in &providers {
                 let (name, preview, first, rows, total) =
                     rx.recv_timeout(Duration::from_secs(10)).unwrap();
+                if id == 5 {
+                    prior.insert(name, rows.unwrap());
+                } else if id == 6 {
+                    assert_eq!(preview, prior[name], "reopening the same selection: {name}");
+                }
                 eprintln!(
                     "pass {id} {name} preview={preview} rows={} first={:?} total={total:?}",
                     rows.unwrap(),
@@ -474,7 +504,7 @@ mod tests {
         );
         batch.publish(1, Ok(Some(row(2, 8, false))));
         let first = pages.try_recv().unwrap();
-        assert!(first.pending);
+        assert!(first.is_pending());
         assert_eq!(
             first.items,
             [row(1, 1, true).1, row(2, 2, false).1, row(3, 3, true).1]
@@ -485,8 +515,8 @@ mod tests {
         batch.publish(0, Ok(None));
         batch.publish(2, Err(ActionError::Unavailable));
         let last = pages.try_recv().unwrap();
-        assert!(!last.pending);
-        assert_eq!(last.failure, Some(ActionError::Unavailable.into()));
+        assert!(!last.is_pending());
+        assert_eq!(last.failure(), Some(ActionError::Unavailable));
         assert_eq!(last.items, [row(2, 2, false).1, row(4, 9, false).1]);
         let hints = batch
             .request

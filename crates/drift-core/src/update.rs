@@ -77,6 +77,7 @@ mod tests {
     fn offer() -> UpdateManifest {
         UpdateManifest {
             format_version: 1,
+            notes: vec![],
             package_id: "Drift.Windows.x64".into(),
             version: "0.10.0".into(),
             installer: Some(InstallerDigest {

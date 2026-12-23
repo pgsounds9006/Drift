@@ -6,10 +6,10 @@ pub(crate) mod keyboard;
 pub(crate) mod update;
 
 use drift_core::{
-    InternalUri,
+    InternalPage,
     v1::{
-        ActionError, ConfigureLaunchShortcut, ConfigureQuickLaunch, LaunchShortcut, Preferences,
-        QuickLaunch, preferences::TabBackdrop,
+        ActionError, ConfigureRegistration, LaunchShortcut, Preferences, ProfileState, QuickLaunch,
+        preferences::TabBackdrop,
     },
 };
 use gpui_kit::{
@@ -30,6 +30,7 @@ use crate::{
 };
 
 pub(crate) const SCALES: [u32; 5] = [80, 90, 100, 110, 125];
+pub(crate) const MAX_DRAG_EXTRA_WIDTH: u32 = 64;
 pub const DEFAULT_STRENGTH: u32 = 35;
 
 #[derive(Default)]
@@ -37,16 +38,19 @@ pub struct Settings {
     pub(crate) folders: folders::Folders,
     pub(crate) keyboard: keyboard::Keyboard,
     pub values: Preferences,
+    pub(crate) profile: ProfileState,
     pub quick: QuickLaunch,
     pub quick_busy: bool,
     pub quick_error: bool,
     pub launch: LaunchShortcut,
+    pub launch_requires_quick: bool,
     pub launch_busy: bool,
     pub launch_error: bool,
     pub warning: Option<Message>,
     files: Option<config::Files>,
     saving: Option<Task<()>>,
     slider: Option<(Entity<SliderState>, Subscription)>,
+    drag_slider: Option<(Entity<SliderState>, Subscription)>,
     accent_picker: Option<(Entity<ColorPickerState>, Subscription)>,
     preview: Option<u32>,
     controls: design::Controls,
@@ -54,6 +58,15 @@ pub struct Settings {
 }
 
 impl Settings {
+    // GPUI's test scheduler must only be woken by its own thread. Wait for the
+    // real file writer before the executor first polls its acknowledgement.
+    #[cfg(test)]
+    pub(crate) fn flush_config(&mut self) {
+        if let Some(files) = &mut self.files {
+            files.config.flush();
+        }
+    }
+
     pub fn load(shortcuts: Option<&shortcuts::Store>) -> Self {
         let mut settings = Self {
             values: config::defaults(),
@@ -79,6 +92,7 @@ impl Settings {
         match config::load(path, update::legacy_source()) {
             Ok(loaded) => {
                 self.values = loaded.values;
+                self.profile = loaded.profile;
                 self.files = Some(loaded.files);
                 self.keyboard.map = std::rc::Rc::new(loaded.keys);
                 self.keyboard.error = None;
@@ -139,6 +153,14 @@ impl Settings {
         &self.slider.as_ref().expect("appearance page mounted").0
     }
 
+    pub(crate) fn drag_slider(&self) -> &Entity<SliderState> {
+        &self
+            .drag_slider
+            .as_ref()
+            .expect("interaction page mounted")
+            .0
+    }
+
     fn failed(&mut self, error: ActionError) {
         self.warning = Some(match error {
             ActionError::Conflict => text::SETTINGS_SAVE_CONFLICT,
@@ -166,10 +188,18 @@ impl Explorer {
     }
 
     pub(crate) fn reload_config(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings.keyboard.saving {
+            return;
+        }
+        self.settings.keyboard.editor = None;
+        self.mount_keyboard(self.page == Some(InternalPage::Shortcuts), window, cx);
         let before = self.settings.values.folders_first;
         if self.settings.read() {
             self.settings.configure_updates(cx);
             self.update_folder_order(before, cx);
+            if self.page == Some(InternalPage::Interaction) {
+                self.mount_drag_slider(cx);
+            }
             let tag = self.settings.values.ui_language.clone();
             self.change_language(&tag, window, cx);
             self.apply_appearance(window, cx);
@@ -185,11 +215,11 @@ impl Explorer {
         self.settings.quick_error = false;
         cx.notify();
         cx.spawn(async move |this, cx| {
-            use drift_core::v1::quick_launch::State;
+            use drift_core::v1::RegistrationState as State;
             let result = cx
                 .background_executor()
                 .spawn(
-                    async move { drift_launch::configure_quick(ConfigureQuickLaunch { enabled }) },
+                    async move { drift_launch::configure_quick(ConfigureRegistration { enabled }) },
                 )
                 .await;
             // The originating view can disappear during the host transaction.
@@ -223,12 +253,22 @@ impl Explorer {
         self.settings.launch_error = false;
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let result = cx
+            let (result, requires_quick) = cx
                 .background_executor()
-                .spawn(async move { drift_launch::configure(ConfigureLaunchShortcut { enabled }) })
+                .spawn(async move {
+                    let result = drift_launch::configure(ConfigureRegistration { enabled });
+                    (result, platform::launch::direct_launch())
+                })
                 .await;
+            // Registration outlives the settings view, even on a windowless tray.
+            cx.update(|cx| {
+                if let Some(tray) = crate::lifetime::tray(cx) {
+                    tray.refresh_shortcut();
+                }
+            });
             let _ = this.update(cx, |this, cx| {
                 this.settings.launch_busy = false;
+                this.settings.launch_requires_quick = requires_quick;
                 match result {
                     Ok(observed) => this.settings.launch = observed,
                     Err(_) => this.settings.launch_error = true,
@@ -249,10 +289,10 @@ impl Explorer {
         locale.activate_components();
         for listing in self.listings.values() {
             if let Some(field) = &listing.field {
-                let placeholder = if listing.search.as_ref().is_some_and(|s| s.recent.is_some()) {
+                let placeholder = if listing.is_history() {
                     locale.text(text::HISTORY_FILTER)
                 } else {
-                    crate::search::query_placeholder(locale, listing.search.is_some())
+                    crate::search::query_placeholder(locale, listing.search().is_some())
                 };
                 field.input.update(cx, |input, cx| {
                     input.set_placeholder(placeholder, window, cx)
@@ -263,13 +303,42 @@ impl Explorer {
         cx.notify();
     }
 
-    pub(crate) fn appearance_controls(
+    fn mount_drag_slider(&mut self, cx: &mut Context<Self>) {
+        let width = self.settings.values.drag_extra_width.unwrap_or(32);
+        let slider = cx.new(|_| {
+            SliderState::new()
+                .min(0.)
+                .max(MAX_DRAG_EXTRA_WIDTH as f32)
+                .step(4.)
+                .default_value(width as f32)
+        });
+        let subscription = cx.subscribe(&slider, |this, _, event: &SliderEvent, cx| match event {
+            SliderEvent::Change(_) => cx.notify(),
+            SliderEvent::Release(value) => {
+                this.change_settings(
+                    |prefs| prefs.drag_extra_width = Some(value.end().round() as u32),
+                    cx,
+                );
+            }
+        });
+        self.settings.drag_slider = Some((slider, subscription));
+    }
+
+    pub(crate) fn settings_controls(
         &mut self,
-        page: Option<InternalUri>,
+        page: Option<InternalPage>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if page != Some(InternalUri::Appearance) {
+        self.mount_keyboard(page == Some(InternalPage::Shortcuts), window, cx);
+        if page == Some(InternalPage::Interaction) {
+            if self.settings.drag_slider.is_none() {
+                self.mount_drag_slider(cx);
+            }
+        } else {
+            self.settings.drag_slider = None;
+        }
+        if page != Some(InternalPage::Appearance) {
             self.settings.controls = Default::default();
             self.settings.slider = None;
             self.settings.accent_picker = None;
@@ -351,7 +420,7 @@ impl Explorer {
             for id in self.listings.keys().copied().collect::<Vec<_>>() {
                 let view = self.listings.get_mut(&id).unwrap();
                 view.sort.folders_first = folders_first;
-                if view.source().len() > 1 {
+                if view.is_directory() && view.unfiltered_rows().len() > 1 {
                     self.resort(id, cx);
                 }
             }
@@ -363,10 +432,25 @@ impl Explorer {
         change: impl FnOnce(&mut Preferences),
         cx: &mut Context<Self>,
     ) {
-        let before = self.settings.values.clone();
-        change(&mut self.settings.values);
-        if before == self.settings.values {
+        self.change_settings_and_profile(|values, _| change(values), cx);
+    }
+
+    pub(crate) fn change_settings_and_profile(
+        &mut self,
+        change: impl FnOnce(&mut Preferences, &mut ProfileState),
+        cx: &mut Context<Self>,
+    ) {
+        let settings = &mut self.settings;
+        let before = settings.values.clone();
+        let profile = settings.profile;
+        change(&mut settings.values, &mut settings.profile);
+        let config_changed = before != settings.values;
+        let profile_changed = profile != settings.profile;
+        if !config_changed && !profile_changed {
             return;
+        }
+        if profile_changed {
+            settings.profile.config_migrated = true;
         }
         self.update_folder_order(before.folders_first, cx);
         cx.notify();
@@ -375,24 +459,17 @@ impl Explorer {
             return;
         };
         settings.saving = None;
-        let state = settings.values.favorites_import_accepted;
-        let mut before = before;
-        let state_changed = before.favorites_import_accepted != state;
-        before.favorites_import_accepted = state;
         let mut save = || -> Result<_, ActionError> {
             let mut replies = Vec::new();
-            if before != settings.values {
+            if config_changed {
                 replies.push(
                     files
                         .config
                         .save_with(settings.values.clone(), config::encode)?,
                 );
             }
-            if state_changed {
-                replies.push(files.state.save(drift_core::v1::ProfileState {
-                    favorites_import_accepted: state,
-                    config_migrated: true,
-                })?);
+            if profile_changed {
+                replies.push(files.state.save(settings.profile)?);
             }
             Ok(replies)
         };

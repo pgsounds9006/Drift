@@ -1,7 +1,7 @@
 syntax = "proto3";
 package drift.v1;
 
-// Effective preferences. Tags 1..14 also decode the legacy preferences.pb.
+// Portable preferences. The original tags still read preferences.pb.
 message Preferences {
   // Earlier builds used a different theme field. Do not reuse its wire tag.
   reserved 1;
@@ -22,8 +22,9 @@ message Preferences {
   bool pin_in_system_favorites = 7;
   // First run always demonstrates the import.
   bool skip_import_demo = 8;
-  // Absent until the first offer. False means skipped or no eligible folders.
-  optional bool favorites_import_accepted = 9;
+  // Read the old profile decision only during migration.
+  reserved 9;
+  reserved "favorites_import_accepted";
   // Empty follows the Windows display language. Otherwise a BCP 47 language tag.
   string ui_language = 10;
   // Independent visual overrides. Missing values follow the current app defaults.
@@ -82,16 +83,36 @@ message Preferences {
   optional string update_source = 15;
   bool hide_tree_paths = 16; // Folder shortcut subtitles. Volume labels use Design.
   optional uint32 ui_scale = 17; // 80, 90, 100 (default), 110 or 125 percent.
+  bool show_navigation_buttons = 18;
+  // Extra logical pixels after the visible name for picking up a file (0..64).
+  // Absent uses all visible columns. Zero ends at the name.
+  optional uint32 drag_extra_width = 19;
+  bool name_ellipsis_at_end = 20; // Default: keep both ends of long file and folder names.
+}
+
+// Decode this projection from the same legacy bytes as Preferences.
+// Never serialize a new preferences.pb.
+message LegacyImportDecision {
+  optional bool favorites_import_accepted = 9;
 }
 
 // Per-profile state, independent of the portable preferences.
 message ProfileState {
+  // Absent until the first offer. False means skipped or no eligible folders.
   optional bool favorites_import_accepted = 1;
   bool config_migrated = 2;
 }
 
 // Folder-specific overrides in last-edited order. No records for ordinary visits.
 message FolderViews {
+  // Only widths are local. Preserve the former FileColumns wire numbers.
+  message Widths {
+    reserved 1, 2, 6;
+    reserved "hide_modified", "hide_size", "auto_name_extra_width";
+    optional uint32 name_width = 3;
+    optional uint32 modified_width = 4;
+    optional uint32 size_width = 5;
+  }
   message View {
     bytes path_key = 1;
     enum Column {
@@ -101,8 +122,7 @@ message FolderViews {
     }
     Column sort_by = 2;
     bool descending = 3;
-    // Only the three width fields are used. Absence inherits global defaults.
-    Preferences.FileColumns widths = 4;
+    Widths widths = 4; // Absence inherits global defaults.
   }
   repeated View entries = 1;
 }

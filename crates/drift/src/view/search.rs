@@ -1,8 +1,8 @@
 use super::*;
-use crate::search::{QueryField, Search, SearchRow};
+use crate::search::{QueryField, Search};
 use drift_core::v1::{SearchAvailability, SearchError};
 
-fn visit_time(locale: Locale, started_at: i64) -> String {
+pub(super) fn visit_time(locale: Locale, started_at: i64) -> String {
     use chrono::{DateTime, Local};
     let at = DateTime::from_timestamp_nanos(started_at).with_timezone(&Local);
     let now = Local::now();
@@ -128,7 +128,7 @@ impl Explorer {
         p: Palette,
         cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
-        let global = self.active().search.is_some();
+        let global = self.active().is_query_tab();
         let label = if self.is_recent() {
             self.locale.text(text::HISTORY_FILTER)
         } else if global {
@@ -195,62 +195,18 @@ impl Explorer {
     pub(super) fn results(&self, search: &Search, p: Palette, cx: &Context<Self>) -> Div {
         use gpui_kit::assets::IconName;
         let body = div().relative().flex_1().min_h_0().overflow_hidden();
-        let recent = search.recent.is_some();
-        let message = match search.error {
-            _ if recent && !self.recent.has_entries() => self.locale.text(text::HISTORY_EMPTY),
-            _ if !recent && self.host.search.is_none() => self.locale.text(text::SEARCH_DISABLED),
+        let session = self.session.active_tab().unwrap().search().unwrap();
+        let error = session.error();
+        let message = match error {
+            _ if self.host.search.is_none() => self.locale.text(text::SEARCH_DISABLED),
             Some(SearchError::Unavailable) => self.locale.text(text::SEARCH_UNAVAILABLE),
             Some(SearchError::Disconnected) => self.locale.text(text::SEARCH_DISCONNECTED),
             Some(SearchError::TimedOut) => self.locale.text(text::SEARCH_TIMEOUT),
             Some(_) => self.locale.text(text::SEARCH_INVALID),
-            None if !recent && search.query.is_empty() => self.locale.text(text::SEARCH_PROMPT),
+            None if session.query.is_empty() => self.locale.text(text::SEARCH_PROMPT),
             None if search.total.is_none() => self.locale.text(text::SEARCH_IN_PROGRESS),
             None if search.total == Some(0) => self.locale.text(text::SEARCH_NO_RESULTS),
-            None => {
-                let id = self.session.active_tab_id;
-                let generation = self.active().displayed_request;
-                let scroll = &self.active().scroll;
-                let list = uniform_list(
-                    ("search-rows", id),
-                    search.total.unwrap(),
-                    cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
-                        if this.session.active_tab_id != id
-                            || this.active().displayed_request != generation
-                        {
-                            return Vec::new();
-                        }
-                        if !recent {
-                            this.fetch_pages(range.clone(), cx);
-                        }
-                        let search = this.active().search.as_ref().unwrap();
-                        range
-                            .map(|index| match search.hit(index) {
-                                Some(hit) => this
-                                    .result_row(
-                                        index,
-                                        hit,
-                                        search.selected.contains_key(&index),
-                                        p,
-                                        cx,
-                                    )
-                                    .into_any_element(),
-                                None => div().h(TWO_LINE_HEIGHT * p.zoom).into_any_element(),
-                            })
-                            .collect()
-                    }),
-                )
-                .track_scroll(scroll)
-                .size_full();
-                return body.child(
-                    div()
-                        .id("results")
-                        .size_full()
-                        .pr(SCROLLBAR_GUTTER)
-                        .child(list)
-                        .vertical_scrollbar(scroll)
-                        .test_support(),
-                );
-            }
+            None => unreachable!("populated searches render in the shared list"),
         };
         body.mr(PANE_INSET).child(
             div()
@@ -263,15 +219,13 @@ impl Explorer {
                 .gap(SECTION_GAP)
                 .px(SECTION_GAP)
                 .text_color(p.dim)
-                .child(icon(if recent {
-                    IconName::Clock
-                } else if search.error.is_some() {
+                .child(icon(if error.is_some() {
                     IconName::TriangleAlert
                 } else {
                     IconName::Search
                 }))
                 .child(message)
-                .when(search.error.is_some() && self.host.search.is_some(), |el| {
+                .when(error.is_some() && self.host.search.is_some(), |el| {
                     el.child(
                         Button::new("retry-search")
                             .ghost()
@@ -285,122 +239,5 @@ impl Explorer {
                 })
                 .test_support(),
         )
-    }
-
-    fn result_row(
-        &self,
-        index: usize,
-        row: &SearchRow,
-        selected: bool,
-        p: Palette,
-        cx: &Context<Self>,
-    ) -> impl IntoElement + use<> {
-        let id = self.session.active_tab_id;
-        let generation = self.active().displayed_request;
-        let hit = &row.item;
-        let path = &hit.path;
-        let full = path.to_string_lossy().into_owned();
-        let visited = self
-            .active()
-            .search
-            .as_ref()
-            .and_then(|s| s.recent.as_ref())
-            .and_then(|rows| rows.get(index))
-            .map(|(_, t)| *t);
-        let menu = visited
-            .is_none()
-            .then(|| self.menu_for(path.clone(), Target::Search(index), cx));
-        let target = hit.clone();
-        let picked = hit.clone();
-        let probe = if row.may_be_placeholder {
-            Probe::Search(generation)
-        } else {
-            Probe::Ordinary
-        };
-        let (image, availability) = self.item_icon(path, hit.directory, Some(row.hidden), probe, p);
-        if let Some(editor) = self.rename_field(path, None) {
-            return horizontal()
-                .id(("result", index))
-                .w_full()
-                .h(TWO_LINE_HEIGHT * p.zoom)
-                .px(PANE_INSET)
-                .gap(ICON_GAP)
-                .child(image)
-                .child(editor)
-                .test_support();
-        }
-        list_row(p, selected, false)
-            .id(("result", index))
-            .when(visited.is_none(), |el| {
-                Self::file_source(el, cx, move |view| {
-                    if view.session.active_tab_id != id
-                        || view.active().displayed_request != generation
-                    {
-                        return None;
-                    }
-                    view.active().search.as_ref()?.drag_paths(index, &picked)
-                })
-            })
-            .when(hit.directory && visited.is_none(), |el| {
-                Self::drop_target(el, path, p.selected, cx)
-            })
-            .aria_label(full.clone())
-            .aria_selected(selected)
-            .tooltip(move |w, cx| Tooltip::new(full.clone()).build(w, cx))
-            .h(TWO_LINE_HEIGHT * p.zoom)
-            .px(PANE_INSET)
-            .gap(ICON_GAP)
-            .child(image)
-            .child(Caption::Result(index).folder(path, label(path), self, p))
-            .when_some(visited, |el, at| {
-                el.child(
-                    div()
-                        .flex_shrink_0()
-                        .secondary_text()
-                        .text_color(p.dim)
-                        .child(visit_time(self.locale, at)),
-                )
-            })
-            .when_some(availability, |el, state| {
-                el.child(availability_icon(state, self.locale, p))
-            })
-            .on_click(cx.listener(move |this, click: &ClickEvent, w, cx| {
-                if this.session.active_tab_id != id || this.active().displayed_request != generation
-                {
-                    return;
-                }
-                let Some(search) = this.listings.get_mut(&id).and_then(|v| v.search.as_mut())
-                else {
-                    return;
-                };
-                if search.hit(index).map(|row| &row.item) != Some(&target) {
-                    return;
-                }
-                let toggle = click.modifiers().control;
-                let open = !toggle
-                    && click.click_count() == 2
-                    && search.selected.get(&index) == Some(&target);
-                search.select(index, toggle);
-                this.focus.focus(w, cx);
-                if open {
-                    this.open_result(false, w, cx);
-                }
-                cx.notify();
-            }))
-            .when(hit.directory, |el| {
-                let folder = path.clone();
-                el.on_mouse_down(
-                    MouseButton::Middle,
-                    cx.listener(move |this, _, w, cx| {
-                        if visited.is_some() {
-                            this.open_recent_folder(folder.clone(), w, cx);
-                        } else {
-                            this.dispatch(Intent::OpenTab(location(&folder)), w, cx);
-                        }
-                    }),
-                )
-            })
-            .when_some(menu, |el, menu| el.on_mouse_down(MouseButton::Right, menu))
-            .test_support()
     }
 }

@@ -1570,7 +1570,7 @@ checksum = "75b325c5dbd37f80359721ad39aca5a29fb04c89279657cffdda8736d0c0b9d2"
 
 [[package]]
 name = "drift"
-version = "0.4.0"
+version = "0.11.0"
 dependencies = [
  "async-channel",
  "chrono",
@@ -1594,12 +1594,17 @@ dependencies = [
  "prost-build",
  "protox",
  "raw-window-handle",
+ "rayon",
  "roxmltree",
  "rust-i18n",
+ "sha2",
+ "smol",
  "tempfile",
  "toml 0.8.23",
  "toml_edit 0.22.27",
  "unic-langid",
+ "unicode-normalization",
+ "uuid",
  "windows 0.62.2",
  "windows-core 0.62.2",
  "windows-registry 0.6.1",
@@ -1665,7 +1670,9 @@ dependencies = [
  "prost",
  "reqwest",
  "ring",
+ "serde",
  "tempfile",
+ "toml 0.8.23",
 ]
 
 [[package]]

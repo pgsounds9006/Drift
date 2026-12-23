@@ -1,0 +1,162 @@
+syntax = "proto3";
+package drift.v1;
+
+import "drift/v1/directory.proto";
+import "drift/v1/path.proto";
+import "drift/v1/index.proto";
+
+message AnalysisTargets {
+  repeated ItemTarget folders = 1; // One nonempty selection per tab.
+}
+
+// One explicit analysis. Targets retain their original order and identity
+// evidence from the menu. Never combine overlapping roots into a grand total.
+message AnalyzeFolders {
+  uint64 request_id = 1;
+  repeated ItemTarget folders = 2;
+  bool force_rescan = 3; // Explicit reanalysis always reads the source.
+}
+
+// In target order, zero or more progress events then one terminal result.
+// Only a tree completes a target. A failure does not stop the next target.
+// Cancellation ends the request. Earlier measurements remain usable.
+message FolderAnalysisEvent {
+  uint64 request_id = 1;
+  uint32 target_index = 2;
+  reserved 3, 4, 7;
+  reserved "visited", "completed", "measurements";
+  oneof update {
+    AnalysisProgress progress = 9;
+    AnalysisRoot tree = 8; // Both summaries and child pages come from this tree.
+    DirectoryError failed = 5;
+    Empty cancelled = 6;
+  }
+}
+
+// Counts are cumulative per target. Measurements are disjoint listing hints.
+// Never add these subtree totals together or use them to rebuild a tree.
+message AnalysisProgress {
+  uint64 visited = 1;
+  repeated FolderMeasurement measurements = 2;
+}
+
+// Immutable observation owned by one open tab. A request ID distinguishes rescans.
+// v1 uses the logical byte and link policy of FolderTotals. Every requested
+// root must finish before replacing the displayed result. Coverage can still report omissions.
+message AnalysisResult {
+  uint64 request_id = 1;
+  int64 started_unix_ms = 2;
+  int64 finished_unix_ms = 3;
+  repeated AnalysisRoot roots = 4; // Original target order.
+}
+
+message AnalysisRoot {
+  ItemTarget target = 1;
+  int64 observed_unix_ms = 2; // Source time, never the time of opening the result.
+  IndexRevision revision = 3; // Absent for a direct scan.
+  repeated AnalysisNode nodes = 4; // Dense folder_id order. Root = 0.
+}
+
+message AnalysisNode {
+  uint64 parent_id = 1; // Always smaller than folder_id, except at the root.
+  FolderSize size = 2;
+  reserved 3; // Identity evidence travels only with FolderMeasurement.
+}
+
+// While the tab is open a result remains readable without its source or index.
+// Returns FolderSizePage or AnalysisReadError. No live revision is needed.
+message ReadAnalysisPage {
+  uint64 request_id = 1;
+  uint32 target_index = 2;
+  uint64 folder_id = 3;
+  uint64 offset = 4;
+  uint32 limit = 5;
+}
+
+// Reading memory cannot report a disconnected volume or an OS access error.
+enum AnalysisReadError {
+  ANALYSIS_READ_ERROR_UNSPECIFIED = 0;
+  ANALYSIS_READ_ERROR_STALE_REQUEST = 1;
+  ANALYSIS_READ_ERROR_NOT_FOUND = 2;
+  ANALYSIS_READ_ERROR_INVALID_RANGE = 3;
+  ANALYSIS_READ_ERROR_INVALID_TREE = 4;
+}
+
+// Match both the parent location and the opaque entry identity. Coverage
+// applies at observation time. An incomplete observation is only a hint and
+// must never replace a confirmed size. Only a confirmed zero means empty.
+message FolderMeasurement {
+  PathValue parent = 1;
+  EntryIdentity identity = 2;
+  uint64 logical_bytes = 3;
+  IndexCoverage coverage = 4;
+  int64 observed_unix_ms = 5;
+}
+
+// Disposable per-user listing hints. Only match these digests against rows
+// from a new listing. Neither the keys nor the values authorize an operation.
+message FolderSizeCache {
+  message Entry {
+    bytes parent_digest = 1;
+    bytes identity_digest = 2;
+    uint64 logical_bytes = 3;
+    int64 observed_unix_ms = 4;
+    IndexCoverage.Freshness freshness = 5;
+    bool unread = 6;
+    bool access_denied = 7;
+  }
+  repeated Entry entries = 1;
+}
+
+// One root per request. A manual run may query several roots independently.
+// Read only the given revision. A forced rescan first collects a new scope.
+message FolderSizeRequest {
+  uint64 request_id = 1; // Nonzero. Changing the folder starts a new request.
+  IndexRevision revision = 2;
+  PathValue folder = 3; // Original absolute path inside the authorized scope.
+  uint64 offset = 4;
+  uint32 limit = 5; // Positive bound on the number of direct child folders.
+}
+
+// Logical bytes per directory entry, including hidden files and hard links.
+// Counts exclude the folder itself and redirecting links. Never wrap on
+// overflow. Numbers with omissions describe only the observed portion.
+message FolderTotals {
+  uint64 logical_bytes = 1;
+  uint64 files = 2;
+  uint64 folders = 3;
+}
+
+// direct counts immediate files and child folders. subtree includes direct
+// and every child's subtree exactly once. Both are required, even when empty.
+message FolderSize {
+  uint64 folder_id = 1; // IndexedEntry.id or a one-shot page-local ID. Zero for the root.
+  PathValue name = 2; // Original component for a child, absent for the scope root.
+  FolderTotals direct = 3;
+  FolderTotals subtree = 4;
+  IndexCoverage coverage = 5; // Includes all descendants, even on a short page.
+}
+
+// The folder totals cover every page. direct.folders is the number of
+// addressable children. Order by descending logical bytes, then by folder ID.
+// A page contains exactly min(limit, direct.folders - offset) children.
+// Direct counts plus the returned children's subtrees are a lower bound on
+// the total. With all children present they must equal it. The parent's
+// coverage includes every omission reported by a child on any page.
+message FolderSizePage {
+  int64 observed_unix_ms = 1;
+  FolderSize folder = 2;
+  repeated FolderSize children = 3;
+}
+
+message FolderSizeResult {
+  uint64 request_id = 1;
+  IndexRevision revision = 2;
+  uint64 offset = 3;
+  oneof outcome {
+    FolderSizePage page = 4;
+    DirectoryError failed = 5; // Includes an inaccessible root, never an empty folder.
+    Empty expired = 6; // Restart the entire read at a new revision.
+    Empty cancelled = 7;
+  }
+}

@@ -1,0 +1,840 @@
+use super::*;
+use drift_core::v1::drop_items::Effect;
+use gpui_kit::{CursorStyle, Modifiers, MouseMoveEvent, component::ActiveTheme, point};
+
+fn complete_drop(app: &Fixture, expected: Effect) -> drift_core::v1::DropItems {
+    let (Transfer::InternalDrop(drop), reply) = app.transfers.try_recv().unwrap() else {
+        panic!("expected an internal drop")
+    };
+    assert_eq!(drop.effect(), expected);
+    reply
+        .try_send(drift_core::v1::TransferResult {
+            result: Some(ActionResult::completed()),
+            source_folders: if expected == Effect::Move {
+                vec![crate::platform::encode(LOCAL.as_ref())]
+            } else {
+                vec![]
+            },
+            ..Default::default()
+        })
+        .unwrap();
+    drop
+}
+
+#[gpui_kit::test]
+fn custom_drag_area_separates_pickup_from_range_selection_but_keeps_row_clicks(
+    cx: &mut TestAppContext,
+) {
+    let app = open(cx, &[LOCAL]);
+    scan(
+        &app,
+        vec![
+            entry(0, "a.txt"),
+            entry(1, "b.txt"),
+            DirectoryEntry {
+                directory: true,
+                ..entry(2, "Folder")
+            },
+        ],
+    );
+    cx.run_until_parked();
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        w.click("settings", cx);
+        w.click("drift://settings/interaction", cx);
+        w.render_frame(cx);
+        assert_eq!(
+            w.find("drift://settings/interaction").selected(),
+            Some(true)
+        );
+        assert!(w.try_find("drag-extra-width").is_none());
+        w.click("drag-custom", cx);
+        w.render_frame(cx);
+        assert_eq!(app.view.read(cx).settings.values.drag_extra_width, Some(32));
+    })
+    .unwrap();
+    // Slider changes are committed on release. The last click falls near
+    // 37px, between two steps, and should pick the nearer one.
+    for (fraction, expected) in [(0.99, 64), (0.01, 0), (0.58, 36)] {
+        cx.update_window(app.window.into(), |_, w, cx| {
+            w.render_frame(cx);
+            let slider = w.find("drag-extra-width").bounds().size;
+            w.click_at(
+                "drag-extra-width",
+                point(slider.width * fraction, slider.height * 0.5),
+                cx,
+            );
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            app.view
+                .read_with(cx, |view, _| view.settings.values.drag_extra_width),
+            Some(expected)
+        );
+    }
+    cx.update_window(app.window.into(), |_, w, cx| {
+        let width = app.view.read(cx).settings.values.drag_extra_width.unwrap();
+        w.press("escape", cx);
+        w.render_frame(cx);
+        let name = w.find(("file-name-text", 0_u64)).bounds();
+        let pickup = w.find(("file-pickup", 0_u64)).bounds();
+        assert!((pickup.right() - name.right() - px(width as f32)).abs() <= px(1.));
+        let outside = point(pickup.right() + px(3.), name.center().y);
+        let second = w.find(("entry", 1_u64)).bounds();
+        assert!(w.find(("entry", 0_u64)).bounds().contains(&outside));
+        w.pointer_down(outside, MouseButton::Left, cx);
+        w.pointer_up(outside, MouseButton::Left, cx);
+        assert_eq!(app.view.read(cx).active().selection.single(), Some(0));
+        w.drag(outside, point(outside.x, second.center().y), cx);
+        assert_eq!(app.view.read(cx).active().selection.ordinals, vec![0, 1]);
+        assert!(app.transfers.is_empty());
+        w.render_frame(cx);
+        let folder = w.find(("entry", 2_u64)).bounds();
+        let target = point(folder.right() - px(4.), folder.center().y);
+        assert!(!w.find(("file-pickup", 2_u64)).bounds().contains(&target));
+        w.drag(point(pickup.right() - px(3.), outside.y), target, cx);
+        assert_eq!(complete_drop(&app, Effect::Move).items.len(), 2);
+        w.click("settings", cx);
+        w.click("drift://settings/interaction", cx);
+        w.click("drag-columns", cx);
+        w.press("escape", cx);
+        w.render_frame(cx);
+        assert_eq!(app.view.read(cx).settings.values.drag_extra_width, None);
+        assert!(w.try_find(("file-pickup", 0_u64)).is_none());
+    })
+    .unwrap();
+    cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+fn nearby_omissions_expand_together_without_redirecting_drag(cx: &mut TestAppContext) {
+    use gpui_kit::WindowAppearance;
+
+    const POINTED: &str = "09_설계통합 기능.md";
+    let app = open(cx, &[LOCAL]);
+    scan(
+        &app,
+        vec![
+            entry(6, &format!("06_{}.md", "관리 시스템 ".repeat(10))),
+            entry(7, &format!("07_{}.md", "관리 시스템 ".repeat(10))),
+            entry(8, &format!("08_{}.md", "관리 시스템 ".repeat(10))),
+            entry(9, POINTED),
+            DirectoryEntry {
+                directory: true,
+                ..entry(10, "Folder")
+            },
+        ],
+    );
+    cx.run_until_parked();
+    cx.update_window(app.window.into(), |_, w, cx| {
+        for (extra, mode) in [(0, WindowAppearance::Light), (64, WindowAppearance::Dark)] {
+            cx.set_global(crate::theme::SystemAppearance {
+                mode,
+                accent: None,
+                transparency: false,
+            });
+            app.view.update(cx, |view, cx| {
+                view.change_settings(
+                    |prefs| {
+                        prefs.drag_extra_width = Some(extra);
+                        prefs.ui_scale = Some(90);
+                        prefs.file_columns.get_or_insert_default().name_width = Some(190);
+                    },
+                    cx,
+                );
+                view.apply_appearance(w, cx);
+            });
+            w.render_frame(cx);
+            w.click(("entry-name", 8_u64), cx);
+            w.render_frame(cx);
+            let marker = w.find(("file-name-omission", 8_u64)).bounds().center();
+            let row = w.find(("entry", 9_u64)).bounds();
+            let inside = point(marker.x, row.center().y);
+            assert!(w.find(("file-pickup", 9_u64)).bounds().contains(&inside));
+            assert!(w.try_find(("file-name-omission", 9_u64)).is_none());
+            w.pointer_move(point(row.left() + px(5.), inside.y), None, cx);
+            w.render_frame(cx);
+            assert!(w.try_find(("expanded-file-name", 8_u64)).is_none());
+            w.pointer_move(inside, None, cx);
+            w.render_frame(cx);
+            assert!(w.try_find(("expanded-file-name", 6_u64)).is_none());
+            for ordinal in [7_u64, 8] {
+                assert!(w.find(("expanded-file-name", ordinal)).visible());
+            }
+            assert_eq!(w.find(("entry", 9_u64)).bounds(), row);
+            assert_eq!(app.view.read(cx).active().selection.single(), Some(8));
+            let target = w.find(("entry", 10_u64)).bounds().center();
+            w.drag(inside, target, cx);
+            let drop = complete_drop(&app, Effect::Move);
+            assert_eq!(drop.items.len(), 1);
+            assert_eq!(
+                drop.items[0].path,
+                Some(crate::platform::encode(
+                    PathBuf::from(LOCAL).join(POINTED).as_os_str()
+                ))
+            );
+        }
+    })
+    .unwrap();
+    cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+fn custom_pickup_stops_at_the_visible_name_or_last_column(cx: &mut TestAppContext) {
+    let app = open(cx, &[LOCAL]);
+    scan(
+        &app,
+        vec![entry(0, "a.txt"), entry(1, &"매우 긴 이름".repeat(32))],
+    );
+    cx.run_until_parked();
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view.update(cx, |view, cx| {
+            view.change_settings(
+                |p| {
+                    p.drag_extra_width = Some(0);
+                    p.ui_scale = Some(125);
+                },
+                cx,
+            );
+        });
+        w.render_frame(cx);
+        for ordinal in [0_u64, 1] {
+            let pickup = w.find(("file-pickup", ordinal)).bounds();
+            let label = w.find(("file-name-text", ordinal)).bounds();
+            assert!((pickup.right() - label.right()).abs() <= px(1.));
+        }
+        w.double_click(("size", 0_u64), cx);
+        let (path, done) = app.opened.try_recv().unwrap();
+        assert_eq!(path, PathBuf::from(LOCAL).join("a.txt"));
+        done.try_send(ActionResult::completed()).unwrap();
+        w.right_click(("size", 0_u64), cx);
+        assert_eq!(app.menus.try_recv().unwrap().0.kind(), MenuKind::File);
+        app.view.update(cx, |view, cx| {
+            view.change_settings(
+                |p| {
+                    p.drag_extra_width = Some(crate::settings::MAX_DRAG_EXTRA_WIDTH);
+                    let columns = p.file_columns.get_or_insert_default();
+                    columns.name_width = Some(100);
+                    columns.hide_size = true;
+                    columns.hide_modified = true;
+                },
+                cx,
+            );
+        });
+        w.render_frame(cx);
+        let pickup = w.find(("file-pickup", 1_u64)).bounds();
+        assert_eq!(pickup.right(), w.find("sort-name").bounds().right());
+        let gap = point(pickup.right() + px(4.), pickup.center().y);
+        assert!(w.find("entry-area").bounds().contains(&gap));
+        w.pointer_move(gap, None, cx);
+        assert!(
+            w.find(("expanded-file-name", 1_u64))
+                .bounds()
+                .contains(&gap)
+        );
+        w.pointer_down(gap, MouseButton::Left, cx);
+        w.pointer_up(gap, MouseButton::Left, cx);
+        assert!(app.view.read(cx).active().selection.ordinals.is_empty());
+        w.drag(gap, w.find(("entry", 0_u64)).bounds().center(), cx);
+        assert_eq!(app.view.read(cx).active().selection.ordinals, vec![0, 1]);
+        assert!(app.transfers.is_empty());
+    })
+    .unwrap();
+    cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+fn a_list_drag_can_move_to_a_folder_or_copy_to_a_tab(cx: &mut TestAppContext) {
+    let app = open(cx, &[r"D:\other", LOCAL]);
+    scan(&app, vec![]);
+    scan(
+        &app,
+        vec![
+            entry(0, "a.txt"),
+            entry(1, "b.txt"),
+            DirectoryEntry {
+                directory: true,
+                ..entry(2, "Folder")
+            },
+        ],
+    );
+    cx.run_until_parked();
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        w.click(("entry-name", 0_u64), cx);
+        w.click_with_options(
+            ("entry-name", 1_u64),
+            ClickOptions::new().with_modifiers(Modifiers {
+                control: true,
+                ..Default::default()
+            }),
+            cx,
+        );
+        w.render_frame(cx);
+        // A short name leaves a wide gap before the next column. It still
+        // belongs to this file and must carry the whole selection.
+        let name = w.find(("file-name-cell", 0_u64)).bounds();
+        let from = point(name.right() - px(8.), name.center().y);
+        assert!(!w.find(("file-name-text", 0_u64)).bounds().contains(&from));
+        let folder = w.find(("entry", 2_u64)).bounds().center();
+        let tab = w.find(("tab", 1_u64)).bounds().center();
+        let motion = |position| {
+            MouseMoveEvent {
+                position,
+                pressed_button: Some(MouseButton::Left),
+                modifiers: Modifiers::default(),
+            }
+            .to_platform_input()
+        };
+        w.pointer_down(from, MouseButton::Left, cx);
+        w.dispatch_event(motion(from + point(px(0.), px(12.))), cx);
+        w.render_frame(cx);
+        w.dispatch_event(motion(folder), cx);
+        w.render_frame(cx);
+        assert_eq!(cx.active_drag_cursor_style(), Some(CursorStyle::ClosedHand));
+        w.pointer_up(folder, MouseButton::Left, cx);
+        let drop = complete_drop(&app, Effect::Move);
+        assert_eq!(drop.items.len(), 2);
+        assert_eq!(
+            drop.destination,
+            Some(crate::platform::encode(r"C:\work\Folder".as_ref()))
+        );
+        w.render_frame(cx);
+        w.hover(("tab", 1_u64), cx);
+        w.render_frame(cx);
+        let close = w.find(("close", 1_u64)).bounds().center();
+        w.drag(from, close, cx);
+        let drop = complete_drop(&app, Effect::Copy);
+        assert_eq!(
+            drop.destination,
+            Some(crate::platform::encode(r"D:\other".as_ref()))
+        );
+        assert_eq!(app.view.read(cx).path(), PathBuf::from(LOCAL));
+        // A modifier pressed after pickup applies to the release, not the initial click.
+        for (to, keys, expected) in [
+            (
+                folder,
+                Modifiers {
+                    control: true,
+                    ..Default::default()
+                },
+                Effect::Copy,
+            ),
+            (
+                tab,
+                Modifiers {
+                    shift: true,
+                    ..Default::default()
+                },
+                Effect::Move,
+            ),
+        ] {
+            w.render_frame(cx);
+            w.pointer_down(from, MouseButton::Left, cx);
+            w.dispatch_event(motion(from + point(px(0.), px(12.))), cx);
+            w.render_frame(cx);
+            w.dispatch_event(
+                MouseMoveEvent {
+                    position: to,
+                    pressed_button: Some(MouseButton::Left),
+                    modifiers: keys,
+                }
+                .to_platform_input(),
+                cx,
+            );
+            w.render_frame(cx);
+            w.dispatch_event(
+                MouseUpEvent {
+                    position: to,
+                    button: MouseButton::Left,
+                    click_count: 1,
+                    modifiers: keys,
+                }
+                .to_platform_input(),
+                cx,
+            );
+            assert_eq!(complete_drop(&app, expected).items.len(), 2);
+        }
+        assert!(app.commands.is_empty() && app.copied.borrow().is_empty());
+    })
+    .unwrap();
+    cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+fn folder_drop_ignores_self_current_tab_blank_space_and_escape(cx: &mut TestAppContext) {
+    let app = open(cx, &[r"C:\other", LOCAL]);
+    scan(&app, vec![]);
+    scan(
+        &app,
+        vec![DirectoryEntry {
+            directory: true,
+            ..entry(1, "folder")
+        }],
+    );
+    cx.run_until_parked();
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        let from = w.find(("entry-name", 1_u64)).bounds().center();
+        let tab = w.find(("tab", 1_u64)).bounds().center();
+        let active = app.view.read(cx).session.active_tab_id;
+        for to in [
+            w.find(("entry", 1_u64)).bounds().center(),
+            w.find(("tab", active)).bounds().center(),
+            w.find("entry-area").bounds().center(),
+        ] {
+            w.drag(from, to, cx);
+            w.render_frame(cx);
+        }
+        w.pointer_down(from, MouseButton::Left, cx);
+        w.pointer_move(tab, Some(MouseButton::Left), cx);
+        w.render_frame(cx);
+        assert!(cx.has_active_drag());
+        // Link gestures must also cancel a pending switch to an otherwise valid tab.
+        w.pointer_move(tab, Some(MouseButton::Left), cx);
+        w.render_frame(cx);
+        assert!(app.view.read(cx).hover_tab.is_some());
+        w.dispatch_event(
+            MouseMoveEvent {
+                position: tab,
+                pressed_button: Some(MouseButton::Left),
+                modifiers: Modifiers {
+                    alt: true,
+                    ..Default::default()
+                },
+            }
+            .to_platform_input(),
+            cx,
+        );
+        w.render_frame(cx);
+        assert!(app.view.read(cx).hover_tab.is_none());
+        assert_eq!(
+            cx.active_drag_cursor_style(),
+            Some(CursorStyle::OperationNotAllowed)
+        );
+        assert!(!w.painted_quads().iter().any(|q| {
+            q.background.as_solid()
+                == Some(crate::theme::StateLayers::new(cx.theme().is_dark()).drop_target)
+                && q.bounds.contains(&tab.scale(w.scale_factor()))
+        }));
+        w.press("escape", cx);
+        assert!(!cx.has_active_drag());
+        w.pointer_up(tab, MouseButton::Left, cx);
+        w.dispatch_event(
+            MouseMoveEvent {
+                position: from,
+                pressed_button: None,
+                modifiers: Modifiers::default(),
+            }
+            .to_platform_input(),
+            cx,
+        );
+        assert!(app.transfers.is_empty());
+        w.render_frame(cx);
+        w.drag(from, tab, cx);
+        let drop = complete_drop(&app, Effect::Move);
+        assert_eq!(drop.items[0].kind(), ItemKind::Folder);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let mut refreshed = std::iter::from_fn(|| app.requests.try_recv().ok())
+        .map(|(request, _)| filesystem::path(request.location.as_ref().unwrap()).unwrap())
+        .collect::<Vec<_>>();
+    refreshed.sort();
+    assert_eq!(
+        refreshed,
+        [PathBuf::from(r"C:\other"), PathBuf::from(LOCAL)]
+    );
+}
+
+#[gpui_kit::test]
+fn new_folder_edits_the_name_returned_by_the_worker(cx: &mut TestAppContext) {
+    let app = open(cx, &[LOCAL]);
+    scan(&app, vec![entry(1, "report")]);
+    cx.run_until_parked();
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        w.press("ctrl-f", cx);
+        w.render_frame(cx);
+        w.input("report", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        w.click(("entry-name", 1_u64), cx);
+        w.press("ctrl-shift-n", cx);
+    })
+    .unwrap();
+    let (Transfer::CreateFolder(request), reply) = app.transfers.try_recv().unwrap() else {
+        panic!()
+    };
+    let name = format!("{} (2)", request.name);
+    let path = PathBuf::from(LOCAL).join(&name);
+    reply
+        .try_send(drift_core::v1::TransferResult::created(
+            filesystem::item_target(&path, true),
+            None,
+        ))
+        .unwrap();
+    cx.run_until_parked();
+    scan(
+        &app,
+        vec![DirectoryEntry {
+            directory: true,
+            ..entry(7, &name)
+        }],
+    );
+    cx.run_until_parked();
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        let v = app.view.read(cx);
+        assert_eq!(v.active().selection.single(), Some(7));
+        assert_eq!(v.rename.as_ref().unwrap().path, path);
+        assert!(v.active().filter().is_none());
+        w.press("escape", cx);
+        assert!(app.view.read(cx).rename.is_none());
+        assert!(app.transfers.is_empty());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn holding_a_tab_then_dropping_into_its_child_uses_the_original_file(cx: &mut TestAppContext) {
+    let app = open(cx, &[r"C:\other", LOCAL]);
+    scan(
+        &app,
+        vec![DirectoryEntry {
+            directory: true,
+            ..entry(7, "child")
+        }],
+    );
+    scan(&app, vec![entry(2, "source.txt")]);
+    cx.run_until_parked();
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        let from = w.find(("entry-name", 2_u64)).bounds().center();
+        w.hover(("tab", 1_u64), cx);
+        w.render_frame(cx);
+        let tab = w.find(("tab", 1_u64)).bounds();
+        let close = w.find(("close", 1_u64)).bounds().center();
+        w.pointer_down(from, MouseButton::Left, cx);
+        w.pointer_move(from + point(px(0.), px(14.)), Some(MouseButton::Left), cx);
+        w.render_frame(cx);
+        // The close slot and the unpainted gap accept the same drop as the label.
+        for at in [tab.center(), close, point(close.x, tab.bottom() - px(0.5))] {
+            w.pointer_move(at, Some(MouseButton::Left), cx);
+            w.render_frame(cx);
+            assert_eq!(cx.active_drag_cursor_style(), Some(CursorStyle::ClosedHand));
+            let scale = w.scale_factor();
+            assert!(
+                w.painted_quads().iter().any(|q| {
+                    q.background.as_solid()
+                        == Some(crate::theme::StateLayers::new(cx.theme().is_dark()).drop_target)
+                        && q.bounds.contains(&tab.center().scale(scale))
+                        && q.bounds.contains(&close.scale(scale))
+                        && q.bounds.bottom() == (tab.bottom() - px(2.)).scale(scale)
+                        && q.corner_radii.top_left == px(6.).scale(scale)
+                        && q.corner_radii.top_right == px(6.).scale(scale)
+                }),
+                "folder tab drop highlight at {at:?}"
+            );
+        }
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(350));
+    cx.update(|cx| assert_eq!(app.view.read(cx).path(), PathBuf::from(LOCAL)));
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(300));
+    cx.run_until_parked();
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        assert_eq!(app.view.read(cx).path(), PathBuf::from(r"C:\other"));
+        let scale = w.scale_factor();
+        let tab = w.find(("tab", 1_u64)).bounds().center().scale(scale);
+        let drop_fill = Some(crate::theme::StateLayers::new(cx.theme().is_dark()).drop_target);
+        assert_ne!(drop_fill, Some(cx.theme().selection));
+        assert!(w.painted_quads().iter().any(|q| {
+            q.background.as_solid() == drop_fill
+                && q.bounds.contains(&tab)
+                && q.corner_radii.top_left == px(6.).scale(scale)
+                && q.corner_radii.top_right == px(6.).scale(scale)
+                && q.corner_radii.bottom_right == px(6.).scale(scale)
+                && q.border_widths == Default::default()
+                && q.bounds.right() == (w.find("tabs").bounds().right() - px(6.)).scale(scale)
+        }));
+        let child = w.find(("entry", 7_u64)).bounds();
+        w.pointer_move(child.center(), Some(MouseButton::Left), cx);
+        w.render_frame(cx);
+        let quads = w.painted_quads();
+        assert!(
+            !quads
+                .iter()
+                .any(|q| q.background.as_solid() == drop_fill && q.bounds.contains(&tab))
+        );
+        assert!(quads.iter().any(|q| {
+            q.background.as_solid() == drop_fill
+                && q.bounds.contains(&child.center().scale(scale))
+                && q.bounds.bottom() == (child.bottom() - px(2.)).scale(scale)
+                && q.corner_radii.top_right == px(6.).scale(scale)
+        }));
+        app.view.update(cx, |view, cx| {
+            use crate::settings::design::{ROW_GAP, ROW_RADIUS};
+            view.set_design(ROW_GAP, 0, cx);
+            view.set_design(ROW_RADIUS, 0, cx);
+        });
+        w.render_frame(cx);
+        assert!(w.painted_quads().iter().any(|q| {
+            q.background.as_solid() == drop_fill
+                && q.bounds == child.scale(scale)
+                && q.corner_radii == Default::default()
+        }));
+        w.pointer_up(child.center(), MouseButton::Left, cx);
+        let drop = complete_drop(&app, Effect::Move);
+        assert_eq!(
+            drop.items[0].path,
+            Some(crate::platform::encode(r"C:\work\source.txt".as_ref()))
+        );
+        assert_eq!(
+            drop.destination,
+            Some(crate::platform::encode(r"C:\other\child".as_ref()))
+        );
+    })
+    .unwrap();
+    cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+fn dragging_at_the_file_list_edge_scrolls_until_cancelled(cx: &mut TestAppContext) {
+    let app = open(cx, &[LOCAL]);
+    scan(
+        &app,
+        (0..100).map(|i| entry(i, &format!("item{i:03}"))).collect(),
+    );
+    cx.run_until_parked();
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        let start = w.find(("entry-name", 0_u64)).bounds().center();
+        let list = app
+            .view
+            .read(cx)
+            .active()
+            .scroll
+            .0
+            .borrow()
+            .base_handle
+            .bounds();
+        let edge = point(list.center().x, list.bottom() - px(3.));
+        w.pointer_down(start, MouseButton::Left, cx);
+        w.pointer_move(start + point(px(0.), px(15.)), Some(MouseButton::Left), cx);
+        w.render_frame(cx);
+        w.pointer_move(edge, Some(MouseButton::Left), cx);
+        w.render_frame(cx);
+        assert!(cx.has_active_drag());
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(120));
+    let stopped = cx
+        .update_window(app.window.into(), |_, w, cx| {
+            w.render_frame(cx);
+            let y = app
+                .view
+                .read(cx)
+                .active()
+                .scroll
+                .0
+                .borrow()
+                .base_handle
+                .offset()
+                .y;
+            assert!(y < px(0.));
+            w.press("escape", cx);
+            assert!(!cx.has_active_drag());
+            y
+        })
+        .unwrap();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(200));
+    cx.update(|cx| {
+        assert_eq!(
+            app.view
+                .read(cx)
+                .active()
+                .scroll
+                .0
+                .borrow()
+                .base_handle
+                .offset()
+                .y,
+            stopped
+        )
+    });
+    assert!(app.transfers.is_empty());
+}
+
+#[gpui_kit::test]
+fn interrupted_move_rechecks_captured_folders_without_replaying(cx: &mut TestAppContext) {
+    use crate::explorer::Notice;
+    let destination = r"D:\other";
+    let app = open(cx, &[destination, LOCAL]);
+    scan(&app, vec![]);
+    scan(&app, vec![entry(1, "memo.txt")]);
+    cx.run_until_parked();
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        let request = Transfer::InternalDrop(drift_core::v1::DropItems {
+            items: vec![filesystem::item_target(
+                &PathBuf::from(LOCAL).join("memo.txt"),
+                false,
+            )],
+            destination: Some(crate::platform::encode(destination.as_ref())),
+            effect: Effect::Move.into(),
+        });
+        app.view
+            .update(cx, |view, cx| view.transfer(request, w, cx));
+        w.press("ctrl-1", cx);
+        w.render_frame(cx);
+        w.find("transfer-progress");
+    })
+    .unwrap();
+    let (_, reply) = app.transfers.try_recv().unwrap();
+    drop(reply);
+    cx.run_until_parked();
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        let view = app.view.read(cx);
+        assert_eq!(view.path(), PathBuf::from(destination));
+        assert!(matches!(
+            view.notice,
+            Some(Notice::Error(text::TRANSFER_INTERRUPTED))
+        ));
+        assert!(!view.file_work_pending());
+        assert!(w.try_find("transfer-progress").is_none());
+    })
+    .unwrap();
+    for path in [destination, LOCAL] {
+        let (request, _) = app.requests.try_recv().unwrap();
+        assert_eq!(request.location, Some(filesystem::location(path.as_ref())));
+    }
+    assert!(app.requests.is_empty() && app.transfers.is_empty());
+}
+
+#[gpui_kit::test]
+fn external_drop_targets_the_hovered_folder_and_refreshes_only_its_live_tabs(
+    cx: &mut TestAppContext,
+) {
+    use gpui_kit::{ExternalPaths, FileDropEvent};
+    let nested = r"C:\work\대상";
+    let app = open(cx, &[nested, LOCAL]);
+    for entries in [
+        vec![],
+        vec![DirectoryEntry {
+            directory: true,
+            ..entry(9, "대상")
+        }],
+    ] {
+        let (req, send) = app.requests.try_recv().unwrap();
+        send.try_send(Ok(DirectoryBatch {
+            request_id: req.request_id,
+            entries,
+            complete: true,
+        }))
+        .unwrap();
+    }
+    cx.run_until_parked();
+    let sources = [
+        PathBuf::from(r"D:\a.txt"),
+        PathBuf::from(r"\\files\data\사진"),
+    ];
+    let enter = |position| {
+        FileDropEvent::Entered {
+            position,
+            paths: ExternalPaths(sources.to_vec().into()),
+        }
+        .to_platform_input()
+    };
+    let submit = |position| FileDropEvent::Submit { position }.to_platform_input();
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        let pickup = w.find(("entry-name", 9_u64)).bounds().center();
+        w.drag(pickup, gpui_kit::point(px(-6.), pickup.y), cx);
+        assert_eq!(
+            cx.global::<OfferedFiles>().0.entries(),
+            &[(PathBuf::from(nested), true)]
+        );
+        assert_eq!(app.view.read(cx).tree.shortcut_count(), 0);
+        w.render_frame(cx);
+        let position = w.find(("entry", 9_u64)).bounds().center();
+        w.dispatch_event(enter(position), cx);
+        w.render_frame(cx);
+        w.dispatch_event(FileDropEvent::Exited.to_platform_input(), cx);
+        assert!(app.transfers.is_empty());
+        w.dispatch_event(enter(position), cx);
+        w.render_frame(cx);
+        w.dispatch_event(submit(position), cx);
+        assert_eq!(app.transfers.len(), 1);
+        w.press("ctrl-l", cx);
+        w.input("editing", cx);
+    })
+    .unwrap();
+    let (Transfer::Drop(copy), finish) = app.transfers.try_recv().unwrap() else {
+        panic!()
+    };
+    assert_eq!(
+        copy.destination,
+        Some(crate::platform::encode(nested.as_ref()))
+    );
+    assert_eq!(
+        copy.sources,
+        sources
+            .each_ref()
+            .map(|p| crate::platform::encode(p.as_os_str()))
+    );
+    assert!(app.requests.is_empty());
+    finish
+        .try_send(drift_core::v1::TransferResult {
+            result: Some(ActionResult::completed()),
+            ..Default::default()
+        })
+        .unwrap();
+    cx.run_until_parked();
+    let (scan, _reply) = app.requests.try_recv().unwrap();
+    assert_eq!(scan.location, Some(filesystem::location(nested.as_ref())));
+    assert!(app.requests.is_empty());
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        let view = app.view.read(cx);
+        assert_eq!(view.path(), PathBuf::from(LOCAL));
+        assert_eq!(view.address.read(cx).value().as_ref(), "editing");
+        w.press("escape", cx);
+        w.render_frame(cx);
+        let blank = w.find("entry-area").bounds().center();
+        w.dispatch_event(enter(blank), cx);
+        w.render_frame(cx);
+        w.dispatch_event(submit(blank), cx);
+        let (Transfer::Drop(copy), finish) = app.transfers.try_recv().unwrap() else {
+            panic!()
+        };
+        assert_eq!(
+            copy.destination,
+            Some(crate::platform::encode(LOCAL.as_ref()))
+        );
+        assert!(app.commands.is_empty() && app.copied.borrow().is_empty());
+        finish
+            .try_send(drift_core::v1::TransferResult {
+                result: Some(ActionResult::cancelled()),
+                ..Default::default()
+            })
+            .unwrap();
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let (scan, _reply) = app.requests.try_recv().unwrap();
+    assert_eq!(scan.location, Some(filesystem::location(LOCAL.as_ref())));
+    assert!(app.requests.is_empty());
+}

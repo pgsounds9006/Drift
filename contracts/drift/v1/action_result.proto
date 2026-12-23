@@ -1,0 +1,41 @@
+syntax = "proto3";
+package drift.v1;
+
+import "drift/v1/empty.proto";
+
+// Expected failures of host actions. Display text belongs to the caller.
+enum ActionError {
+  ACTION_ERROR_UNSPECIFIED = 0;
+  ACTION_ERROR_INVALID_INPUT = 1;
+  ACTION_ERROR_NOT_FOUND = 2;
+  ACTION_ERROR_ACCESS_DENIED = 3;
+  ACTION_ERROR_NO_ASSOCIATION = 4;
+  ACTION_ERROR_UNAVAILABLE = 5;
+  ACTION_ERROR_EXPIRED_CHOICE = 6;
+  ACTION_ERROR_DISABLED = 7;
+  ACTION_ERROR_NO_SUBMENU = 8;
+  ACTION_ERROR_INVALID_DATA = 9;
+  ACTION_ERROR_IO = 10;
+  ACTION_ERROR_INTERRUPTED = 11;
+  ACTION_ERROR_FAILED = 12;
+  // The source identity, saved list or clipboard changed, or a destination exists.
+  // Never substitute the newer data or retry the operation automatically.
+  ACTION_ERROR_CONFLICT = 13;
+  // A batch changed some items but did not complete. Re-read affected folders.
+  ACTION_ERROR_PARTIAL = 14;
+  // The user skipped items without a confirmed change.
+  ACTION_ERROR_SKIPPED = 15;
+  ACTION_ERROR_TRASH_UNAVAILABLE = 16;
+}
+
+// Terminal result of opening, invoking, copying or saving. Missing outcome
+// does not confirm success. Never retry an interrupted action automatically.
+message ActionResult {
+  reserved 1;
+  reserved "error";
+  oneof outcome {
+    Empty completed = 2;
+    Empty cancelled = 3;
+    ActionError failed = 4;
+  }
+}

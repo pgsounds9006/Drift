@@ -1,6 +1,8 @@
 syntax = "proto3";
 package drift.v1;
 
+import "drift/v1/empty.proto";
+
 // Candidate in an ordered collection, measured BEFORE removing the source.
 // Indices count visible, reorderable entries. No pointer or layout is needed.
 message Placement {
@@ -12,13 +14,14 @@ message Placement {
 // A preview never edits the collection. The final index accounts for removal.
 // No target, invalid input and an unchanged position must not open a new slot.
 message PlacementPreview {
-  enum Effect {
-    OUTSIDE = 0;
-    INSERT = 1;
-    MOVE = 2;
-    UNCHANGED = 3;
-    INVALID = 4;
+  reserved 1, 2;
+  reserved "effect", "final_index";
+
+  oneof outcome {
+    Empty outside = 3;
+    uint64 insert_at = 4;
+    uint64 move_to = 5;
+    uint64 unchanged_at = 6;
+    Empty invalid = 7;
   }
-  Effect effect = 1;
-  optional uint64 final_index = 2;
 }

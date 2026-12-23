@@ -121,7 +121,7 @@ jobs:
           & "$env:BIN/drift-update.exe" config $stage
           if ((Get-Content "$stage/config.toml" -Raw).Trim() -cne '[general]') { throw 'Unexpected update source.' }
           & "$env:RUNNER_TEMP/inno/tools/ISCC.exe" /Q "/DVersion=$version" "/DStage=$stage" "/DBin=$env:BIN" packaging/windows/Drift.iss
-          & "$env:BIN/drift-update.exe" prepare $stage $version
+          & "$env:BIN/drift-update.exe" prepare $stage $version crates/drift-update/resources/release-notes.toml
 
       - name: Prepare standalone MCP server
         if: inputs.version != '' && inputs.product == 'MCP'
@@ -191,7 +191,11 @@ jobs:
               $assets = @("$env:STAGE/drift-mcp.exe", "$env:STAGE/drift-mcp.exe.sig", "$env:STAGE/LICENSE")
               $latest = '--latest=false'
           }
-          $notes = @('SHA-256')
+          $notes = @()
+          if ($env:PRODUCT -ceq 'Drift') {
+              $notes += Get-Content -LiteralPath "$env:STAGE/notes.md" -Encoding utf8
+          }
+          $notes += 'SHA-256'
           foreach ($file in $assets) { $notes += "$((Get-FileHash $file).Hash)  $(Split-Path $file -Leaf)" }
-          $notes | Set-Content "$env:STAGE/checksums.txt" -Encoding ascii
-          gh release create $env:TAG @assets --repo $env:GITHUB_REPOSITORY --target $env:GITHUB_SHA $latest --title "$env:PRODUCT $env:VERSION" --notes-file "$env:STAGE/checksums.txt"
+          $notes | Set-Content "$env:STAGE/release.md" -Encoding utf8
+          gh release create $env:TAG @assets --repo $env:GITHUB_REPOSITORY --target $env:GITHUB_SHA $latest --title "$env:PRODUCT $env:VERSION" --notes-file "$env:STAGE/release.md"

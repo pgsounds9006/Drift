@@ -1,0 +1,81 @@
+syntax = "proto3";
+package drift.v1;
+
+import "drift/v1/directory.proto";
+import "drift/v1/path.proto";
+import "drift/v1/selection.proto";
+import "drift/v1/folder_size.proto";
+
+// Only these projections can be written on close. The window placement and
+// the set of tabs are separate files and may be restored independently.
+// tabs.pb never reuses a live request, snapshot or session identifier.
+message SavedTabs {
+  reserved 1; // Pre-session saved tabs.
+  uint32 active_position = 2; // Zero-based display position.
+  uint32 tabs_width = 3; // Logical pixels before app scaling. Zero inherits defaults.
+  uint32 tree_width = 4;
+  repeated ExpandedBranch expanded = 5;
+  repeated SavedTab tabs = 6; // Creation order, independently of drag order.
+}
+
+// Identify a branch by its root and each expanded child. The same path can
+// appear under both a drive and a shortcut.
+message ExpandedBranch {
+  PathValue root = 1;
+  repeated PathValue descendants = 2;
+}
+
+message WindowPlacement {
+  sint32 x = 1;
+  sint32 y = 2;
+  uint32 width = 3;
+  uint32 height = 4;
+  bool maximized = 5;
+}
+
+message SavedTab {
+  uint32 position = 1; // A permutation of 0..tabs.length.
+  reserved 2, 3, 5 to 9;
+  optional uint32 return_index = 4; // Return target in creation order, if still open.
+  oneof content {
+    SavedNavigation navigation = 10;
+    SavedSearch search = 11;
+    SavedRecent recent = 12;
+    LegacySavedAnalysis legacy_analysis = 13; // Read only.
+    SavedAnalysis analysis = 14;
+  }
+}
+
+message SavedNavigation {
+  Location location = 1;
+  repeated Location back = 2; // Oldest first, excludes location.
+  repeated Location forward = 3; // Nearest first.
+  // Only the current folder keeps a viewport. Bookmark ordinals are internal
+  // references only. Restore exclusively by verified folder and entry keys.
+  SelectionBookmark bookmark = 4;
+  uint32 top_row = 5;
+}
+
+message SavedSearch {
+  Location origin = 1; // Optional New Tab hint, retained after the caller closes.
+  string query = 2; // An empty search is a valid search session.
+}
+
+message SavedRecent {
+  Location origin = 1; // Optional New Tab hint. The history filter is transient.
+}
+
+// Restore only the operation and its ordered targets. Never persist a
+// request, a per-window tab URI, entry identity evidence or the analysis tree.
+message SavedAnalysis {
+  repeated PathValue folders = 1;
+}
+
+// Historical tabs.pb field 13. No live analysis can resolve archive IDs.
+message LegacySavedAnalysis {
+  oneof input {
+    AnalysisTargets targets = 1;
+    uint64 result_id = 2;
+    Empty catalog = 3;
+  }
+}

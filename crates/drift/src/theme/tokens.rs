@@ -9,7 +9,6 @@ pub(crate) const BODY_LINE: Pixels = px(18.);
 pub(crate) const SECONDARY_SIZE: Pixels = px(11.);
 pub(crate) const SECONDARY_LINE: Pixels = px(16.);
 
-pub(crate) const FOOTER_BUTTON_HEIGHT: Pixels = px(36.);
 pub(crate) const ROW_HEIGHT: Pixels = px(26.);
 pub(crate) const TWO_LINE_HEIGHT: Pixels = px(38.);
 pub(crate) const ROW_GAP: Pixels = px(1.);
@@ -26,7 +25,7 @@ pub(crate) const GROUP_GAP: Pixels = px(8.);
 pub(crate) const SECTION_GAP: Pixels = px(12.);
 
 pub(crate) fn tab_footer_height() -> Pixels {
-    FOOTER_BUTTON_HEIGHT + PANE_INSET * 2.
+    TWO_LINE_HEIGHT + PANE_INSET * 2.
 }
 
 // Reserve a pixel on each side even at the narrowest gauge setting.

@@ -1,0 +1,330 @@
+//! Local collection uses the same directory pages as the listing. A directory
+//! must still be the object we observed in its parent before we descend.
+use super::{Format, Record, id, read, records, valid};
+use crate::{filesystem, platform};
+use drift_core::v1::{DirectoryError, EntryIdentity, IndexedEntry, ItemKind};
+use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+use std::{
+    collections::HashSet,
+    fs::{self, OpenOptions},
+    io,
+    os::windows::fs::{MetadataExt, OpenOptionsExt},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+};
+use windows::Win32::{
+    Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY,
+        FILE_READ_ATTRIBUTES,
+    },
+    System::SystemServices::{IO_REPARSE_TAG_MOUNT_POINT, IO_REPARSE_TAG_SYMLINK},
+};
+use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+
+fn unsafe_to_enter(bits: u32) -> bool {
+    bits & (platform::cloud::RECALL | FILE_ATTRIBUTE_REPARSE_POINT) != 0
+}
+
+pub(crate) fn check_root(path: &Path) -> Result<(), DirectoryError> {
+    if !platform::drives::local(path) {
+        return Err(DirectoryError::UnsupportedLocation);
+    }
+    check_directory(path)
+}
+
+pub(crate) fn check_target(
+    path: &Path,
+    target: &drift_core::v1::ItemTarget,
+) -> Result<(), DirectoryError> {
+    if !path.is_absolute() || platform::server(path).is_some() {
+        return Err(DirectoryError::UnsupportedLocation);
+    }
+    check_directory(path)?;
+    if let Some(expected) = &target.expected_identity {
+        match super::Verification::default().check(path, expected) {
+            Ok(true) => {}
+            Err(drift_core::v1::ActionError::AccessDenied) => {
+                return Err(DirectoryError::AccessDenied);
+            }
+            _ => return Err(DirectoryError::NotFound),
+        }
+    }
+    Ok(())
+}
+
+fn check_directory(path: &Path) -> Result<(), DirectoryError> {
+    // Check components from the drive down before registering a recursive watch.
+    let mut current = PathBuf::new();
+    for part in path.components() {
+        current.push(part);
+        if !current.is_absolute() {
+            continue;
+        }
+        let info = fs::symlink_metadata(&current).map_err(filesystem::classify)?;
+        if !info.is_dir() || unsafe_to_enter(info.file_attributes()) {
+            return Err(DirectoryError::UnsupportedLocation);
+        }
+    }
+    Ok(())
+}
+
+fn token(volume: u64, key: &[u8; 16], created: u64) -> Vec<u8> {
+    let mut object = Vec::with_capacity(32);
+    object.extend_from_slice(&volume.to_le_bytes());
+    object.extend_from_slice(key);
+    object.extend_from_slice(&created.to_le_bytes());
+    object
+}
+
+// Different directory entries for one object can carry different cached sizes.
+// Open only a conflicting link, without following it or reading file contents.
+pub(crate) fn file_metadata(path: &Path, expected: &[u8]) -> Option<(u64, i64)> {
+    let file = super::open(path, false).ok()?;
+    let info = file.metadata().ok()?;
+    if !info.is_file() || unsafe_to_enter(info.file_attributes()) {
+        return None;
+    }
+    let key = id(&file, Format::Extended)?;
+    if token(key.volume, &key.value, info.creation_time()) != expected {
+        return None;
+    }
+    let modified = (info.last_write_time() / 10_000) as i64 - 11_644_473_600_000;
+    Some((info.len(), modified))
+}
+
+fn flags(row: &Record) -> (bool, bool) {
+    let link = row.attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        && matches!(row.tag, IO_REPARSE_TAG_MOUNT_POINT | IO_REPARSE_TAG_SYMLINK);
+    (link, !link && unsafe_to_enter(row.attrs))
+}
+
+fn entry(parent: &super::FileKey, row: Record) -> IndexedEntry {
+    let attributes = platform::entry_attributes(row.attrs);
+    let (link, skip) = flags(&row);
+    IndexedEntry {
+        name: Some(platform::encode(&row.name)),
+        object_id: if valid(&row.key) {
+            token(parent.volume, &row.key, row.created)
+        } else {
+            vec![]
+        },
+        kind: if attributes.directory {
+            ItemKind::Folder
+        } else {
+            ItemKind::File
+        }
+        .into(),
+        logical_bytes: row.size.filter(|_| !link && !skip),
+        modified_unix_ms: row.modified,
+        hidden: attributes.hidden,
+        system_managed: attributes.system_managed,
+        may_be_placeholder: skip,
+        link,
+        ..Default::default()
+    }
+}
+
+pub(crate) fn analysis_parallelism(path: &Path) -> usize {
+    if platform::drives::local(path) { 6 } else { 2 }
+}
+
+pub(crate) fn folder_identity(path: &Path) -> Option<EntryIdentity> {
+    let parent = super::parent_id(path.parent()?)?;
+    let file = super::open(path, false).ok()?;
+    super::file_identity(
+        &file,
+        &parent,
+        file.metadata().ok()?.creation_time(),
+        path.file_name()?,
+    )
+}
+
+pub(crate) enum SizeEntry {
+    Folder {
+        name: std::ffi::OsString,
+        object: Vec<u8>,
+        identity: EntryIdentity,
+    },
+    File(Option<u64>),
+    Unavailable,
+    Link,
+}
+
+fn size_entry(parent: &super::FileKey, row: Record) -> SizeEntry {
+    match flags(&row) {
+        (true, _) => SizeEntry::Link,
+        (_, true) => SizeEntry::Unavailable,
+        _ if platform::entry_attributes(row.attrs).directory => {
+            let Some(identity) = super::evidence(parent, &row.key, row.created, &row.name) else {
+                return SizeEntry::Unavailable;
+            };
+            SizeEntry::Folder {
+                name: row.name,
+                object: token(parent.volume, &row.key, row.created),
+                identity,
+            }
+        }
+        _ => SizeEntry::File(row.size),
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Reader {
+    buffer: Vec<u8>,
+    root: Option<Vec<u8>>,
+    #[cfg(test)]
+    pub reads: usize,
+}
+
+impl Reader {
+    pub fn same_root(&self, path: &Path) -> bool {
+        let Ok(file) = super::open(path, false) else {
+            return false;
+        };
+        let Ok(info) = file.metadata() else {
+            return false;
+        };
+        let Some(key) = id(&file, Format::Extended) else {
+            return false;
+        };
+        info.is_dir()
+            && !unsafe_to_enter(info.file_attributes())
+            && self
+                .root
+                .as_ref()
+                .is_some_and(|old| *old == token(key.volume, &key.value, info.creation_time()))
+    }
+
+    pub fn directory(
+        &mut self,
+        path: &Path,
+        expected: Option<&[u8]>,
+    ) -> io::Result<(i64, impl Iterator<Item = io::Result<IndexedEntry>> + '_)> {
+        let (file, parent, first, modified) = self.open_directory(path, expected)?;
+        Ok((
+            modified,
+            records(file, parent, &mut self.buffer, first, true, || false, entry),
+        ))
+    }
+
+    pub fn sizes<'a>(
+        &'a mut self,
+        path: &Path,
+        expected: Option<&[u8]>,
+        cancelled: impl Fn() -> bool + 'a,
+    ) -> io::Result<impl Iterator<Item = io::Result<SizeEntry>> + 'a> {
+        let (file, parent, first, _) = self.open_directory(path, expected)?;
+        Ok(records(
+            file,
+            parent,
+            &mut self.buffer,
+            first,
+            false,
+            cancelled,
+            size_entry,
+        ))
+    }
+
+    fn open_directory(
+        &mut self,
+        path: &Path,
+        expected: Option<&[u8]>,
+    ) -> io::Result<(fs::File, super::FileKey, Option<usize>, i64)> {
+        #[cfg(test)]
+        {
+            self.reads += 1;
+        }
+        let file = OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES.0 | FILE_LIST_DIRECTORY.0)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0)
+            .open(path)?;
+        let meta = file.metadata()?;
+        if !meta.is_dir() || unsafe_to_enter(meta.file_attributes()) {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        let parent = id(&file, Format::Extended).ok_or(io::ErrorKind::Unsupported)?;
+        let found = token(parent.volume, &parent.value, meta.creation_time());
+        if let Some(expected) = expected.or(self.root.as_deref()) {
+            if found != expected {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+        } else {
+            self.root = Some(found);
+        }
+        self.buffer.resize(64 * 1024, 0);
+        let first = read(&file, parent.format, &mut self.buffer)?;
+        let modified = (meta.last_write_time() / 10_000) as i64 - 11_644_473_600_000;
+        Ok((file, parent, first, modified))
+    }
+}
+
+// Keep only affected parents. No timer, metadata reads or index mutations on
+// the callback thread. An overflow or a stopped watcher invalidates this scope.
+type Parents = Option<HashSet<PathBuf>>;
+pub(crate) struct Changes {
+    _watch: RecommendedWatcher,
+    parents: Arc<Mutex<Parents>>,
+}
+
+impl Changes {
+    pub fn start(root: &Path, excluded: &HashSet<Vec<u8>>) -> Result<Self, DirectoryError> {
+        let parents = Arc::new(Mutex::new(Some(HashSet::new())));
+        let output = Arc::clone(&parents);
+        let base = root.to_owned();
+        let excluded = excluded.clone();
+        let mut watch = notify::recommended_watcher(move |event: notify::Result<Event>| {
+            let mut pending = output.lock().unwrap();
+            let Some(paths) = pending.as_mut() else {
+                return;
+            };
+            let Ok(event) = event else {
+                *pending = None;
+                return;
+            };
+            if event.need_rescan() || event.paths.is_empty() {
+                *pending = None;
+                return;
+            }
+            if matches!(event.kind, EventKind::Access(_)) {
+                return;
+            }
+            for path in event.paths {
+                if !excluded.is_empty() {
+                    let key = platform::path_key(&path);
+                    if excluded.iter().any(|prefix| key.starts_with(prefix)) {
+                        continue;
+                    }
+                }
+                let Some(parent) = path.parent().filter(|p| p.starts_with(&base)) else {
+                    *pending = None;
+                    return;
+                };
+                paths.insert(parent.to_owned());
+                if paths.len() > 4096 {
+                    *pending = None;
+                    return;
+                }
+            }
+        })
+        .map_err(|_| DirectoryError::Io)?;
+        watch
+            .watch(root, RecursiveMode::Recursive)
+            .map_err(|_| DirectoryError::Io)?;
+        Ok(Self {
+            _watch: watch,
+            parents,
+        })
+    }
+
+    pub fn pending(&self) -> Option<bool> {
+        self.parents
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|set| !set.is_empty())
+    }
+
+    pub fn take(&self) -> Parents {
+        self.parents.lock().unwrap().as_mut().map(std::mem::take)
+    }
+}

@@ -1,5 +1,7 @@
 //! Read names, attributes and IDs together. No per-entry opens on a scan.
 //! If the provider has no ID-bearing directory query, keep the ordinary scan.
+pub(crate) mod index;
+
 use drift_core::v1::{ActionError, DirectoryEntry, EntryIdentity};
 use std::{
     ffi::{OsStr, OsString},
@@ -12,10 +14,10 @@ use std::{
 use windows::Win32::{
     Foundation::{ERROR_NO_MORE_FILES, HANDLE},
     Storage::FileSystem::{
-        BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN,
-        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_BOTH_DIR_INFO,
-        FILE_ID_EXTD_DIR_INFO, FILE_ID_INFO, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES,
-        FileIdBothDirectoryInfo, FileIdExtdDirectoryInfo, FileIdInfo, GetFileInformationByHandle,
+        BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_BOTH_DIR_INFO, FILE_ID_EXTD_DIR_INFO, FILE_ID_INFO,
+        FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FileIdBothDirectoryInfo,
+        FileIdExtdDirectoryInfo, FileIdInfo, GetFileInformationByHandle,
         GetFileInformationByHandleEx,
     },
 };
@@ -82,6 +84,25 @@ fn id(file: &File, format: Format) -> Option<FileKey> {
 
 fn valid(key: &[u8; 16]) -> bool {
     *key != [0; 16] && key[..8] != [0xff; 8]
+}
+
+// The same file can be recycled again, and a recycled name can be reused.
+// Match both the file and this particular name in the bin.
+pub(super) fn trash_id(path: &Path) -> Option<Vec<u8>> {
+    let file = open(path, false).ok()?;
+    let key = id(&file, Format::Extended).or_else(|| id(&file, Format::Both))?;
+    let mut token = key.volume.to_le_bytes().to_vec();
+    token.extend_from_slice(&key.value);
+    token.extend_from_slice(path.as_os_str().as_encoded_bytes());
+    Some(token)
+}
+
+// Filter shell results without opening every unrelated item. This suffix
+// is only for comparison. A restore must verify the entire token again.
+pub(super) fn trash_location(token: &[u8]) -> Option<&[u8]> {
+    token
+        .get(size_of::<u64>() + size_of::<[u8; 16]>()..)
+        .filter(|name| !name.is_empty())
 }
 
 fn evidence(
@@ -188,26 +209,80 @@ pub(super) fn changed(path: &Path, parent: Option<&FileKey>) -> io::Result<Direc
     Ok(row)
 }
 
-pub(crate) fn entries(
+pub(crate) fn entries<F: Fn() -> bool>(
     path: &Path,
-) -> Option<impl Iterator<Item = io::Result<DirectoryEntry>> + use<>> {
+    cancelled: F,
+) -> Option<impl Iterator<Item = io::Result<DirectoryEntry>> + use<F>> {
     // Some network providers support the 64-bit query only. Restart on a
     // fresh handle if the initial query is rejected, never mid-enumeration.
     let mut data = vec![0u8; 64 * 1024];
-    let (file, parent, mut offset) =
+    let (file, parent, offset) =
         [Format::Extended, Format::Both]
             .into_iter()
             .find_map(|format| {
+                // Any one of these calls can stall on a share. Don't start
+                // a second call or reopen the path after the tab has left.
+                if cancelled() {
+                    return None;
+                }
                 let file = open(path, true).ok()?;
+                if cancelled() {
+                    return None;
+                }
                 let parent = id(&file, format)?;
+                if cancelled() {
+                    return None;
+                }
                 let first = read(&file, format, &mut data).ok()?;
                 Some((file, parent, first))
             })?;
-    Some(std::iter::from_fn(move || {
+    Some(records(
+        file,
+        parent,
+        data,
+        offset,
+        true,
+        cancelled,
+        |parent, row| DirectoryEntry {
+            name: Some(super::encode(&row.name)),
+            identity: evidence(parent, &row.key, row.created, &row.name),
+            modified_unix_ms: row.modified,
+            size_bytes: row.size,
+            ..super::entry_attributes(row.attrs)
+        },
+    ))
+}
+
+// Decode once and build just the consumer's representation. Listing identity
+// includes the name, while the index needs the underlying object.
+struct Record {
+    name: OsString,
+    key: [u8; 16],
+    created: u64,
+    attrs: u32,
+    tag: u32,
+    modified: Option<i64>,
+    size: Option<u64>,
+}
+
+fn records<T>(
+    file: File,
+    parent: FileKey,
+    mut data: impl AsMut<[u8]>,
+    mut offset: Option<usize>,
+    file_names: bool,
+    cancelled: impl Fn() -> bool,
+    convert: impl Fn(&FileKey, Record) -> T,
+) -> impl Iterator<Item = io::Result<T>> {
+    std::iter::from_fn(move || {
+        let data = data.as_mut();
         loop {
             let start = offset.take()?;
             if start == data.len() {
-                match read(&file, parent.format, &mut data) {
+                if cancelled() {
+                    return None;
+                }
+                match read(&file, parent.format, data) {
                     Ok(next) => {
                         offset = next;
                         continue;
@@ -215,18 +290,17 @@ pub(crate) fn entries(
                     Err(error) => return Some(Err(error)),
                 }
             }
-            let Some((mut record, name, next)) = parse(&data, start, &parent) else {
+            let Some((record, next)) = parse(data, start, &parent, file_names) else {
                 return Some(Err(io::ErrorKind::InvalidData.into()));
             };
             offset = Some(next);
-            if name == "." || name == ".." {
+            if record.name == "." || record.name == ".." {
                 continue;
             }
 
-            record.name = Some(super::encode(&name));
-            return Some(Ok(record));
+            return Some(Ok(convert(&parent, record)));
         }
-    }))
+    })
 }
 
 fn read(file: &File, format: Format, data: &mut [u8]) -> io::Result<Option<usize>> {
@@ -251,7 +325,7 @@ fn read(file: &File, format: Format, data: &mut [u8]) -> io::Result<Option<usize
 
 // Both variable-size records have the same prefix through FileNameLength.
 // Decode bounded slices so a short or misaligned response cannot escape the page.
-fn parse(data: &[u8], start: usize, parent: &FileKey) -> Option<(DirectoryEntry, OsString, usize)> {
+fn parse(data: &[u8], start: usize, parent: &FileKey, file_names: bool) -> Option<(Record, usize)> {
     type Extended = FILE_ID_EXTD_DIR_INFO;
     type Both = FILE_ID_BOTH_DIR_INFO;
     const {
@@ -288,37 +362,89 @@ fn parse(data: &[u8], start: usize, parent: &FileKey) -> Option<(DirectoryEntry,
     let mut key = [0; 16];
     key[..width].copy_from_slice(bytes.get(id_pos..id_pos + width)?);
     let raw = bytes.get(name_pos..end)?.get(..len)?;
-    let units: Vec<_> = raw
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|&c| u16::from_le_bytes(c))
-        .collect();
-    let name = OsString::from_wide(&units);
     let attrs = read32(offset_of!(Extended, FileAttributes))?;
-    let directory = attrs & FILE_ATTRIBUTE_DIRECTORY.0 != 0;
+    let name = if file_names || attrs & FILE_ATTRIBUTE_DIRECTORY.0 != 0 {
+        let units: Vec<_> = raw
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_le_bytes(c))
+            .collect();
+        OsString::from_wide(&units)
+    } else {
+        OsString::new()
+    };
     let modified = read64(offset_of!(Extended, LastWriteTime))? / 10_000 - 11_644_473_600_000;
     let created = read64(offset_of!(Extended, CreationTime))? as u64;
-    let row = DirectoryEntry {
-        identity: evidence(parent, &key, created, &name),
-        directory,
-        hidden: attrs & FILE_ATTRIBUTE_HIDDEN.0 != 0,
-        may_be_placeholder: super::cloud::needs_check(attrs),
-        modified_unix_ms: (modified >= 0).then_some(modified),
-        size_bytes: if directory {
+    let row = Record {
+        name,
+        key,
+        created,
+        attrs,
+        tag: match parent.format {
+            Format::Extended
+                if attrs
+                    & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
+                    != 0 =>
+            {
+                read32(offset_of!(Extended, ReparsePointTag))?
+            }
+            _ => 0,
+        },
+        modified: (modified >= 0).then_some(modified),
+        size: if attrs & FILE_ATTRIBUTE_DIRECTORY.0 != 0 {
             None
         } else {
             read64(offset_of!(Extended, EndOfFile))?.try_into().ok()
         },
-        ..Default::default()
     };
-    Some((row, name, start + end))
+    Some((row, start + end))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn directory_and_event_visibility_use_attributes_not_file_names() {
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_HIDDEN as HIDDEN, FILE_ATTRIBUTE_SYSTEM as SYSTEM,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let cases = [
+            ("desktop.ini", 0, true),
+            ("hidden.txt", HIDDEN, true),
+            ("system.txt", SYSTEM, true),
+            ("metadata.dat", HIDDEN | SYSTEM, false),
+        ];
+        for (name, attributes, _) in cases {
+            OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .attributes(attributes)
+                .open(dir.path().join(name))
+                .unwrap();
+        }
+        let entries = entries(dir.path(), || false)
+            .expect("ID enumeration")
+            .collect::<io::Result<Vec<_>>>()
+            .unwrap();
+        for (name, _, visible) in cases {
+            let event = changed(&dir.path().join(name), None).unwrap();
+            let scan = entries
+                .iter()
+                .find(|entry| entry.name == event.name)
+                .unwrap();
+            assert_eq!(scan.visible_in_folder(), visible, "{name}");
+            assert_eq!(event.visible_in_folder(), visible, "{name}");
+            assert_eq!(
+                (scan.hidden, scan.system_managed),
+                (event.hidden, event.system_managed)
+            );
+        }
+    }
 
     #[test]
     fn directory_and_event_keys_agree_and_distinguish_links_and_replacements() {
@@ -328,7 +454,7 @@ mod tests {
         fs::write(&file, "first").unwrap();
         fs::hard_link(&file, dir.join("link")).unwrap();
         let list = || {
-            entries(dir)
+            entries(dir, || false)
                 .expect("ID enumeration")
                 .collect::<io::Result<Vec<_>>>()
                 .unwrap()

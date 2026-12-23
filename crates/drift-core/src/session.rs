@@ -1,12 +1,27 @@
-use std::collections::BTreeSet;
+mod saved;
 
+use crate::analysis::valid_targets;
 use crate::directory;
 use crate::v1::{
-    Effect, Empty, Event, Location, MoveTab, Outcome, Placement, SavedTabs, SessionState, Tab,
-    effect::Command, event::Action, placement_preview, tab::Load,
+    AnalysisSession, Effect, Empty, Event, ItemKind, Location, MoveTab, NavigationSession, Outcome,
+    Placement, RecentSession, SearchError, SearchSession, SessionState, SnapshotRef, Tab,
+    effect::Command, event::Action, navigation_session::Load, placement_preview,
+    search_session::Load as SearchLoad, tab::Content,
 };
+use std::collections::BTreeSet;
 
 type Effects = Result<Vec<Effect>, Outcome>;
+
+impl Action {
+    /// The active tab in the applied transition identifies the opened session.
+    /// It may be an existing tab, and its first read need not have started.
+    pub fn is_open_request(&self) -> bool {
+        matches!(
+            self,
+            Self::OpenTab(_) | Self::OpenSearch(_) | Self::OpenRecent(_) | Self::OpenAnalysis(_)
+        )
+    }
+}
 
 impl From<Command> for Effect {
     fn from(command: Command) -> Self {
@@ -17,55 +32,97 @@ impl From<Command> for Effect {
 }
 
 impl Tab {
-    pub fn is_virtual(&self) -> bool {
-        matches!(self.load, Some(Load::Search(_) | Load::Recent(_)))
+    pub fn analysis(&self) -> Option<&AnalysisSession> {
+        match self.content.as_ref()? {
+            Content::Analysis(analysis) => Some(analysis),
+            _ => None,
+        }
+    }
+
+    pub fn navigation(&self) -> Option<&NavigationSession> {
+        match self.content.as_ref()? {
+            Content::Navigation(nav) => Some(nav),
+            _ => None,
+        }
+    }
+
+    pub fn navigation_mut(&mut self) -> Option<&mut NavigationSession> {
+        match self.content.as_mut()? {
+            Content::Navigation(nav) => Some(nav),
+            _ => None,
+        }
+    }
+
+    pub fn search(&self) -> Option<&SearchSession> {
+        match self.content.as_ref()? {
+            Content::Search(search) => Some(search),
+            _ => None,
+        }
+    }
+
+    pub fn recent(&self) -> Option<&RecentSession> {
+        match self.content.as_ref()? {
+            Content::Recent(recent) => Some(recent),
+            _ => None,
+        }
+    }
+
+    pub fn is_trash(&self) -> bool {
+        self.location().is_some_and(Location::is_trash)
     }
 
     pub fn location(&self) -> Option<&Location> {
-        self.history.get(self.cursor as usize)
+        self.navigation()?.location()
+    }
+
+    /// Optional hint for opening a new tab. Never a file command target.
+    pub fn new_tab_location(&self) -> Option<&Location> {
+        match self.content.as_ref()? {
+            Content::Navigation(nav) => nav.location(),
+            Content::Search(s) => s.origin.as_ref(),
+            Content::Recent(r) => r.origin.as_ref(),
+            Content::Analysis(_) => None,
+        }
+    }
+
+    pub fn directory_load(&self) -> Option<Load> {
+        self.navigation()?.load
+    }
+
+    pub fn snapshot(&self) -> Option<SnapshotRef> {
+        self.navigation()?.snapshot
     }
 }
 
-impl SavedTabs {
-    /// Rebuild links in creation order before applying the visual permutation.
-    pub fn resume(&self) -> Option<SessionState> {
-        let mut tabs = vec![Tab::default(); self.tabs.len()];
-        let mut recent = false;
-        // Reserve 1 for a search whose original tab has already been closed.
-        for (index, entry) in self.tabs.iter().enumerate() {
-            let slot = tabs.get_mut(entry.position as usize)?;
-            let location = entry.location.as_ref()?;
-            if slot.id != 0 || !location.valid() {
-                return None;
-            }
-            let load = if entry.recent {
-                if recent
-                    || entry.search_query.is_some()
-                    || entry
-                        .return_index
-                        .is_some_and(|i| i as usize >= self.tabs.len() || i as usize == index)
-                {
-                    return None;
-                }
-                recent = true;
-                Load::Recent(entry.return_index.map_or(1, |i| u64::from(i) + 2))
-            } else {
-                match (&entry.search_query, entry.return_index) {
-                    (None, None) => Load::Dormant(Empty {}),
-                    (Some(_), None) => Load::Search(1),
-                    (Some(_), Some(i)) if (i as usize) < index => Load::Search(u64::from(i) + 2),
-                    _ => return None,
-                }
-            };
-            slot.id = index as u64 + 2;
-            slot.history.push(location.clone());
-            slot.load = Some(load);
+impl NavigationSession {
+    pub fn location(&self) -> Option<&Location> {
+        self.history.get(self.cursor as usize)
+    }
+
+    pub fn dormant(location: Location) -> Self {
+        Self {
+            history: vec![location],
+            load: Some(Load::Dormant(Empty {})),
+            ..Default::default()
         }
-        Some(SessionState {
-            last_id: self.tabs.len() as u64 + 1,
-            active_tab_id: tabs.get(self.active_position as usize)?.id,
-            tabs,
-        })
+    }
+}
+
+impl SearchSession {
+    fn idle(origin: Option<Location>, query: String) -> Self {
+        Self {
+            origin,
+            query,
+            load: Some(SearchLoad::Idle(Empty {})),
+            ..Default::default()
+        }
+    }
+
+    pub fn error(&self) -> Option<SearchError> {
+        match self.load? {
+            SearchLoad::Failed(code) => SearchError::try_from(code).ok(),
+            _ => None,
+        }
     }
 }
 
@@ -80,7 +137,11 @@ impl SessionState {
     }
 
     pub fn active_tab(&self) -> Option<&Tab> {
-        self.tabs.iter().find(|tab| tab.id == self.active_tab_id)
+        self.tab(self.active_tab_id)
+    }
+
+    pub fn tab(&self, id: u64) -> Option<&Tab> {
+        self.tabs.iter().find(|tab| tab.id == id)
     }
 
     // Check routing invariants before accepting an event from a replay.
@@ -88,45 +149,80 @@ impl SessionState {
         if self.tabs.is_empty() {
             return self.active_tab_id == 0;
         }
-
         let mut recent = false;
         let mut ids = BTreeSet::new();
+        // Check links before adding requests to the same ID namespace. A link
+        // must name a live tab, even if its old slot has since been reused.
+        if !self
+            .tabs
+            .iter()
+            .all(|t| t.id != 0 && t.id <= self.last_id && ids.insert(t.id))
+            || !ids.contains(&self.active_tab_id)
+            || self.tabs.iter().any(|t| {
+                t.return_to
+                    .is_some_and(|id| id == t.id || !ids.contains(&id))
+            })
+        {
+            return false;
+        }
         let mut snapshots = BTreeSet::new();
         let mut register = |id| id != 0 && id <= self.last_id && ids.insert(id);
-        self.active_tab().is_some()
-            && self.tabs.iter().all(|tab| {
-                if !register(tab.id)
-                    || !tab.location().is_some_and(Location::valid)
-                    || tab
+        self.tabs.iter().all(|tab| match &tab.content {
+            Some(Content::Analysis(a)) => {
+                tab.return_to.is_none_or(|id| id < tab.id)
+                    && valid_targets(&a.folders)
+                    && (a.request_id == 0 || register(a.request_id))
+            }
+            Some(Content::Navigation(nav)) => {
+                if tab.return_to.is_some()
+                    || !nav.location().is_some_and(Location::valid)
+                    || nav
                         .snapshot
                         .is_some_and(|s| s.id == 0 || !snapshots.insert(s.id))
                 {
                     return false;
                 }
-                match tab.load {
+                match nav.load {
                     Some(Load::Pending(p)) => {
-                        register(p.request_id) && (p.last_sequence == 0 || tab.snapshot.is_some())
+                        register(p.request_id) && (p.last_sequence == 0 || nav.snapshot.is_some())
                     }
-                    Some(Load::Ready(_)) => tab.snapshot.is_some(),
-                    Some(Load::Dormant(_)) => tab.snapshot.is_none() && tab.history.len() == 1,
-                    Some(Load::Recent(origin)) => {
-                        !std::mem::replace(&mut recent, true)
-                            && origin > 0
-                            && origin <= self.last_id
-                            && origin != tab.id
-                            && tab.snapshot.is_none()
-                            && tab.history.len() == 1
+                    Some(Load::Ready(_)) => nav.snapshot.is_some(),
+                    Some(Load::Dormant(_)) => {
+                        nav.snapshot.is_none() && nav.history.iter().all(Location::valid)
                     }
-                    Some(Load::Search(origin)) => {
-                        origin > 0
-                            && origin < tab.id
-                            && tab.snapshot.is_none()
-                            && tab.history.len() == 1
+                    Some(Load::Failed(code)) => {
+                        nav.snapshot.is_none() && crate::v1::DirectoryError::known(code).is_some()
                     }
-                    Some(Load::Failed(_) | Load::Cancelled(_)) => true,
+                    Some(Load::Cancelled(_)) => nav.snapshot.is_none(),
                     None => false,
                 }
-            })
+            }
+            Some(Content::Recent(r)) => {
+                !std::mem::replace(&mut recent, true)
+                    && r.origin.as_ref().is_none_or(Location::valid)
+                    && (r.query_id == 0 || register(r.query_id))
+            }
+            Some(Content::Search(s)) => {
+                tab.return_to.is_none_or(|id| id < tab.id)
+                    && s.origin.as_ref().is_none_or(Location::valid)
+                    && crate::v1::search_request::Order::try_from(s.order).is_ok()
+                    && match s.load {
+                        Some(SearchLoad::Idle(_)) => {
+                            s.query_id == 0 || s.query.is_empty() && register(s.query_id)
+                        }
+                        Some(SearchLoad::Failed(_)) => {
+                            s.error().is_some_and(|e| e != SearchError::Unspecified)
+                                && !s.query.is_empty()
+                                && register(s.query_id)
+                        }
+                        Some(SearchLoad::Pending(_) | SearchLoad::Ready(_)) => {
+                            !s.query.is_empty() && register(s.query_id)
+                        }
+                        None => false,
+                    }
+            }
+            None => false,
+        })
     }
 }
 
@@ -137,43 +233,145 @@ pub(super) fn apply(state: &mut SessionState, event: Event) -> Effects {
 
     match event.action.ok_or(Outcome::InvalidEvent)? {
         Action::OpenTab(location) => open(state, location),
+        Action::OpenAnalysis(source) => {
+            if !valid_targets(&source.folders) {
+                return Err(Outcome::InvalidEvent);
+            }
+            insert_tab(
+                state,
+                Content::Analysis(AnalysisSession {
+                    folders: source.folders,
+                    request_id: 0,
+                }),
+            )
+        }
+        Action::StartAnalysis(id) => {
+            let next = state.last_id.checked_add(1).ok_or(Outcome::IdExhausted)?;
+            let tab = state
+                .tabs
+                .iter_mut()
+                .find(|t| t.id == id)
+                .ok_or(Outcome::TabNotFound)?;
+            let Some(Content::Analysis(a)) = &mut tab.content else {
+                return Err(Outcome::InvalidEvent);
+            };
+            if a.request_id != 0 {
+                return Err(Outcome::InvalidEvent);
+            }
+            a.request_id = next;
+            state.last_id = next;
+            Ok(Vec::new())
+        }
+        Action::EndAnalysis(end) => {
+            let tab = state
+                .tabs
+                .iter_mut()
+                .find(|t| t.id == end.tab_id)
+                .ok_or(Outcome::Stale)?;
+            let Some(Content::Analysis(a)) = &mut tab.content else {
+                return Err(Outcome::Stale);
+            };
+            if end.request_id == 0 || a.request_id != end.request_id {
+                return Err(Outcome::Stale);
+            }
+            a.request_id = 0;
+            Ok(Vec::new())
+        }
         action @ (Action::OpenSearch(_) | Action::OpenRecent(_)) => {
             let recent = matches!(action, Action::OpenRecent(_));
             let origin = state.active_tab().ok_or(Outcome::TabNotFound)?;
-            if recent
-                && let Some(i) = state
-                    .tabs
-                    .iter()
-                    .position(|tab| matches!(tab.load, Some(Load::Recent(_))))
-            {
-                return activate(state, state.tabs[i].id);
+            if recent && let Some(tab) = state.tabs.iter().find(|t| t.recent().is_some()) {
+                return activate(state, tab.id);
             }
+            let location = origin.new_tab_location().cloned();
+            let content = if recent {
+                Content::Recent(RecentSession {
+                    origin: location,
+                    ..Default::default()
+                })
+            } else {
+                Content::Search(SearchSession::idle(location, String::new()))
+            };
+            insert_tab(state, content)
+        }
+        Action::StartSearch(change) => {
             let id = state.last_id.checked_add(1).ok_or(Outcome::IdExhausted)?;
-            state.tabs.push(Tab {
-                id,
-                history: vec![origin.location().unwrap().clone()],
-                load: Some(if recent {
-                    Load::Recent(origin.id)
-                } else {
-                    Load::Search(origin.id)
-                }),
-                ..Default::default()
+            let tab = state
+                .tabs
+                .iter_mut()
+                .find(|t| t.id == change.tab_id)
+                .ok_or(Outcome::TabNotFound)?;
+            let Some(Content::Search(search)) = &mut tab.content else {
+                return Err(Outcome::InvalidEvent);
+            };
+            crate::v1::search_request::Order::try_from(change.order)
+                .map_err(|_| Outcome::InvalidEvent)?;
+            search.query = change.query;
+            search.order = change.order;
+            search.descending = change.descending;
+            search.query_id = id;
+            search.load = Some(if search.query.is_empty() {
+                SearchLoad::Idle(Empty {})
+            } else {
+                SearchLoad::Pending(Empty {})
             });
             state.last_id = id;
-            state.active_tab_id = id;
+            Ok(Vec::new())
+        }
+        Action::SearchStatus(status) => {
+            let tab = state
+                .tabs
+                .iter_mut()
+                .find(|t| t.id == status.tab_id)
+                .ok_or(Outcome::Stale)?;
+            let Some(Content::Search(search)) = &mut tab.content else {
+                return Err(Outcome::Stale);
+            };
+            if search.query_id != status.query_id
+                || !matches!(
+                    search.load,
+                    Some(SearchLoad::Pending(_) | SearchLoad::Ready(_))
+                )
+            {
+                return Err(Outcome::Stale);
+            }
+            search.load = Some(match status.error {
+                Some(code)
+                    if SearchError::try_from(code).is_ok_and(|e| e != SearchError::Unspecified) =>
+                {
+                    SearchLoad::Failed(code)
+                }
+                Some(_) => return Err(Outcome::InvalidEvent),
+                None if matches!(search.load, Some(SearchLoad::Pending(_))) => {
+                    SearchLoad::Ready(Empty {})
+                }
+                None => return Err(Outcome::Stale),
+            });
+            Ok(Vec::new())
+        }
+        Action::FilterRecent(filter) => {
+            let id = state.last_id.checked_add(1).ok_or(Outcome::IdExhausted)?;
+            let tab = state
+                .tabs
+                .iter_mut()
+                .find(|t| t.id == filter.tab_id)
+                .ok_or(Outcome::TabNotFound)?;
+            let Some(Content::Recent(recent)) = &mut tab.content else {
+                return Err(Outcome::InvalidEvent);
+            };
+            recent.filter = filter.filter;
+            recent.query_id = id;
+            state.last_id = id;
             Ok(Vec::new())
         }
         Action::CloseTab(id) => close(state, id),
         Action::MoveTab(movement) => {
             let placement = state.tab_placement(movement).ok_or(Outcome::TabNotFound)?;
-            let preview = placement.preview();
-            match preview.effect() {
-                placement_preview::Effect::Unchanged => {}
-                placement_preview::Effect::Move => {
-                    let from = placement.source_index.unwrap() as usize;
-                    let to = preview.final_index.unwrap() as usize;
-                    let tab = state.tabs.remove(from);
-                    state.tabs.insert(to, tab);
+            match (placement.source_index, placement.preview().outcome) {
+                (Some(_), Some(placement_preview::Outcome::UnchangedAt(_))) => {}
+                (Some(from), Some(placement_preview::Outcome::MoveTo(to))) => {
+                    let tab = state.tabs.remove(from as usize);
+                    state.tabs.insert(to as usize, tab);
                 }
                 _ => return Err(Outcome::InvalidEvent),
             }
@@ -186,7 +384,7 @@ pub(super) fn apply(state: &mut SessionState, event: Event) -> Effects {
                 .iter_mut()
                 .find(|tab| tab.id == id)
                 .ok_or(Outcome::TabNotFound)?;
-            if tab.is_virtual() {
+            if tab.navigation().is_none() {
                 return Err(Outcome::NoPath);
             }
             let request = state.last_id.checked_add(1).ok_or(Outcome::IdExhausted)?;
@@ -195,9 +393,6 @@ pub(super) fn apply(state: &mut SessionState, event: Event) -> Effects {
         }
         Action::CopyPath(_) => {
             let tab = state.active_tab().ok_or(Outcome::TabNotFound)?;
-            if tab.is_virtual() {
-                return Err(Outcome::NoPath);
-            }
             let path = tab
                 .location()
                 .and_then(Location::path_value)
@@ -222,13 +417,13 @@ fn activate(state: &mut SessionState, id: u64) -> Effects {
         .iter()
         .position(|tab| tab.id == id)
         .ok_or(Outcome::TabNotFound)?;
-    if id != state.active_tab_id && matches!(state.tabs[tab].load, Some(Load::Recent(_))) {
-        // The shared history tab returns to the most recent caller, even
-        // when that caller was created later or the tabs were rearranged.
+    if id != state.active_tab_id && state.tabs[tab].recent().is_some() {
         let origin = state.active_tab().ok_or(Outcome::TabNotFound)?;
-        let location = origin.location().unwrap().clone();
-        state.tabs[tab].load = Some(Load::Recent(origin.id));
-        state.tabs[tab].history[0] = location;
+        let location = origin.new_tab_location().cloned();
+        state.tabs[tab].return_to = Some(origin.id);
+        if let Some(Content::Recent(recent)) = &mut state.tabs[tab].content {
+            recent.origin = location;
+        }
     }
     state.active_tab_id = id;
     Ok(Vec::new())
@@ -238,17 +433,31 @@ fn open(state: &mut SessionState, location: Location) -> Effects {
     if !location.valid() {
         return Err(Outcome::InvalidEvent);
     }
-    let request = state.last_id.checked_add(2).ok_or(Outcome::IdExhausted)?;
+    insert_tab(
+        state,
+        Content::Navigation(NavigationSession::dormant(location)),
+    )
+}
+
+// Reserve all IDs before publishing the tab. Navigation alone starts a
+// directory request and has no return link. Other tabs keep their caller.
+fn insert_tab(state: &mut SessionState, content: Content) -> Effects {
+    let id = state.last_id.checked_add(1).ok_or(Outcome::IdExhausted)?;
     let mut tab = Tab {
-        id: request - 1,
-        history: vec![location],
+        id,
+        content: Some(content),
         ..Tab::default()
     };
-
-    let effects = directory::start(&mut tab, request);
-    state.last_id = request;
-    state.active_tab_id = tab.id;
+    let (last_id, effects) = if tab.navigation().is_some() {
+        let request = id.checked_add(1).ok_or(Outcome::IdExhausted)?;
+        (request, directory::start(&mut tab, request))
+    } else {
+        tab.return_to = state.active_tab().map(|origin| origin.id);
+        (id, Vec::new())
+    };
     state.tabs.push(tab);
+    state.active_tab_id = id;
+    state.last_id = last_id;
     Ok(effects)
 }
 
@@ -263,60 +472,59 @@ fn close(state: &mut SessionState, id: u64) -> Effects {
     }
 
     let removed = state.tabs.remove(index);
+    for tab in &mut state.tabs {
+        if tab.return_to == Some(id) {
+            tab.return_to = None;
+        }
+    }
     if id == state.active_tab_id {
-        state.active_tab_id = match removed.load {
-            Some(Load::Search(origin) | Load::Recent(origin))
-                if state.tabs.iter().any(|t| t.id == origin) =>
-            {
-                origin
-            }
-            _ => state.tabs[index.min(state.tabs.len() - 1)].id,
-        };
+        state.active_tab_id = removed
+            .return_to
+            .unwrap_or_else(|| state.tabs[index.min(state.tabs.len() - 1)].id);
     }
     Ok(directory::cancel(&removed).into_iter().collect())
 }
 
 fn navigate(state: &mut SessionState, action: Action) -> Effects {
-    if state.active_tab().is_some_and(Tab::is_virtual) {
-        return match action {
-            Action::Navigate(location) => open(state, location),
-            Action::Refresh(_) => Ok(Vec::new()),
-            _ => Err(Outcome::NoHistory),
-        };
-    }
     let tab = state
         .tabs
         .iter_mut()
         .find(|tab| tab.id == state.active_tab_id)
         .ok_or(Outcome::TabNotFound)?;
+    let Some(nav) = tab.navigation_mut() else {
+        return match action {
+            Action::Navigate(location) => open(state, location),
+            Action::Refresh(_) => Ok(Vec::new()),
+            _ => Err(Outcome::NoHistory),
+        };
+    };
     let request = state.last_id.checked_add(1).ok_or(Outcome::IdExhausted)?;
-
     match action {
         Action::Navigate(location) => {
             if !location.valid() {
                 return Err(Outcome::InvalidEvent);
             }
-            if tab.location() != Some(&location) {
-                let next = tab.cursor.checked_add(1).ok_or(Outcome::IdExhausted)?;
-                tab.history.truncate(next as usize);
-                tab.history.push(location);
-                tab.cursor = next;
-                tab.snapshot = None;
+            if nav.location() != Some(&location) {
+                let next = nav.cursor.checked_add(1).ok_or(Outcome::IdExhausted)?;
+                nav.history.truncate(next as usize);
+                nav.history.push(location);
+                nav.cursor = next;
+                nav.snapshot = None;
             }
         }
         Action::Back(_) | Action::Forward(_) => {
             let next = if matches!(action, Action::Back(_)) {
-                tab.cursor.checked_sub(1)
+                nav.cursor.checked_sub(1)
             } else {
-                tab.cursor.checked_add(1)
+                nav.cursor.checked_add(1)
             }
             .ok_or(Outcome::NoHistory)?;
-            let target = tab.history.get(next as usize).ok_or(Outcome::NoHistory)?;
+            let target = nav.history.get(next as usize).ok_or(Outcome::NoHistory)?;
             if !target.valid() {
                 return Err(Outcome::InvalidState);
             }
-            tab.cursor = next;
-            tab.snapshot = None;
+            nav.cursor = next;
+            nav.snapshot = None;
         }
         Action::Refresh(_) => {}
         _ => return Err(Outcome::InvalidEvent),

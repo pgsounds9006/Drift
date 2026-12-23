@@ -265,3 +265,162 @@ fn volume_details_update_both_captions_but_only_the_tree_shows_usage(cx: &mut Te
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn drive_policy_hides_duplicate_roots_but_preserves_shortcuts_and_direct_navigation(
+    cx: &mut TestAppContext,
+) {
+    use crate::places::SyncRoot;
+    let app = open(cx, &[LOCAL]);
+    let _initial = app.requests.try_recv().unwrap();
+    let root = PathBuf::from(r"Q:\");
+    let original = cx.update(|cx| {
+        app.view.update(cx, |view, cx| {
+            view.put_shortcut(&root, 0, cx);
+            view.put_shortcut(r"C:\Notes".as_ref(), 1, cx);
+            let saved = view.tree.snapshot();
+            view.replace_drives(
+                Drives {
+                    visible: vec![LOCAL.into()],
+                    reserved: vec![crate::platform::path_key(&root)],
+                },
+                cx,
+            );
+            // A delayed registration can return the same drive in another case.
+            view.replace_sync_roots(
+                vec![SyncRoot {
+                    path: r"q:\".into(),
+                    name: "Provider".into(),
+                    icon: None,
+                }],
+                cx,
+            );
+            assert_eq!(view.host.places.iter().count(), 1);
+            assert_eq!(view.tree.shortcut_count(), 1);
+            assert!(!view.tree.can_pin(&root));
+            assert!(!view.tree.paths.values().any(|path| path == &root));
+            assert_eq!(view.tree.snapshot(), saved);
+            saved
+        })
+    });
+    // Use the fixture's request channel. No volume is opened by this test.
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        w.press("ctrl-l", cx);
+        w.input(r"Q:\", cx);
+        w.press("enter", cx);
+    })
+    .unwrap();
+    let (request, _pending) = app.requests.try_recv().unwrap();
+    assert_eq!(
+        filesystem::path(request.location.as_ref().unwrap()),
+        Some(root.clone())
+    );
+    cx.update(|cx| {
+        app.view.update(cx, |view, cx| {
+            view.replace_drives(
+                Drives {
+                    visible: vec![LOCAL.into()],
+                    reserved: vec![],
+                },
+                cx,
+            );
+            assert_eq!(view.tree.shortcut_count(), 2);
+            assert!(view.tree.pinned(&root));
+            assert_eq!(view.tree.snapshot(), original);
+        })
+    });
+}
+
+#[gpui_kit::test]
+fn sync_roots_reuse_expanded_shortcuts_without_changing_the_saved_order(cx: &mut TestAppContext) {
+    use crate::places::SyncRoot;
+    let app = open(cx, &[LOCAL]);
+    let _initial = app.requests.try_recv().unwrap();
+    let path = PathBuf::from(r"D:\Cloud");
+    let saved = cx
+        .update_window(app.window.into(), |_, w, cx| {
+            app.view.update(cx, |view, cx| {
+                view.put_shortcut(r"C:\Notes".as_ref(), 0, cx);
+                view.put_shortcut(&path, 1, cx);
+            });
+            w.render_frame(cx);
+            w.click("toggle-3", cx);
+            app.view.read(cx).tree.snapshot()
+        })
+        .unwrap();
+    let (branch, reply) = app.requests.try_recv().unwrap();
+    let root = SyncRoot {
+        path: path.clone(),
+        name: "Cloud - 개인".into(),
+        icon: None,
+    };
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view.update(cx, |view, cx| {
+            view.replace_sync_roots(
+                vec![
+                    root.clone(),
+                    SyncRoot {
+                        path: r"d:\cloud\".into(),
+                        ..root.clone()
+                    },
+                    SyncRoot {
+                        path: LOCAL.into(),
+                        ..root.clone()
+                    },
+                    SyncRoot {
+                        path: r"E:\Work".into(),
+                        name: "Cloud - 회사".into(),
+                        icon: None,
+                    },
+                ],
+                cx,
+            );
+        });
+        w.render_frame(cx);
+        let tree = &app.view.read(cx).tree;
+        assert_eq!(tree.shortcut_count(), 1);
+        assert!(!tree.can_pin(&path));
+        assert!(tree.can_pin(&path.join("하위")));
+        assert_eq!(tree.snapshot(), saved);
+        assert_eq!(tree.state.read(cx).selected_index(), Some(1));
+        assert_eq!(
+            w.within("place-3").find("place-title").label(),
+            Some("Cloud - 개인")
+        );
+        assert_eq!(w.find("toggle-3").expanded(), Some(true));
+        assert!(app.requests.is_empty());
+    })
+    .unwrap();
+    reply
+        .try_send(Ok(DirectoryBatch {
+            request_id: branch.request_id,
+            entries: vec![DirectoryEntry {
+                directory: true,
+                ..entry(0, "하위")
+            }],
+            complete: true,
+        }))
+        .unwrap();
+    cx.run_until_parked();
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view
+            .update(cx, |view, cx| view.replace_sync_roots(vec![], cx));
+        w.render_frame(cx);
+        let tree = &app.view.read(cx).tree;
+        assert_eq!(tree.snapshot(), saved);
+        assert_eq!(tree.shortcut_count(), 2);
+        assert_eq!(
+            tree.state.read(cx).selected_index(),
+            Some(tree.shortcut_roots.start + 1)
+        );
+        assert_eq!(
+            w.within("place-3").find("place-title").label(),
+            Some("Cloud")
+        );
+        assert!(tree.paths.values().any(|p| *p == path.join("하위")));
+        w.click("place-3", cx);
+        assert_eq!(app.view.read(cx).path(), path);
+    })
+    .unwrap();
+}

@@ -1,0 +1,252 @@
+//! Folder observations. Keep the listing's native metadata immutable.
+//! Sorting takes one snapshot, rendering uses the most recent matching value.
+mod cache;
+use super::{Column, Row, Sort};
+use crate::{
+    localization::{Message, text},
+    platform,
+};
+pub(crate) use cache::SizeCache;
+use drift_core::v1::{
+    EntryIdentity, FolderMeasurement, IndexCoverage, IndexOmission, index_coverage::Freshness,
+};
+use sha2::{Digest, Sha256};
+use std::{cmp::Ordering, collections::HashMap, path::Path, sync::Arc};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct MeasuredSize {
+    pub bytes: u64,
+    pub observed_ms: i64,
+    pub status: SizeStatus,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SizeStatus {
+    freshness: Freshness,
+    unread: bool,
+    denied: bool,
+}
+
+impl From<&IndexCoverage> for SizeStatus {
+    fn from(coverage: &IndexCoverage) -> Self {
+        Self {
+            freshness: coverage.freshness(),
+            unread: !coverage.omissions.is_empty(),
+            denied: coverage
+                .omissions
+                .contains(&(IndexOmission::AccessDenied as i32)),
+        }
+    }
+}
+
+impl SizeStatus {
+    pub fn confirmed(self) -> bool {
+        !self.unread && self.freshness == Freshness::Current
+    }
+
+    pub fn warnings(self) -> impl Iterator<Item = Message> {
+        let missing = self.unread.then_some(if self.denied {
+            text::ANALYSIS_DENIED
+        } else {
+            text::ANALYSIS_UNREAD
+        });
+        let freshness = match self.freshness {
+            Freshness::Current => None,
+            Freshness::Pending => Some(text::ANALYSIS_CHANGED),
+            _ => Some(text::ANALYSIS_UNVERIFIED),
+        };
+        [missing, freshness].into_iter().flatten()
+    }
+}
+
+impl MeasuredSize {
+    pub fn amount(self) -> Option<u64> {
+        (self.bytes > 0 || self.status.confirmed()).then_some(self.bytes)
+    }
+
+    // The disk snapshot can arrive after a new scan or another window's save.
+    fn priority(self) -> (bool, i64) {
+        (self.status.confirmed(), self.observed_ms)
+    }
+}
+
+pub(super) type Key = [u8; 32];
+type Entries = HashMap<Key, MeasuredSize>;
+
+fn identity_key(id: &EntryIdentity) -> Key {
+    Sha256::new()
+        .chain_update((id.folder_key.len() as u64).to_le_bytes())
+        .chain_update(&id.folder_key)
+        .chain_update(&id.entry_key)
+        .finalize()
+        .into()
+}
+
+fn parent_key(parent: &[u8]) -> Key {
+    Sha256::digest(parent).into()
+}
+
+#[derive(Clone, Default)]
+#[cfg_attr(test, derive(PartialEq, Eq))]
+pub(crate) struct FolderSizes(HashMap<Key, Arc<Entries>>);
+
+impl FolderSizes {
+    pub fn from_measurements(samples: impl IntoIterator<Item = FolderMeasurement>) -> Self {
+        let mut grouped = Self::default();
+        for sample in samples {
+            let Some(coverage) = sample
+                .coverage
+                .as_ref()
+                .filter(|_| sample.observed_unix_ms > 0)
+            else {
+                continue;
+            };
+            let Some(parent) = sample.parent.as_ref().and_then(platform::decode) else {
+                continue;
+            };
+            let key = platform::path_key(Path::new(&parent));
+            let Some(identity) = sample
+                .identity
+                .filter(|id| !id.folder_key.is_empty() && !id.entry_key.is_empty())
+            else {
+                continue;
+            };
+            if !key.is_empty() {
+                Arc::make_mut(grouped.0.entry(parent_key(&key)).or_default()).insert(
+                    identity_key(&identity),
+                    MeasuredSize {
+                        bytes: sample.logical_bytes,
+                        observed_ms: sample.observed_unix_ms,
+                        status: SizeStatus::from(coverage),
+                    },
+                );
+            }
+        }
+        grouped
+    }
+
+    pub fn merge(&mut self, mut incoming: Self) {
+        use std::collections::hash_map::Entry;
+        if self.0.is_empty() {
+            *self = incoming;
+            return;
+        }
+        // A late disk restore can be much larger than the first live batch.
+        if incoming.0.len() > self.0.len() {
+            std::mem::swap(self, &mut incoming);
+        }
+        for (key, entries) in incoming.0 {
+            match self.0.entry(key) {
+                Entry::Vacant(slot) => {
+                    slot.insert(entries);
+                }
+                Entry::Occupied(mut slot) => {
+                    let previous = Arc::make_mut(slot.get_mut());
+                    for (identity, sample) in Arc::unwrap_or_clone(entries) {
+                        if previous
+                            .get(&identity)
+                            .is_some_and(|v| v.priority() > sample.priority())
+                        {
+                            continue;
+                        }
+                        previous.insert(identity, sample);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn for_parent(&self, parent: &[u8]) -> Sizes {
+        if self.0.is_empty() || parent.is_empty() {
+            return Sizes::default();
+        }
+        Sizes(self.0.get(&parent_key(parent)).cloned())
+    }
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct Sizes(Option<Arc<Entries>>);
+
+impl Sizes {
+    pub fn get(&self, row: &Row) -> Option<MeasuredSize> {
+        if !row.directory {
+            return None;
+        }
+        let entries = self.0.as_ref()?;
+        let identity = row.identity.as_deref()?;
+        let key = row
+            .size_identity
+            .get_or_init(|| Box::new(identity_key(identity)));
+        entries.get(key.as_ref()).copied()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.0.is_none()
+    }
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct DirectoryOrder {
+    pub sort: Sort,
+    pub sizes: Sizes,
+}
+
+impl super::Listing {
+    pub(crate) fn directory_order(&self) -> DirectoryOrder {
+        DirectoryOrder {
+            sort: self.sort,
+            sizes: self.size_order.clone(),
+        }
+    }
+
+    // Keep the comparator stable until the next explicit sort or scan.
+    pub(crate) fn capture_sizes(&mut self, sizes: &FolderSizes) {
+        self.size_order = if self.sort.column == Column::Size {
+            sizes.for_parent(&self.folder_key)
+        } else {
+            Sizes::default()
+        };
+    }
+}
+
+impl From<Sort> for DirectoryOrder {
+    fn from(sort: Sort) -> Self {
+        Self {
+            sort,
+            sizes: Sizes::default(),
+        }
+    }
+}
+
+impl DirectoryOrder {
+    pub fn matches(&self, other: &Self) -> bool {
+        self.sort == other.sort
+            && match (&self.sizes.0, &other.sizes.0) {
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                (None, None) => true,
+                _ => false,
+            }
+    }
+
+    pub(super) fn compare(&self, a: &Row, b: &Row) -> Ordering {
+        if self.sort.column == Column::Size && a.directory && b.directory && !self.sizes.is_empty()
+        {
+            // Unknown sizes are last in either direction. Zero is a measurement.
+            let amount = |row| self.sizes.get(row).and_then(MeasuredSize::amount);
+            return match (amount(a), amount(b)) {
+                (Some(left), Some(right)) => {
+                    let order = left.cmp(&right);
+                    (if self.sort.descending {
+                        order.reverse()
+                    } else {
+                        order
+                    })
+                    .then_with(|| self.sort.compare(a, b))
+                }
+                (Some(_), None) => Ordering::Less,
+                (None, Some(_)) => Ordering::Greater,
+                (None, None) => self.sort.compare(a, b),
+            };
+        }
+        self.sort.compare(a, b)
+    }
+}

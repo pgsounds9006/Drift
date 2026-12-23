@@ -1,7 +1,11 @@
 //! A single Windows Shell worker owns each file operation through its final result.
+mod history;
+mod progress;
+pub(super) use history::placement;
+
 use drift_core::v1::{
     ActionError, ActionResult, CreateFolder, ItemKind, ItemTarget, PathValue, TransferResult,
-    delete_items::Mode,
+    TrashItems, delete_items::Mode, drop_items::Effect, transfer_result::Receipt,
 };
 use std::{
     cell::OnceCell,
@@ -15,8 +19,7 @@ use windows::Win32::{
     UI::{
         Shell::{
             FILEOPERATION_FLAGS, FOF_ALLOWUNDO, FOF_NO_CONNECTED_ELEMENTS, FOF_RENAMEONCOLLISION,
-            FOF_WANTNUKEWARNING, FOFX_ADDUNDORECORD, FOFX_RECYCLEONDELETE, FileOperation,
-            IFileOperation,
+            FOF_WANTNUKEWARNING, FOFX_RECYCLEONDELETE, FileOperation, IFileOperation,
         },
         WindowsAndMessaging::IsWindow,
     },
@@ -24,6 +27,7 @@ use windows::Win32::{
 
 use super::{
     action_result, clipboard, decode, encode, identity, items, path_key, presentation, server, sta,
+    trash,
 };
 use crate::filesystem::{Transfer, TransferReply};
 
@@ -31,6 +35,51 @@ fn native(value: &PathValue) -> Result<PathBuf, ActionError> {
     decode(value)
         .map(PathBuf::from)
         .ok_or(ActionError::InvalidInput)
+}
+
+// Resolve drive letters and UNC shares lexically. Hover must not contact a
+// server or rescan a large selection on every mouse event.
+pub struct DropSources {
+    sources: HashSet<Vec<u8>>,
+    parents: HashSet<Vec<u8>>,
+    roots: HashSet<Vec<u8>>,
+}
+
+impl DropSources {
+    pub fn new(items: &[ItemTarget]) -> Option<Self> {
+        let mut group = Self {
+            sources: HashSet::new(),
+            parents: HashSet::new(),
+            roots: HashSet::new(),
+        };
+        for item in items {
+            let path = mutable_path(item)?;
+            group.sources.insert(path_key(&path));
+            group.parents.insert(path_key(path.parent()?));
+            group.roots.insert(path_key(path.ancestors().last()?));
+        }
+        (!items.is_empty() && group.sources.len() == items.len()).then_some(group)
+    }
+
+    pub fn default_effect(&self, folder: &Path) -> Option<Effect> {
+        let key = path_key(folder);
+        if key.is_empty()
+            || server(folder).is_some()
+            || self.parents.contains(&key)
+            || folder
+                .ancestors()
+                .any(|path| self.sources.contains(&path_key(path)))
+        {
+            return None;
+        }
+        let same_drive =
+            self.roots.len() == 1 && self.roots.contains(&path_key(folder.ancestors().last()?));
+        Some(if same_drive {
+            Effect::Move
+        } else {
+            Effect::Copy
+        })
+    }
 }
 
 fn transfer(
@@ -42,10 +91,31 @@ fn transfer(
     let (folder, paths, cut) = match request {
         Transfer::CreateFolder(request) => return create_folder(request),
         Transfer::Rename(request) => return rename(request),
-        Transfer::Delete(request) => {
-            let flags = delete_flags(request.mode())?;
-            return delete(request.items, owner, flags);
+        Transfer::InternalDrop(drop) => {
+            let folder = native(drop.destination.as_ref().ok_or(ActionError::InvalidInput)?)?;
+            let moving = match drop.effect() {
+                Effect::Move => true,
+                Effect::Copy => false,
+                Effect::Unspecified => return Err(ActionError::InvalidInput),
+            };
+            DropSources::new(&drop.items)
+                .and_then(|group| group.default_effect(&folder))
+                .ok_or(ActionError::InvalidInput)?;
+            let mut verification = identity::Verification::default();
+            let paths = drop
+                .items
+                .iter()
+                .map(|item| checked_path(item, &mut verification))
+                .collect::<Result<_, _>>()?;
+            return perform(&folder, paths, moving, owner, flags);
         }
+        Transfer::Delete(request) => {
+            let policy = deletion(request.mode())?;
+            return delete(request.items, owner, policy);
+        }
+        Transfer::Restore(request) => return trash::restore(request.ids),
+        Transfer::Purge(request) => return purge(request.ids, owner),
+        Transfer::ReturnItems(request) => return history::return_items(request, owner),
         Transfer::Drop(drop) => (
             native(drop.destination.as_ref().ok_or(ActionError::InvalidInput)?)?,
             drop.sources
@@ -109,15 +179,18 @@ fn perform(
         sources.retain(|p| !same_folder(p));
         folders
     } else {
-        if parents.iter().any(|p| path_key(p) == destination_key) {
+        // Only a pure in-place duplicate can opt the whole batch into
+        // automatic renaming. Mixed-folder collisions need a user choice.
+        if sources.iter().all(|path| same_folder(path)) {
             flags |= FOF_RENAMEONCOLLISION;
         }
         Vec::new()
     };
+    let report = progress::Report::for_placement(&sources, folder);
     let result = if sources.is_empty() {
         ActionResult::completed()
     } else {
-        run_operation(owner, flags, |operation| {
+        run_operation(&report, owner, flags, |operation| {
             let destination = items::shell_item(folder)?;
             let selection = items::item_array(sources.iter().map(PathBuf::as_path))?;
             // SAFETY: selection and destination are live on this worker's STA.
@@ -133,6 +206,7 @@ fn perform(
     Ok(TransferResult {
         result: Some(result),
         source_folders,
+        receipt: Receipt::placements(report.placements(&sources, moving, &result)),
     })
 }
 
@@ -163,10 +237,15 @@ fn create_folder(request: CreateFolder) -> Result<TransferResult, ActionError> {
         };
         match std::fs::create_dir(folder.join(&name)) {
             Ok(()) => {
-                return Ok(TransferResult {
-                    result: Some(ActionResult::completed()),
-                    source_folders: vec![],
-                });
+                let path = folder.join(&name);
+                let mut target = crate::filesystem::item_target(&path, true);
+                let created_entry =
+                    identity::changed(&path, identity::parent_id(&folder).as_ref()).ok();
+                target.expected_identity = created_entry
+                    .as_ref()
+                    .and_then(|record| record.identity.clone())
+                    .map(Box::new);
+                return Ok(TransferResult::created(target, created_entry));
             }
             Err(error) => match error.kind() {
                 ErrorKind::AlreadyExists => continue,
@@ -209,19 +288,28 @@ fn checked_path(
     item: &ItemTarget,
     verification: &mut identity::Verification,
 ) -> Result<PathBuf, ActionError> {
+    let path = mutable_path(item).ok_or(ActionError::InvalidInput)?;
+    verify(item, &path, verification)?;
+    Ok(path)
+}
+
+fn verify(
+    item: &ItemTarget,
+    path: &Path,
+    verification: &mut identity::Verification,
+) -> Result<(), ActionError> {
     use std::os::windows::fs::MetadataExt;
     use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
-    let path = mutable_path(item).ok_or(ActionError::InvalidInput)?;
     let directory = if let Some(expected) = &item.expected_identity {
-        verification.check(&path, expected)?
+        verification.check(path, expected)?
     } else {
-        let info = std::fs::symlink_metadata(&path).map_err(identity::file_error)?;
+        let info = std::fs::symlink_metadata(path).map_err(identity::file_error)?;
         info.file_attributes() & FILE_ATTRIBUTE_DIRECTORY != 0
     };
     if directory != (item.kind() == ItemKind::Folder) {
         return Err(ActionError::InvalidInput);
     }
-    Ok(path)
+    Ok(())
 }
 
 pub fn valid_name(name: &str) -> bool {
@@ -252,13 +340,6 @@ pub fn valid_name(name: &str) -> bool {
 }
 
 fn rename(request: drift_core::v1::RenameItem) -> Result<TransferResult, ActionError> {
-    use windows::{
-        Win32::{
-            Foundation::{ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS, ERROR_SHARING_VIOLATION},
-            Storage::FileSystem::{MOVE_FILE_FLAGS, MoveFileExW},
-        },
-        core::{HRESULT, HSTRING},
-    };
     if !valid_name(&request.name) {
         return Err(ActionError::InvalidInput);
     }
@@ -267,40 +348,64 @@ fn rename(request: drift_core::v1::RenameItem) -> Result<TransferResult, ActionE
     let parent = path.parent().ok_or(ActionError::InvalidInput)?;
     let target = parent.join(request.name);
     if target != path {
-        // SAFETY: both paths are absolute and NUL-free. No replace or copy
-        // flags, so a concurrent creation cannot be overwritten.
-        unsafe {
-            MoveFileExW(
-                &HSTRING::from(path.as_path()),
-                &HSTRING::from(target.as_path()),
-                MOVE_FILE_FLAGS(0),
-            )
-        }
-        .map_err(|e| {
-            let is = |code: windows::Win32::Foundation::WIN32_ERROR| {
-                e.code() == HRESULT::from_win32(code.0)
-            };
-            if is(ERROR_ALREADY_EXISTS) || is(ERROR_FILE_EXISTS) {
-                ActionError::Conflict
-            } else if is(ERROR_SHARING_VIOLATION) {
-                ActionError::AccessDenied
-            } else {
-                action_result(Err(e)).failure().unwrap_or(ActionError::Io)
-            }
-        })?;
+        move_without_replacement(&path, &target)?;
     }
     Ok(TransferResult {
         result: Some(ActionResult::completed()),
         source_folders: vec![encode(parent.as_os_str())],
+        receipt: if path == target {
+            None
+        } else {
+            Receipt::placements(placement(&target, Some(&path)).into_iter().collect())
+        },
     })
 }
 
-fn delete_flags(mode: Mode) -> Result<FILEOPERATION_FLAGS, ActionError> {
-    // The Shell owns confirmation, including when recycling is unavailable.
-    let base = FOF_NO_CONNECTED_ELEMENTS | FOF_WANTNUKEWARNING;
+fn move_without_replacement(path: &Path, target: &Path) -> Result<(), ActionError> {
+    use windows::{
+        Win32::{
+            Foundation::{ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS, ERROR_SHARING_VIOLATION},
+            Storage::FileSystem::{MOVE_FILE_FLAGS, MoveFileExW},
+        },
+        core::{HRESULT, HSTRING},
+    };
+    // SAFETY: both paths are absolute and NUL-free. No replace or copy
+    // flags, so a concurrent creation cannot be overwritten.
+    unsafe {
+        MoveFileExW(
+            &HSTRING::from(path),
+            &HSTRING::from(target),
+            MOVE_FILE_FLAGS(0),
+        )
+    }
+    .map_err(|e| {
+        let is =
+            |code: windows::Win32::Foundation::WIN32_ERROR| e.code() == HRESULT::from_win32(code.0);
+        if is(ERROR_ALREADY_EXISTS) || is(ERROR_FILE_EXISTS) {
+            ActionError::Conflict
+        } else if is(ERROR_SHARING_VIOLATION) {
+            ActionError::AccessDenied
+        } else {
+            action_result(Err(e)).failure().unwrap_or(ActionError::Io)
+        }
+    })
+}
+
+#[derive(Debug, PartialEq)]
+enum Deletion {
+    Recycle,
+    Shell(FILEOPERATION_FLAGS),
+}
+
+fn deletion(mode: Mode) -> Result<Deletion, ActionError> {
     match mode {
-        Mode::Recycle => Ok(base | FOFX_RECYCLEONDELETE | FOFX_ADDUNDORECORD),
-        Mode::Permanent => Ok(base),
+        Mode::Recycle => Ok(Deletion::Recycle),
+        Mode::ConfirmIfPermanent => Ok(Deletion::Shell(
+            FOF_NO_CONNECTED_ELEMENTS | FOF_ALLOWUNDO | FOFX_RECYCLEONDELETE | FOF_WANTNUKEWARNING,
+        )),
+        Mode::Permanent => Ok(Deletion::Shell(
+            FOF_NO_CONNECTED_ELEMENTS | FOF_WANTNUKEWARNING,
+        )),
         Mode::Unspecified => Err(ActionError::InvalidInput),
     }
 }
@@ -308,7 +413,7 @@ fn delete_flags(mode: Mode) -> Result<FILEOPERATION_FLAGS, ActionError> {
 fn delete(
     items: Vec<ItemTarget>,
     owner: Option<HWND>,
-    flags: FILEOPERATION_FLAGS,
+    policy: Deletion,
 ) -> Result<TransferResult, ActionError> {
     if items.is_empty() {
         return Err(ActionError::InvalidInput);
@@ -317,25 +422,102 @@ fn delete(
     let mut parents = HashSet::new();
     let mut verification = identity::Verification::default();
     for item in &items {
-        let path = checked_path(item, &mut verification)?;
+        let path = mutable_path(item).ok_or(ActionError::InvalidInput)?;
+        // Reject unsupported shares before waiting for remote metadata.
+        if policy == Deletion::Recycle && !super::drives::local(&path) {
+            return Err(ActionError::TrashUnavailable);
+        }
+        verify(item, &path, &mut verification)?;
         parents.insert(path.parent().ok_or(ActionError::InvalidInput)?.to_owned());
         if item.kind() == ItemKind::Folder {
             parents.insert(path.clone());
         }
         sources.push(path);
     }
-    let result = run_operation(owner, flags, |operation| {
-        let selection = items::item_array(sources.iter().map(PathBuf::as_path))?;
-        // SAFETY: one validated selection on the same STA as the operation.
-        unsafe { operation.DeleteItems(&selection) }
-    });
+    let mut reply = match policy {
+        Deletion::Recycle => trash::recycle(&sources)?,
+        Deletion::Shell(flags) => {
+            let report = progress::Report::default();
+            let result = run_operation(&report, owner, flags, |operation| {
+                let selection = items::item_array(sources.iter().map(PathBuf::as_path))?;
+                // SAFETY: all sources were checked before queuing this single batch.
+                unsafe { operation.DeleteItems(&selection) }
+            });
+            TransferResult {
+                result: Some(result),
+                receipt: Receipt::recycled(report.recycled()),
+                ..Default::default()
+            }
+        }
+    };
+    reply.source_folders = parents.iter().map(|p| encode(p.as_os_str())).collect();
+    Ok(reply)
+}
+
+pub(super) fn purge(ids: Vec<Vec<u8>>, owner: Option<HWND>) -> Result<TransferResult, ActionError> {
+    let entries = trash::resolve(&ids)?;
+    if entries.len() != ids.len() {
+        return Err(ActionError::NotFound);
+    }
+    use windows::Win32::UI::{
+        Shell::{BHID_SFUIObject, CMINVOKECOMMANDINFO, IContextMenu, SEE_MASK_NOASYNC},
+        WindowsAndMessaging::SW_SHOWNORMAL,
+    };
+    let command = || -> windows::core::Result<()> {
+        let selected = items::virtual_items((0..ids.len()).map(|index| &entries[&index].0))?;
+        let info = CMINVOKECOMMANDINFO {
+            cbSize: size_of::<CMINVOKECOMMANDINFO>() as u32,
+            hwnd: owner.unwrap_or_default(),
+            fMask: SEE_MASK_NOASYNC,
+            lpVerb: windows::core::s!("delete"),
+            nShow: SW_SHOWNORMAL.0,
+            ..Default::default()
+        };
+        // SAFETY: one validated selection of virtual items, on the same STA.
+        // The bin's delete verb owns the confirmation; direct DeleteItem on
+        // a recycled item can bypass the warning even with WANTNUKEWARNING.
+        unsafe {
+            let menu: IContextMenu = selected.BindToHandler(None, &BHID_SFUIObject)?;
+            if ids
+                .iter()
+                .enumerate()
+                .any(|(index, id)| identity::trash_id(&entries[&index].1).as_ref() != Some(id))
+            {
+                return Err(windows::Win32::Foundation::ERROR_FILE_NOT_FOUND.into());
+            }
+            if owner.is_some() && !IsWindow(owner).as_bool() {
+                return Err(windows::Win32::Foundation::E_ABORT.into());
+            }
+            menu.InvokeCommand(&info)
+        }
+    };
+    let result = action_result(command());
+    let removed = ids
+        .into_iter()
+        .enumerate()
+        .filter_map(|(index, id)| {
+            let path = &entries[&index].1;
+            std::fs::symlink_metadata(path)
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                .then_some(id)
+        })
+        .collect::<Vec<_>>();
+    let result = if !removed.is_empty() && removed.len() != entries.len() {
+        ActionResult::failed(ActionError::Partial)
+    } else if removed.is_empty() && result == ActionResult::completed() {
+        ActionResult::cancelled()
+    } else {
+        result
+    };
     Ok(TransferResult {
         result: Some(result),
-        source_folders: parents.iter().map(|p| encode(p.as_os_str())).collect(),
+        receipt: (!removed.is_empty()).then_some(Receipt::Purged(TrashItems { ids: removed })),
+        ..Default::default()
     })
 }
 
 fn run_operation(
+    report: &progress::Report,
     owner: Option<HWND>,
     flags: FILEOPERATION_FLAGS,
     enqueue: impl FnOnce(&IFileOperation) -> windows::core::Result<()>,
@@ -354,17 +536,20 @@ fn run_operation(
             }
             operation.SetOperationFlags(flags)?;
             enqueue(&operation)?;
+            let listener = report.listener();
+            let cookie = operation.Advise(&listener)?;
             let result = operation.PerformOperations();
             let aborted = operation.GetAnyOperationsAborted();
+            let _ = operation.Unadvise(cookie);
             result?;
             Ok(!aborted?.as_bool())
         }
     };
-    match execute() {
+    report.finish(match execute() {
         Ok(true) => ActionResult::completed(),
         Ok(false) => ActionResult::cancelled(),
         Err(error) => action_result(Err(error)),
-    }
+    })
 }
 
 pub fn transfers(
@@ -377,7 +562,11 @@ pub fn transfers(
         let owner = hwnd.ok_or(ActionError::Unavailable)?;
         let sequence = match &request {
             Transfer::Drop(_)
+            | Transfer::InternalDrop(_)
             | Transfer::Delete(_)
+            | Transfer::Restore(_)
+            | Transfer::Purge(_)
+            | Transfer::ReturnItems(_)
             | Transfer::Rename(_)
             | Transfer::CreateFolder(_) => None,
             Transfer::PasteInto(_) => clipboard_win::raw::seq_num(),
@@ -408,6 +597,21 @@ mod tests {
     use std::fs;
     use windows::Win32::UI::Shell::{FOF_NOERRORUI, FOF_SILENT};
 
+    fn placements(reply: &TransferResult) -> &[drift_core::v1::FilePlacement] {
+        let Some(Receipt::Placements(group)) = &reply.receipt else {
+            panic!("expected placements")
+        };
+        assert!(group.valid());
+        &group.items
+    }
+
+    fn creation(reply: TransferResult) -> drift_core::v1::FolderCreation {
+        let Some(Receipt::Creation(folder)) = reply.receipt else {
+            panic!("expected creation")
+        };
+        folder
+    }
+
     const QUIET: FILEOPERATION_FLAGS =
         FILEOPERATION_FLAGS(FOF_NOERRORUI.0 | FOF_SILENT.0 | FOF_NO_CONNECTED_ELEMENTS.0);
 
@@ -424,7 +628,21 @@ mod tests {
             let result =
                 transfer(Transfer::CreateFolder(request.clone()), None, None, QUIET).unwrap();
             assert_eq!(result.result, Some(ActionResult::completed()));
-            assert!(folder.join(format!("새 폴더 ({number})")).is_dir());
+            let expected = folder.join(format!("새 폴더 ({number})"));
+            assert!(expected.is_dir());
+            let created = creation(result);
+            let target = created.folder.unwrap();
+            assert_eq!(mutable_path(&target), Some(expected.clone()));
+            let record = created.entry.unwrap();
+            assert!(record.directory);
+            assert_eq!(
+                record.name.as_ref().and_then(decode).as_deref(),
+                expected.file_name()
+            );
+            assert_eq!(
+                target.expected_identity.as_deref(),
+                record.identity.as_ref()
+            );
         }
         assert_eq!(fs::read(folder.join("새 폴더")).unwrap(), b"existing");
     }
@@ -487,7 +705,11 @@ mod tests {
         let path = dir.join("report.txt");
         let other = dir.join("other.txt");
         fs::write(&path, b"original").unwrap();
-        let row = identity::entries(dir).unwrap().next().unwrap().unwrap();
+        let row = identity::entries(dir, || false)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap();
         let target = crate::listing::Row::try_from(row).unwrap().target(&path);
         assert!(target.expected_identity.is_some());
         fs::write(&path, b"edited").unwrap();
@@ -503,7 +725,11 @@ mod tests {
         };
         assert_eq!(rename(change), Err(ActionError::Conflict));
         assert_eq!(
-            delete(vec![item_target(&other, false), target], None, QUIET),
+            delete(
+                vec![item_target(&other, false), target],
+                None,
+                Deletion::Recycle
+            ),
             Err(ActionError::Conflict)
         );
         assert_eq!(fs::read(path).unwrap(), b"replacement");
@@ -514,17 +740,21 @@ mod tests {
     fn delete_validates_the_whole_group_and_separates_recycle_from_permanent() {
         use crate::filesystem::item_target;
         use windows::Win32::UI::Shell::FOF_NOCONFIRMATION;
-        let recycle = delete_flags(Mode::Recycle).unwrap();
-        assert!(recycle.contains(FOFX_RECYCLEONDELETE | FOF_WANTNUKEWARNING));
-        assert!(!recycle.contains(FOF_NOCONFIRMATION));
+        assert_eq!(deletion(Mode::Recycle), Ok(Deletion::Recycle));
         assert_eq!(
-            delete_flags(Mode::Permanent).unwrap(),
-            FOF_NO_CONNECTED_ELEMENTS | FOF_WANTNUKEWARNING
+            deletion(Mode::ConfirmIfPermanent).unwrap(),
+            Deletion::Shell(
+                FOF_NO_CONNECTED_ELEMENTS
+                    | FOF_ALLOWUNDO
+                    | FOFX_RECYCLEONDELETE
+                    | FOF_WANTNUKEWARNING
+            )
         );
         assert_eq!(
-            delete_flags(Mode::Unspecified),
-            Err(ActionError::InvalidInput)
+            deletion(Mode::Permanent).unwrap(),
+            Deletion::Shell(FOF_NO_CONNECTED_ELEMENTS | FOF_WANTNUKEWARNING)
         );
+        assert_eq!(deletion(Mode::Unspecified), Err(ActionError::InvalidInput));
         let _sta = sta::Apartment::new().unwrap();
         let temp = tempfile::tempdir().unwrap();
         let file = temp.path().join("삭제.txt");
@@ -533,6 +763,14 @@ mod tests {
         std::fs::create_dir(&folder).unwrap();
         std::fs::write(folder.join("child"), b"test").unwrap();
         let selection = |second| vec![item_target(&file, false), second];
+        assert_eq!(
+            delete(
+                selection(item_target(r"\\server\share\remote.txt".as_ref(), false)),
+                None,
+                Deletion::Recycle
+            ),
+            Err(ActionError::TrashUnavailable)
+        );
         for path in [r"C:\", r"\\server\share", r"C:\work\..\other", "relative"] {
             assert!(mutable_path(&item_target(path.as_ref(), true)).is_none());
         }
@@ -545,14 +783,255 @@ mod tests {
         // FOF_WANTNUKEWARNING overrides FOF_NOCONFIRMATION, so use test-only flags.
         let flags = QUIET | FOF_NOCONFIRMATION;
         assert_eq!(
-            delete(selection(item_target(&folder, false)), None, flags),
+            delete(
+                selection(item_target(&folder, false)),
+                None,
+                Deletion::Recycle
+            ),
             Err(ActionError::InvalidInput)
         );
         assert!(folder.exists() && file.exists());
-        let reply = delete(selection(item_target(&folder, true)), None, flags).unwrap();
+        let reply = delete(
+            selection(item_target(&folder, true)),
+            None,
+            Deletion::Shell(flags),
+        )
+        .unwrap();
         assert_eq!(reply.result, Some(ActionResult::completed()));
         assert!(!folder.exists() && !file.exists());
         assert!(temp.path().is_dir());
+    }
+
+    #[test]
+    fn rename_undo_redo_refuses_a_collision_and_a_replaced_item() {
+        let dir = tempfile::tempdir().unwrap();
+        let before = dir.path().join("before.txt");
+        let after = dir.path().join("after.txt");
+        fs::write(&before, b"original").unwrap();
+        let edit = rename(drift_core::v1::RenameItem {
+            item: Some(crate::filesystem::item_target(&before, false)),
+            name: "after.txt".into(),
+        })
+        .unwrap();
+        let reverse = |items| history::return_items(drift_core::v1::ReturnItems { items }, None);
+        fs::write(&before, b"do not replace").unwrap();
+        assert_eq!(
+            reverse(placements(&edit).to_vec()),
+            Err(ActionError::Conflict)
+        );
+        assert_eq!(fs::read(&before).unwrap(), b"do not replace");
+        fs::remove_file(&before).unwrap();
+        let undone = reverse(placements(&edit).to_vec()).unwrap();
+        assert_eq!(fs::read(&before).unwrap(), b"original");
+        let redone = reverse(placements(&undone).to_vec()).unwrap();
+        assert_eq!(fs::read(&after).unwrap(), b"original");
+        fs::rename(&after, dir.path().join("moved.txt")).unwrap();
+        fs::write(&after, b"replacement").unwrap();
+        assert!(reverse(placements(&redone).to_vec()).is_err());
+        assert_eq!(fs::read(&after).unwrap(), b"replacement");
+    }
+
+    #[test]
+    fn drop_defaults_follow_drive_or_unc_share_without_accepting_a_descendant() {
+        let source = |path: &str| {
+            DropSources::new(&[crate::filesystem::item_target(Path::new(path), true)]).unwrap()
+        };
+        let group = source(r"C:\work\folder");
+        assert_eq!(
+            group.default_effect(Path::new(r"c:\next")),
+            Some(Effect::Move)
+        );
+        assert_eq!(
+            group.default_effect(Path::new(r"D:\next")),
+            Some(Effect::Copy)
+        );
+        for path in [
+            r"C:\work",
+            r"C:\work\Folder",
+            r"c:\work\folder\child",
+            r"\\host\",
+        ] {
+            assert_eq!(group.default_effect(Path::new(path)), None);
+        }
+        let group = source(r"\\host\share\folder");
+        assert_eq!(
+            group.default_effect(Path::new(r"\\HOST\share\other")),
+            Some(Effect::Move)
+        );
+        assert_eq!(
+            group.default_effect(Path::new(r"\\host\other\folder")),
+            Some(Effect::Copy)
+        );
+    }
+
+    #[test]
+    #[ignore = "requires a dedicated empty DRIFT_SMB_TEST_DIR on a writable share"]
+    fn shell_drop_round_trip_on_an_isolated_share() {
+        use std::path::{Component, Prefix};
+        let _sta = sta::Apartment::new().unwrap();
+        let remote = PathBuf::from(std::env::var_os("DRIFT_SMB_TEST_DIR").unwrap());
+        assert!(
+            matches!(remote.components().next(),Some(Component::Prefix(p)) if matches!(p.kind(),Prefix::UNC(..)))
+        );
+        assert!(
+            remote
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with("drift-transfer-test-")
+        );
+        assert!(fs::read_dir(&remote).unwrap().next().is_none());
+        let local = tempfile::tempdir().unwrap();
+        let inner = remote.join("child");
+        let back = local.path().join("return");
+        fs::create_dir(&inner).unwrap();
+        fs::create_dir(&back).unwrap();
+        let name = "[Drift] 파일.txt";
+        let source = local.path().join(name);
+        fs::write(&source, b"drift transfer fixture").unwrap();
+        let send = |from: &Path, to: &Path, normal: Effect, action: Effect| {
+            let items = vec![crate::filesystem::item_target(from, false)];
+            assert_eq!(
+                DropSources::new(&items).unwrap().default_effect(to),
+                Some(normal)
+            );
+            let request = Transfer::InternalDrop(drift_core::v1::DropItems {
+                items,
+                destination: Some(encode(to.as_os_str())),
+                effect: action.into(),
+            });
+            let result = transfer(request, None, None, QUIET).unwrap();
+            assert_eq!(result.result, Some(ActionResult::completed()));
+            assert_eq!(result.source_folders.is_empty(), action == Effect::Copy);
+            assert_eq!(fs::read(to.join(name)).unwrap(), b"drift transfer fixture");
+            assert_eq!(from.exists(), action == Effect::Copy);
+        };
+        send(&source, &remote, Effect::Copy, Effect::Copy);
+        // Creating a folder with the name of a real file must not replace it.
+        let collision = create_folder(CreateFolder {
+            destination: Some(encode(remote.as_os_str())),
+            name: name.to_owned(),
+        })
+        .unwrap();
+        let created = remote.join(format!("{name} (2)"));
+        assert_eq!(
+            mutable_path(&creation(collision).folder.unwrap()).as_ref(),
+            Some(&created)
+        );
+        fs::remove_dir(created).unwrap();
+        assert_eq!(
+            fs::read(remote.join(name)).unwrap(),
+            b"drift transfer fixture"
+        );
+        send(&remote.join(name), &inner, Effect::Move, Effect::Move);
+        send(&inner.join(name), &back, Effect::Copy, Effect::Move);
+        assert_eq!(
+            fs::read(&source).unwrap(),
+            fs::read(back.join(name)).unwrap()
+        );
+    }
+
+    #[test]
+    #[ignore = "uses disposable items in the Windows Recycle Bin"]
+    fn default_delete_records_only_recycled_items_and_restores_them() {
+        let _sta = sta::Apartment::new().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let paths = [
+            root.path().join("drift-undo-one.txt"),
+            root.path().join("drift-undo-two.txt"),
+        ];
+        for path in &paths {
+            fs::write(path, b"old").unwrap();
+        }
+        let items = paths
+            .iter()
+            .map(|path| crate::filesystem::item_target(path, false))
+            .collect();
+        let reply = delete(items, None, deletion(Mode::ConfirmIfPermanent).unwrap()).unwrap();
+        assert_eq!(reply.result, Some(ActionResult::completed()));
+        let Some(Receipt::Recycled(group)) = reply.receipt else {
+            panic!()
+        };
+        assert_eq!(group.ids.len(), 2);
+        let restored = trash::restore(group.ids).unwrap();
+        assert!(
+            matches!(restored.receipt, Some(Receipt::Restored(group)) if group.items.len() == 2)
+        );
+        for path in &paths {
+            assert_eq!(fs::read(path).unwrap(), b"old")
+        }
+    }
+
+    #[test]
+    #[ignore = "uses a temporary folder and a copy in the Windows Recycle Bin"]
+    fn replay_folder_creation_and_copy_after_restoring_their_parent() {
+        let _sta = sta::Apartment::new().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source.txt");
+        let target = dir.path().join("test-folder");
+        let copy = target.join("source.txt");
+        fs::write(&source, b"original").unwrap();
+        let created = create_folder(CreateFolder {
+            destination: Some(encode(dir.path().as_os_str())),
+            name: "test-folder".into(),
+        })
+        .unwrap();
+        let created = creation(created).folder.unwrap();
+        let copied = perform(&target, vec![source.clone()], false, None, QUIET).unwrap();
+        let copied = placements(&copied)[0].current.clone().unwrap();
+        let recycle = |item| {
+            let result = delete(vec![item], None, Deletion::Recycle).unwrap();
+            assert_eq!(result.result, Some(ActionResult::completed()));
+            let Some(Receipt::Recycled(group)) = result.receipt else {
+                panic!()
+            };
+            assert_eq!(group.ids.len(), 1);
+            group.ids
+        };
+        let copy_ids = recycle(copied);
+        let folder_ids = recycle(created);
+        assert!(!target.exists());
+        fs::write(&source, b"edited after copying").unwrap();
+        for ids in [folder_ids, copy_ids] {
+            let result = trash::restore(ids).unwrap();
+            assert_eq!(result.result, Some(ActionResult::completed()));
+            assert!(
+                matches!(result.receipt, Some(Receipt::Restored(group)) if group.items.len() == 1 && group.items[0].current.is_some())
+            );
+        }
+        assert_eq!(fs::read(&source).unwrap(), b"edited after copying");
+        assert_eq!(fs::read(&copy).unwrap(), b"original");
+    }
+
+    #[test]
+    #[ignore = "cancel the Windows delete prompt on a dedicated DRIFT_SMB_TEST_DIR share"]
+    fn cancel_delete_on_disposable_share() {
+        let _sta = sta::Apartment::new().unwrap();
+        let dir = PathBuf::from(std::env::var_os("DRIFT_SMB_TEST_DIR").unwrap());
+        assert!(
+            matches!(dir.components().next(),Some(Component::Prefix(p)) if matches!(p.kind(),Prefix::UNC(..)))
+        );
+        assert!(
+            dir.file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with("drift-transfer-test-")
+        );
+        assert!(fs::read_dir(&dir).unwrap().next().is_none());
+        let path = dir.join("drift-cancel-delete.txt");
+        std::fs::File::create_new(&path).unwrap();
+        let reply = delete(
+            vec![crate::filesystem::item_target(&path, false)],
+            None,
+            deletion(Mode::ConfirmIfPermanent).unwrap(),
+        )
+        .unwrap();
+        assert!(path.is_file());
+        fs::remove_file(&path).unwrap();
+        assert_eq!(reply.result, Some(ActionResult::cancelled()));
+        assert!(reply.receipt.is_none());
     }
 
     #[test]
@@ -566,7 +1045,7 @@ mod tests {
         fs::create_dir(&target).unwrap();
         fs::write(&file, b"memo").unwrap();
         fs::write(other.join("entry"), b"entry").unwrap();
-        let group = vec![file.clone(), other.clone()];
+        let group = [file.clone(), other.clone()];
         // The producer completed, but its clipboard was replaced before
         // the queued paste reached the host. Reject before reading any data.
         let stale = Transfer::PasteInto(drift_core::v1::PasteInto {
@@ -595,6 +1074,8 @@ mod tests {
         });
         let copy = transfer(drop, None, None, QUIET).unwrap();
         assert_eq!(copy.result, Some(ActionResult::completed()));
+        assert_eq!(placements(&copy).len(), 2);
+        assert!(placements(&copy).iter().all(|p| p.previous.is_none()));
         assert!(copy.source_folders.is_empty());
         for path in [&file, &target.join("메모.txt")] {
             assert_eq!(fs::read(path).unwrap(), b"memo");
@@ -604,16 +1085,45 @@ mod tests {
         }
         let moved = dir.path().join("이동");
         fs::create_dir(&moved).unwrap();
-        let reply = perform(&moved, group, true, None, QUIET).unwrap();
+        let request = |effect: Effect| {
+            Transfer::InternalDrop(drift_core::v1::DropItems {
+                items: group
+                    .iter()
+                    .map(|path| crate::filesystem::item_target(path, path.is_dir()))
+                    .collect(),
+                destination: Some(encode(moved.as_os_str())),
+                effect: effect.into(),
+            })
+        };
+        assert_eq!(
+            transfer(request(Effect::Unspecified), None, None, QUIET),
+            Err(ActionError::InvalidInput)
+        );
+        let reply = transfer(request(Effect::Move), None, None, QUIET).unwrap();
         assert_eq!(reply.result, Some(ActionResult::completed()));
         assert_eq!(reply.source_folders.len(), 2);
+        assert_eq!(placements(&reply).len(), 2);
+        assert!(placements(&reply).iter().all(|p| p.previous.is_some()));
         assert!(!file.exists() && !other.exists());
         assert_eq!(fs::read(moved.join("폴더/entry")).unwrap(), b"entry");
+        let reverse =
+            |items| history::return_items(drift_core::v1::ReturnItems { items }, None).unwrap();
+        let undo = reverse(placements(&reply).to_vec());
+        assert_eq!(fs::read(&file).unwrap(), b"memo");
+        assert_eq!(fs::read(other.join("entry")).unwrap(), b"entry");
+        let redo = reverse(placements(&undo).to_vec());
+        assert_eq!(placements(&redo).len(), 2);
         let same = vec![moved.join("메모.txt")];
         for moving in [true, false] {
             let reply = perform(&moved, same.clone(), moving, None, QUIET).unwrap();
             assert_eq!(reply.result, Some(ActionResult::completed()));
             assert_eq!(fs::read(&same[0]).unwrap(), b"memo");
+            if !moving {
+                assert_eq!(placements(&reply).len(), 1);
+                let copy = mutable_path(placements(&reply)[0].current.as_ref().unwrap()).unwrap();
+                assert_ne!(copy, same[0]);
+                assert_eq!(fs::read(copy).unwrap(), b"memo");
+            }
             assert_eq!(
                 fs::read_dir(&moved).unwrap().count(),
                 if moving { 2 } else { 3 }

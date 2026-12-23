@@ -8,11 +8,23 @@ use std::{
     thread,
 };
 
+pub(crate) fn cache_dir() -> Option<PathBuf> {
+    std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(dirs::cache_dir)
+        .filter(|p| p.is_absolute())
+        .map(|p| p.join("Drift"))
+}
+
 type Edit<T> = Box<dyn FnOnce(&mut T) -> Result<(), ActionError> + Send>;
 type Encode<T> = fn(&T, Option<&[u8]>) -> Result<Vec<u8>, ActionError>;
+type Patch = Box<dyn FnOnce(Option<&[u8]>) -> Result<Vec<u8>, ActionError> + Send>;
 
 enum Write<T> {
-    Save(T, Encode<T>, Sender<ActionResult>),
+    Save(Patch, Sender<ActionResult>),
+    #[cfg(test)]
+    Flush(Sender<()>),
     Edit(Edit<T>, Sender<Result<T, ActionError>>),
 }
 
@@ -74,8 +86,16 @@ impl<T: Message + Default + 'static> Store<T> {
         data: T,
         encode: Encode<T>,
     ) -> Result<Receiver<ActionResult>, ActionError> {
+        self.patch(move |source| encode(&data, source))
+    }
+
+    // Different sections of a single file share the same writer and baseline.
+    pub(crate) fn patch(
+        &mut self,
+        encode: impl FnOnce(Option<&[u8]>) -> Result<Vec<u8>, ActionError> + Send + 'static,
+    ) -> Result<Receiver<ActionResult>, ActionError> {
         let (tx, rx) = async_channel::bounded(1);
-        self.enqueue(Write::Save(data, encode, tx))?;
+        self.enqueue(Write::Save(Box::new(encode), tx))?;
         Ok(rx)
     }
 
@@ -90,6 +110,15 @@ impl<T: Message + Default + 'static> Store<T> {
         Ok(rx)
     }
 
+    #[cfg(test)]
+    pub(crate) fn flush(&mut self) {
+        if self.writer.is_some() {
+            let (tx, rx) = async_channel::bounded(1);
+            self.enqueue(Write::Flush(tx)).unwrap();
+            rx.recv_blocking().unwrap();
+        }
+    }
+
     fn enqueue(&mut self, request: Write<T>) -> Result<(), ActionError> {
         if self.writer.is_none() {
             let mut baseline = self.baseline.clone()?;
@@ -100,8 +129,12 @@ impl<T: Message + Default + 'static> Store<T> {
                 .spawn(move || {
                     while let Ok(request) = rx.recv_blocking() {
                         match request {
-                            Write::Save(data, encode, reply) => {
-                                let result = encode(&data, baseline.as_deref())
+                            #[cfg(test)]
+                            Write::Flush(tx) => {
+                                let _ = tx.try_send(());
+                            }
+                            Write::Save(encode, reply) => {
+                                let result = encode(baseline.as_deref())
                                     .and_then(|bytes| write(&path, &mut baseline, bytes))
                                     .map_or_else(ActionResult::failed, |_| {
                                         ActionResult::completed()

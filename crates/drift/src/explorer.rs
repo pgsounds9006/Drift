@@ -1,10 +1,19 @@
+mod address;
+mod analysis;
 mod controls;
+mod directory;
 mod file_action;
+mod file_history;
+mod list_action;
 mod rename;
+mod shortcuts;
 mod tabs;
 mod transfer;
+mod trash;
 pub(crate) use controls::control_name;
 pub(crate) use file_action::FileAction;
+use file_history::{Direction, FileHistory};
+pub(crate) use list_action::{ListInput, LocalAction};
 pub(crate) use tabs::TabMemory;
 
 use std::{
@@ -15,14 +24,15 @@ use std::{
 };
 
 use drift_core::{
-    InternalUri, transition,
+    InternalPage, InternalUri, transition,
     v1::{
         ActionError, ActionResult, DirectoryError, DirectoryEvent, Empty, Event, ListDirectory,
-        Outcome, SearchAvailability, SessionState, Shortcut, ShortcutDrag, ShortcutEdit,
+        Location, Outcome, SearchAvailability, SessionState, Shortcut, ShortcutDrag, ShortcutEdit,
         ShortcutOutcome, Shortcuts, SnapshotRef, directory_event::Update, effect::Command,
         event::Action, shortcut_edit::Operation,
     },
 };
+use futures_util::future::{Either, select};
 use gpui_kit::{
     AppContext, ClickEvent, Context, Entity, FocusHandle, Focusable, KeyDownEvent, MouseMoveEvent,
     Pixels, Point, ScrollStrategy, Subscription, Task, UniformListScrollHandle, Window,
@@ -31,7 +41,7 @@ use gpui_kit::{
 
 use crate::{
     filesystem::{self, location},
-    listing::{self, Column, Listing, Rows},
+    listing::{self, Column, Listing, ListingOrigin, Rows, ScanId, SnapshotId},
     localization::{Locale, Message, text},
     settings::Settings,
 };
@@ -51,6 +61,7 @@ fn action_message(error: ActionError) -> Message {
         ActionError::AccessDenied => text::ACTION_DENIED,
         ActionError::NoAssociation => text::ACTION_NO_ASSOCIATION,
         ActionError::Unavailable => text::ACTION_UNAVAILABLE,
+        ActionError::TrashUnavailable => text::TRASH_UNAVAILABLE,
         ActionError::ExpiredChoice => text::ACTION_EXPIRED,
         ActionError::Disabled => text::ACTION_DISABLED,
         ActionError::NoSubmenu => text::ACTION_NO_SUBMENU,
@@ -72,16 +83,20 @@ fn storage_notice(error: ActionError) -> Notice {
 pub struct Explorer {
     pub session: SessionState,
     pub(crate) tab_memory: Option<TabMemory>,
+    pub(crate) placement: Option<crate::window_state::Placement>,
     pub listings: HashMap<u64, Listing>,
     pub tab_scroll: UniformListScrollHandle,
     pub tab_buttons: crate::view::TabButtons,
     pub panes: crate::view::PaneWidths,
     pub(crate) column_drag: Option<crate::view::columns::ColumnDrag>,
-    pub page: Option<InternalUri>,
+    pub page: Option<InternalPage>,
+    pub(crate) window_id: String,
+    file_history: FileHistory,
     return_focus: Option<FocusHandle>,
     pub category_scroll: UniformListScrollHandle,
     pub(crate) recent: crate::search::Recent,
     pub(crate) add_menu: crate::view::AddMenu,
+    pub(crate) folder_sizes: listing::FolderSizes,
     pub settings: Settings,
     pub locale: Locale,
     pub host: filesystem::Host,
@@ -89,7 +104,9 @@ pub struct Explorer {
     pub tree: crate::tree::FolderTree,
     cut_keys: HashSet<Vec<u8>>,
     pub address: Entity<InputState>,
+    pub(crate) completion: Option<address::Completion>,
     pub(crate) rename: Option<rename::Edit>,
+    created: Option<rename::CreatedFolder>,
     pub focus: FocusHandle,
     pub(crate) type_ahead: crate::view::TypeAhead,
     pub notice: Option<Notice>,
@@ -98,12 +115,12 @@ pub struct Explorer {
     pub address_pressed: bool,
     pub address_hover: Option<Range<usize>>,
     pub(crate) next_snapshot: u64,
-    pub(crate) next_query: u64,
     _input_subscription: Subscription,
     notice_timer: Option<Task<()>>,
     clipboard_reply: Option<Task<()>>,
     queued_paste: Option<PathBuf>,
     open_reply: Option<Task<()>>,
+    address_probe: Option<Task<()>>,
     transfers_in_flight: usize,
     deleting: bool,
     pub progress: crate::feedback::Progress,
@@ -113,6 +130,7 @@ pub struct Explorer {
     pub tab_drop: Option<drift_core::v1::MoveTab>,
     pub insertion: Option<crate::tree::Insertion>,
     pub edge_scroll: Option<Task<()>>,
+    pub(crate) hover_tab: Option<(u64, Task<()>)>,
     pub menu_session: Option<crate::menu::MenuSession>,
 }
 
@@ -136,6 +154,7 @@ impl Explorer {
         view.locale = Locale::from_preference(&view.settings.values.ui_language);
         view.locale.activate_components();
         view.recent = recent;
+        view.restore_folder_sizes(cx);
         view.open_tabs(folders, window, cx);
         if let Some(error) = read_error {
             let notice = match error {
@@ -164,6 +183,7 @@ impl Explorer {
             window,
             |this, input, event: &InputEvent, window, cx| match event {
                 InputEvent::PressEnter { .. } => {
+                    this.completion = None;
                     let text = input.read(cx).value();
                     this.submit_address(&text, window, cx);
                 }
@@ -175,12 +195,17 @@ impl Explorer {
                     this.reset_address(window, cx);
                     cx.notify();
                 }
-                _ => {}
+                InputEvent::Change => {
+                    this.address_probe = None;
+                    this.filter_completion(window, cx);
+                }
             },
         );
         Self {
             session: SessionState::default(),
+            window_id: uuid::Uuid::new_v4().simple().to_string(),
             tab_memory: None,
+            placement: None,
             listings: HashMap::new(),
             tab_scroll: UniformListScrollHandle::new(),
             tab_buttons: Default::default(),
@@ -189,8 +214,10 @@ impl Explorer {
             page: None,
             return_focus: None,
             category_scroll: UniformListScrollHandle::new(),
+            file_history: FileHistory::default(),
             recent: Default::default(),
             add_menu: Default::default(),
+            folder_sizes: Default::default(),
             settings: Settings::default(),
             locale: Locale::english(),
             tree: crate::tree::FolderTree::new(&host.places, shortcuts, cx),
@@ -203,7 +230,9 @@ impl Explorer {
                 }),
             host,
             address,
+            completion: None,
             rename: None,
+            created: None,
             focus: cx.focus_handle(),
             type_ahead: Default::default(),
             notice: None,
@@ -212,12 +241,12 @@ impl Explorer {
             address_pressed: false,
             address_hover: None,
             next_snapshot: 0,
-            next_query: 0,
             _input_subscription: subscription,
             notice_timer: None,
             clipboard_reply: None,
             queued_paste: None,
             open_reply: None,
+            address_probe: None,
             transfers_in_flight: 0,
             deleting: false,
             progress: Default::default(),
@@ -227,15 +256,20 @@ impl Explorer {
             menu_session: None,
             insertion: None,
             edge_scroll: None,
+            hover_tab: None,
         }
     }
 
-    pub fn path(&self) -> PathBuf {
+    pub(crate) fn current_path(&self) -> Option<PathBuf> {
         self.session
             .active_tab()
             .and_then(|tab| tab.location())
             .and_then(filesystem::path)
-            .expect("Drift opens filesystem locations")
+    }
+
+    #[cfg(test)]
+    pub(crate) fn path(&self) -> PathBuf {
+        self.current_path().expect("expected a filesystem location")
     }
 
     pub fn active(&self) -> &Listing {
@@ -244,19 +278,18 @@ impl Explorer {
 
     // Keep the tab strip at the same fitted width when a page covers this tab.
     pub fn tab_has_tree(&self) -> bool {
-        self.active().search.is_none()
+        self.session
+            .active_tab()
+            .and_then(|t| t.navigation())
+            .is_some()
     }
 
     pub fn show_page(
         &mut self,
-        page: Option<InternalUri>,
+        page: Option<InternalPage>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if page == Some(InternalUri::History) {
-            self.dispatch(Action::OpenRecent(Empty {}), window, cx);
-            return;
-        }
         self.add_menu = Default::default();
         self.recent.confirm_clear = false;
         self.type_ahead = Default::default();
@@ -288,11 +321,11 @@ impl Explorer {
             );
         }
         self.page = page;
-        if page == Some(InternalUri::Settings) {
+        if page == Some(InternalPage::Settings) {
             self.configure_launch(None, cx);
             self.configure_quick(None, cx);
         }
-        self.appearance_controls(page, window, cx);
+        self.settings_controls(page, window, cx);
         self.reset_address(window, cx);
         if page.is_none()
             && let Some(focus) = self.return_focus.take()
@@ -304,116 +337,27 @@ impl Explorer {
         cx.notify();
     }
 
-    pub fn submit_address(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let entered = crate::platform::address_input(text);
-        if InternalUri::has_scheme(entered) {
-            if let Some(page) = InternalUri::parse(entered) {
-                self.show_page(Some(page), window, cx);
-            } else {
-                self.notify(Notice::Error(text::ADDRESS_INVALID), cx);
-            }
-            return;
-        }
-        if entered.is_empty() {
-            self.notify(Notice::Error(text::PATH_REQUIRED), cx);
-            return;
-        }
-        let current = self.path();
-        // An unchanged, lossy display label must never replace a native name.
-        if self.active().search.is_none() && text == current.to_string_lossy() {
-            if self.page.is_some() {
-                self.show_page(None, window, cx);
-            } else {
-                self.dispatch(Action::Refresh(Empty {}), window, cx);
-            }
-            return;
-        }
-        let path = crate::platform::resolve(Some(&current), Path::new(entered));
-        self.dispatch(Action::Navigate(location(&path)), window, cx);
+    pub(crate) fn transferring(&self) -> bool {
+        self.transfers_in_flight > 0
     }
 
-    fn reset_address(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.address_hover = None;
-        let text = match self.page {
-            Some(page) => page.as_str().to_owned(),
-            None => self.path().to_string_lossy().into_owned(),
-        };
-        self.address.update(cx, |input, cx| {
-            let end = text.len();
-            input.set_value(text, window, cx);
-            input.set_selected_range(end..end, cx);
-        });
-    }
-
-    fn edit_address(&self, window: &mut Window, cx: &mut Context<Self>) {
-        self.address.update(cx, |input, cx| {
-            input.focus(window, cx);
-            input.select_all(window, cx);
-        });
-    }
-
-    pub fn address_move(
-        &mut self,
-        event: &MouseMoveEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let input = self.address.read(cx);
-        let hover = if self.page.is_none()
-            && event.pressed_button.is_none()
-            && !input.focus_handle(cx).is_focused(window)
-            && input.selected_range().is_empty()
-        {
-            ancestor_at(&self.path(), input, event.position).map(|(_, range)| range)
-        } else {
-            None
-        };
-        if hover != self.address_hover {
-            self.address_hover = hover;
-            cx.notify();
-        }
-    }
-
-    pub fn address_click(
-        &mut self,
-        event: &ClickEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if !std::mem::take(&mut self.address_pressed) {
-            return;
-        }
-        if let ClickEvent::Mouse(click) = event {
-            let delta = click.up.position - click.down.position;
-            if delta.x.abs() >= gpui_kit::px(3.) || delta.y.abs() >= gpui_kit::px(3.) {
-                return;
-            }
-        }
-        let input = self.address.read(cx);
-        if !input.selected_range().is_empty() {
-            return;
-        }
-        if self.page.is_none()
-            && let Some((target, _)) = ancestor_at(&self.path(), input, event.position())
-        {
-            self.dispatch(Action::Navigate(location(&target)), window, cx);
-        } else {
-            self.edit_address(window, cx);
-        }
+    pub(crate) fn file_work_pending(&self) -> bool {
+        self.transferring() || self.queued_paste.is_some() || self.clipboard_reply.is_some()
     }
 
     pub fn pending(&self) -> bool {
         if self.page.is_some() {
             return false;
         }
-        self.transfers_in_flight > 0
+        self.transferring()
             || self.open_reply.is_some()
+            || self.address_probe.is_some()
             || self.clipboard_reply.is_some()
-            || self.active().search.as_ref().is_some_and(|s| s.pending())
+            || self.active().search().is_some_and(|s| s.pending())
             || (self.tab_has_tree() && self.tree.is_loading())
             || matches!(
-                self.session.active_tab().unwrap().load,
-                Some(drift_core::v1::tab::Load::Pending(_))
+                self.session.active_tab().unwrap().directory_load(),
+                Some(drift_core::v1::navigation_session::Load::Pending(_))
             )
             || self.menu_session.as_ref().is_some_and(|m| m.is_loading())
     }
@@ -452,98 +396,6 @@ impl Explorer {
             self.cut_keys = keys;
             cx.notify();
         }
-    }
-
-    pub fn put_shortcut(&mut self, path: &Path, gap: usize, cx: &mut Context<Self>) {
-        self.apply_shortcut(
-            ShortcutEdit {
-                target: Some(crate::tree::shortcut(path)),
-                operation: Some(Operation::Put(gap as u64)),
-            },
-            cx,
-        );
-    }
-
-    pub fn unpin(&mut self, path: &Path, cx: &mut Context<Self>) {
-        self.apply_shortcut(
-            ShortcutEdit {
-                target: Some(crate::tree::shortcut(path)),
-                operation: Some(Operation::Remove(Empty {})),
-            },
-            cx,
-        );
-    }
-
-    pub fn apply_shortcut(&mut self, edit: ShortcutEdit, cx: &mut Context<Self>) {
-        let pin = match edit.operation {
-            Some(Operation::Put(_)) if self.settings.values.pin_in_system_favorites => {
-                edit.target.clone()
-            }
-            _ => None,
-        };
-        let Some(outcome) = self.edit_shortcut(edit, cx) else {
-            return;
-        };
-        self.save_with_pin(pin.filter(|_| outcome == ShortcutOutcome::Added), cx);
-    }
-
-    pub fn edit_shortcut(
-        &mut self,
-        edit: ShortcutEdit,
-        cx: &mut Context<Self>,
-    ) -> Option<ShortcutOutcome> {
-        let outcome = self.tree.edit(edit, &self.host.places, cx);
-        let message = match outcome {
-            ShortcutOutcome::Added => text::SHORTCUT_ADDED,
-            ShortcutOutcome::Moved => text::SHORTCUT_MOVED,
-            ShortcutOutcome::Removed => text::SHORTCUT_REMOVED,
-            _ => return None,
-        };
-        self.notify(Notice::Message(message), cx);
-        Some(outcome)
-    }
-
-    #[cfg(feature = "onboarding")]
-    pub fn save_shortcuts(&mut self, cx: &mut Context<Self>) {
-        self.save_with_pin(None, cx);
-    }
-
-    fn save_with_pin(&mut self, pin: Option<Shortcut>, cx: &mut Context<Self>) {
-        let Some(store) = self.host.shortcuts.as_mut() else {
-            return;
-        };
-        let reply = match store.save(self.tree.snapshot()) {
-            Ok(reply) => reply,
-            Err(error) => return self.notify(storage_notice(error), cx),
-        };
-        // Each successful edit owns its reply. Immediately adding a second
-        // folder must not cancel the first one's pending pin.
-        cx.spawn(async move |view, cx| {
-            if let Some(error) = reply.recv().await.unwrap_or_default().failure() {
-                let _ = view.update(cx, |this, cx| this.notify(storage_notice(error), cx));
-                return;
-            }
-            let Some(Shortcut {
-                folder: Some(folder),
-                key,
-            }) = pin
-            else {
-                return;
-            };
-            let task = view.read_with(cx, |this, _| {
-                (this.settings.values.pin_in_system_favorites
-                    && this.tree.shortcut_state().pinned(&key))
-                .then(|| (this.host.pin_favorite)(folder))
-            });
-            if let Ok(Some(task)) = task
-                && task.await.is_err()
-            {
-                let _ = view.update(cx, |this, cx| {
-                    this.notify(Notice::Error(text::PIN_FAVORITE_FAILED), cx)
-                });
-            }
-        })
-        .detach();
     }
 
     pub(crate) fn watch_action(
@@ -622,6 +474,7 @@ impl Explorer {
             return;
         }
         if let Action::OpenTab(target) | Action::Navigate(target) = &action
+            && !target.is_trash()
             && filesystem::path(target).is_none()
         {
             self.notify(Notice::Error(text::FOLDER_UNSUPPORTED), cx);
@@ -633,6 +486,10 @@ impl Explorer {
         let copy = matches!(action, Action::CopyPath(_));
         let reorder = matches!(action, Action::MoveTab(_));
         let refresh = matches!(action, Action::Refresh(_));
+        let opening = action.is_open_request();
+        if refresh && self.active().analysis().is_some() {
+            return self.rescan(cx);
+        }
         if refresh && self.is_recent() {
             self.sync_recents(cx);
             return;
@@ -640,14 +497,11 @@ impl Explorer {
         if refresh {
             self.host.places.refresh();
             self.tree.retry_failed_checks(cx);
+            self.tree.refresh_hints();
         }
-        if refresh && self.active().search.is_some() {
+        if refresh && self.active().search().is_some() {
             self.menu_session = None;
-            self.refresh_search(
-                self.session.active_tab_id,
-                self.active().displayed_request,
-                cx,
-            );
+            self.refresh_search(self.listing_origin(), cx);
             return;
         }
         let active_before = self.session.active_tab_id;
@@ -657,20 +511,13 @@ impl Explorer {
             None
         };
         let new_visit = matches!(&action, Action::Navigate(location)
-            if self.session.active_tab().is_some_and(|tab| tab.is_virtual() || tab.location() != Some(location)));
+            if self.session.active_tab().is_some_and(|tab| tab.location() != Some(location)));
         let visit = new_visit
             || matches!(
                 action,
                 Action::OpenTab(_) | Action::Back(_) | Action::Forward(_)
             );
-        let reveal_tab = matches!(
-            action,
-            Action::OpenTab(_)
-                | Action::OpenSearch(_)
-                | Action::OpenRecent(_)
-                | Action::ActivateTab(_)
-                | Action::CloseTab(_)
-        );
+        let reveal_tab = opening || matches!(action, Action::ActivateTab(_) | Action::CloseTab(_));
         let remember = reveal_tab
             || matches!(
                 action,
@@ -691,7 +538,6 @@ impl Explorer {
         }
 
         let id = self.session.active_tab_id;
-        let search = self.session.active_tab().unwrap().is_virtual();
         if reveal_tab || id != active_before {
             self.recent.activated(id, closed);
             self.recent.clock = None;
@@ -704,17 +550,21 @@ impl Explorer {
         }
         self.listings
             .retain(|id, _| self.session.tabs.iter().any(|tab| tab.id == *id));
-        self.listings.entry(id).or_default().sort.folders_first =
-            self.settings.values.folders_first;
+        self.listings
+            .entry(id)
+            .or_insert_with(|| Listing::for_tab(self.session.active_tab().unwrap()))
+            .sort
+            .folders_first = self.settings.values.folders_first;
         if new_visit && id == active_before {
             self.listings.get_mut(&id).unwrap().discard_forward();
         }
         if !copy {
             self.add_menu = Default::default();
             self.rename = None;
+            self.created = None;
             self.page = None;
             self.return_focus = None;
-            self.appearance_controls(None, window, cx);
+            self.settings_controls(None, window, cx);
             self.type_ahead = Default::default();
             self.notice = None;
             self.open_reply = None;
@@ -723,7 +573,8 @@ impl Explorer {
             self.area = None;
             self.reset_address(window, cx);
             self.focus.focus(window, cx);
-            if search || (self.active().field.is_some() && effects.is_empty()) {
+            if self.active().is_query_tab() || (self.active().field.is_some() && effects.is_empty())
+            {
                 self.focus_query(window, cx);
             }
         }
@@ -731,9 +582,12 @@ impl Explorer {
             self.column_drag = None;
         }
         self.run_effects(id, effects, cx);
+        if reveal_tab {
+            self.activate_analysis(opening, cx);
+        }
         if visit
-            && !search
             && let Some(view) = self.listings.get_mut(&id)
+            && view.is_directory()
             && view.scan.is_some()
         {
             view.visit_started = Some(self.recent.timestamp());
@@ -764,7 +618,7 @@ impl Explorer {
                 Command::ListDirectory(request) => self.load(id, request, cx),
                 Command::CancelDirectory(cancelled) => {
                     for view in self.listings.values_mut() {
-                        if view.request_id == cancelled {
+                        if view.scan_id == Some(ScanId(cancelled)) {
                             view.scan = None;
                         }
                     }
@@ -779,218 +633,11 @@ impl Explorer {
         }
     }
 
-    fn load(&mut self, id: u64, request: ListDirectory, cx: &mut Context<Self>) {
-        let request_id = request.request_id;
-        let key = request
-            .location
-            .as_ref()
-            .and_then(filesystem::path)
-            .map(|path| {
-                self.tree.opening(&path);
-                crate::platform::path_key(&path)
-            })
-            .unwrap_or_default();
-        let view = self.listings.get_mut(&id).unwrap();
-        let tab = self.session.tabs.iter().find(|tab| tab.id == id).unwrap();
-        view.start_request(request_id, tab.cursor, tab.snapshot.is_none(), cx);
-        view.folder_key = key;
-        view.sort = self.settings.sort_for(&view.folder_key);
-        view.visit_started = None;
-        let rx = match self.host.read(request) {
-            Ok(rx) => rx,
-            Err(error) => return self.receive(id, request_id, 1, Err(error), cx),
-        };
-
-        view.scan = Some(cx.spawn(async move |this, cx| {
-            let mut rows = Rows::default();
-            let mut sequence = 0;
-            loop {
-                sequence += 1;
-                let batch = rx.recv().await.unwrap_or(Err(DirectoryError::Io));
-                let batch = match batch {
-                    Ok(batch) if batch.request_id == request_id => batch,
-                    Ok(_) => continue,
-                    Err(error) => {
-                        let _ = this.update(cx, |this, cx| {
-                            this.receive(id, request_id, sequence, Err(error), cx)
-                        });
-                        break;
-                    }
-                };
-                let mut entries = batch.entries;
-                loop {
-                    let Ok(Some(order)) = this.read_with(cx, |this, _| {
-                        this.listings
-                            .get(&id)
-                            .filter(|v| v.request_id == request_id)
-                            .map(|v| v.sort)
-                    }) else {
-                        return;
-                    };
-                    let next = cx
-                        .background_executor()
-                        .spawn(async move { listing::append_sorted(rows, entries, order) })
-                        .await;
-                    rows = match next {
-                        Ok(rows) => rows,
-                        Err(error) => {
-                            let _ = this.update(cx, |this, cx| {
-                                this.receive(id, request_id, sequence, Err(error), cx)
-                            });
-                            return;
-                        }
-                    };
-                    let published = this.update(cx, |this, cx| {
-                        if this.listings.get(&id).is_some_and(|v| v.sort != order) {
-                            return false;
-                        }
-                        this.receive(
-                            id,
-                            request_id,
-                            sequence,
-                            Ok((rows.clone(), batch.complete)),
-                            cx,
-                        );
-                        true
-                    });
-                    if !matches!(published, Ok(false)) {
-                        break;
-                    }
-                    entries = Vec::new();
-                }
-                if batch.complete {
-                    break;
-                }
-            }
-        }));
-    }
-
-    fn receive(
-        &mut self,
-        id: u64,
-        request_id: u64,
-        sequence: u64,
-        payload: Result<(Rows, bool), DirectoryError>,
-        cx: &mut Context<Self>,
-    ) {
-        let update = match &payload {
-            Ok((rows, complete)) => {
-                self.next_snapshot += 1;
-                let snapshot = SnapshotRef {
-                    id: self.next_snapshot,
-                    entry_count: rows.len() as u64,
-                };
-                if *complete {
-                    Update::Completed(snapshot)
-                } else {
-                    Update::Progress(snapshot)
-                }
-            }
-            Err(error) => Update::Failed((*error).into()),
-        };
-        let reply = DirectoryEvent {
-            request_id,
-            sequence,
-            update: Some(update),
-        };
-        let accepted = self.reduce(Action::Directory(reply)).is_some();
-        if accepted
-            && payload.is_ok()
-            && let Some(started) = self
-                .listings
-                .get_mut(&id)
-                .and_then(|view| view.visit_started.take())
-        {
-            self.record_visit(id, started, cx);
-        }
-        if accepted && let Some(view) = self.listings.get_mut(&id) {
-            view.sorting = None;
-            if view.displayed_request != request_id || payload.is_err() {
-                view.begin_snapshot(request_id);
-                if self.session.active_tab_id == id {
-                    self.area = None;
-                    if self
-                        .rename
-                        .as_ref()
-                        .is_some_and(|edit| edit.tree_item.is_none())
-                    {
-                        self.rename = None;
-                    }
-                }
-                if self.session.active_tab_id == id
-                    && self
-                        .menu_session
-                        .as_ref()
-                        .is_some_and(|menu| menu.row_targets.is_some())
-                {
-                    self.menu_session = None;
-                }
-            }
-            let complete = matches!(payload, Ok((_, true)));
-            let finished = complete || payload.is_err();
-            if payload.is_err() {
-                view.cancel_restore();
-            }
-            view.set_rows(payload.map(|(rows, _)| rows).unwrap_or_default(), id, cx);
-            if complete && view.reveal.is_none() {
-                view.finish_request(id, cx);
-            }
-            if complete && !view.filtering() && view.reveal.is_some() && !view.reveal_if_present() {
-                view.reveal = None;
-                if self.session.active_tab_id == id && view.filter.is_none() {
-                    self.notify(Notice::Error(text::SEARCH_HIT_MISSING), cx);
-                }
-            }
-            if complete && id == self.session.active_tab_id {
-                self.flush_directory(cx);
-            }
-            if finished {
-                self.plan_checks(cx);
-            }
-            cx.notify();
-        }
-    }
-
-    pub fn sort(&mut self, column: Column, cx: &mut Context<Self>) {
-        let id = self.session.active_tab_id;
-        let view = self.listings.get_mut(&id).unwrap();
-        view.sort.toggle(column);
-        self.settings.folders.set_sort(&view.folder_key, view.sort);
-        self.resort(id, cx);
-    }
-
-    pub(crate) fn resort(&mut self, id: u64, cx: &mut Context<Self>) {
-        let view = self.listings.get_mut(&id).unwrap();
-        let order = view.sort;
-        let rows = view.source().clone();
-        let source = self
-            .session
-            .tabs
-            .iter()
-            .find(|t| t.id == id)
-            .unwrap()
-            .snapshot;
-        view.sorting = Some(cx.spawn(async move |this, cx| {
-            let sorted = cx
-                .background_executor()
-                .spawn(async move { listing::sorted(rows, order) })
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                let current = this.session.tabs.iter().find(|tab| tab.id == id);
-                if current.is_some_and(|tab| tab.snapshot == source)
-                    && let Some(view) = this.listings.get_mut(&id)
-                    && view.sort == order
-                {
-                    view.sorting = None;
-                    view.set_rows(sorted, id, cx);
-                    cx.notify();
-                }
-            });
-        }));
-        cx.notify();
-    }
-
     pub fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.page == Some(InternalPage::Shortcuts) && self.keyboard_editor_key(event, window, cx)
+        {
+            return;
+        }
         if self.recent.confirm_clear && self.page.is_none() && event.keystroke.key == "escape" {
             self.recent.confirm_clear = false;
             cx.stop_propagation();
@@ -1030,15 +677,22 @@ impl Explorer {
             .as_ref()
             .filter(|_| self.page.is_none())
             .map(|field| field.input.read(cx));
-        if input.is_composing() || field.is_some_and(|f| f.is_composing()) {
+        if input.is_composing()
+            || field.is_some_and(|f| f.is_composing())
+            || self.type_ahead.is_composing()
+        {
             return;
         }
         let editing = input.focus_handle(cx).is_focused(window);
         let typing = field.is_some_and(|f| f.focus_handle(cx).is_focused(window));
+        let has_field = field.is_some();
         let results = !editing && (typing || self.focus.is_focused(window));
-        let global = self.active().search.is_some();
         let stroke = &event.keystroke;
         let modifiers = stroke.modifiers;
+        if editing && self.completion.is_some() && self.completion_key(event, cx) {
+            cx.stop_propagation();
+            return;
+        }
         if modifiers.control
             || modifiers.alt
             || modifiers.platform
@@ -1060,6 +714,11 @@ impl Explorer {
         {
             // A remap of an application command must not steal editing keys
             // from the address or search field.
+            if stroke.key == "backspace"
+                && (editing || typing || (self.page.is_some() && !self.focus.is_focused(window)))
+            {
+                return;
+            }
             if (editing || typing)
                 && !modifiers.alt
                 && (matches!(
@@ -1070,7 +729,11 @@ impl Explorer {
             {
                 return;
             }
-            let (command, tab) = (binding.command(), binding.tab_index);
+            let (command, position) = (binding.command(), binding.position());
+            use drift_core::v1::control_binding::Command as Key;
+            if (editing || typing) && matches!(command, Key::NewFolder | Key::Undo | Key::Redo) {
+                return;
+            }
             if let Some(action) = FileAction::for_command(command) {
                 if self.page.is_none() && !editing && !typing && self.menu_session.is_none() {
                     self.type_ahead = Default::default();
@@ -1079,7 +742,7 @@ impl Explorer {
                     }
                     cx.stop_propagation();
                 }
-            } else if event.is_held || self.invoke_control(command, tab, window, cx) {
+            } else if event.is_held || self.invoke_control(command, position, window, cx) {
                 cx.stop_propagation();
             }
             return;
@@ -1087,7 +750,6 @@ impl Explorer {
         if self.page.is_none()
             && self.menu_session.is_none()
             && results
-            && !global
             && !modifiers.control
             && !modifiers.alt
             && !modifiers.platform
@@ -1099,6 +761,9 @@ impl Explorer {
                 .move_cursor(&stroke.key, modifiers.shift)
         {
             self.type_ahead = Default::default();
+            if self.is_recent() {
+                self.focus.focus(window, cx);
+            }
             cx.stop_propagation();
             cx.notify();
             return;
@@ -1124,32 +789,15 @@ impl Explorer {
             return;
         }
         match shortcut {
-            "escape" if field.is_some() && self.menu_session.is_none() => {
+            "escape" if has_field && self.menu_session.is_none() => {
                 self.dismiss_query(window, cx);
                 cx.stop_propagation();
             }
-            "up" | "down" if results && global => {
-                self.step_result(stroke.key == "down", cx);
-                if self.is_recent() {
-                    self.focus.focus(window, cx);
-                }
-                cx.stop_propagation();
-            }
-            "enter" if results && global => {
+            "enter" if results => {
                 if !event.is_held {
-                    self.open_result(false, window, cx);
+                    self.invoke_selection(ListInput::Activate, window, cx);
                 }
                 cx.stop_propagation();
-            }
-            "enter" if results && !event.is_held => {
-                let view = self.active();
-                let Some(selected) = view.selection.single() else {
-                    return;
-                };
-                if let Some(row) = view.rows.iter().find(|row| row.ordinal == selected) {
-                    cx.stop_propagation();
-                    self.open_item(self.path().join(&row.name), row.directory, window, cx);
-                }
             }
             "escape" if self.focus.is_focused(window) => {
                 let view = self.listings.get_mut(&self.session.active_tab_id).unwrap();
@@ -1160,30 +808,5 @@ impl Explorer {
             }
             _ => {}
         }
-    }
-}
-
-// GPUI measures the displayed UTF-8 range, while navigation keeps the native path.
-fn ancestor_at<'a>(
-    current: &'a Path,
-    input: &InputState,
-    position: Point<Pixels>,
-) -> Option<(std::borrow::Cow<'a, Path>, Range<usize>)> {
-    let (offset, _) = input.index_for_mouse_position(position);
-    let (target, range) = crate::platform::address_link(current, offset)?;
-    let bounds = input.range_to_bounds(&range)?;
-    (position.x >= bounds.left() && position.x <= bounds.right()).then_some((target, range))
-}
-
-#[cfg(test)]
-impl Explorer {
-    // Deliver one final snapshot before the test executor runs the filter.
-    pub(crate) fn receive_test_snapshot(
-        &mut self,
-        request: u64,
-        rows: Rows,
-        cx: &mut Context<Self>,
-    ) {
-        self.receive(self.session.active_tab_id, request, 1, Ok((rows, true)), cx);
     }
 }

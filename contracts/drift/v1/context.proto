@@ -1,7 +1,7 @@
 syntax = "proto3";
 package drift.v1;
 
-import "drift/v1/item.proto";
+import "drift/v1/path.proto";
 
 // Keep the original current-context message name for installed 0.3 servers.
 message ReadCurrentContext {}
@@ -26,7 +26,7 @@ message ReadResource {
 }
 
 // A single response to the outstanding read. Reject missing/mismatched IDs
-// and missing outcomes. Keep wire-incompatible changes in a new package.
+// and outcomes for a different resource or tab. Keep wire-incompatible changes in a new package.
 message CurrentContextReply {
   fixed64 request_id = 1;
   ContextResult result = 2;
@@ -95,6 +95,8 @@ message SettingsContext {
   map<string, uint32> design = 17;
   bool show_modified = 18;
   bool show_size = 19;
+  optional bool show_navigation_buttons = 20;
+  optional uint32 drag_extra_width = 21; // Absent means through the last visible column.
 }
 
 message ContextBinding {
@@ -103,7 +105,7 @@ message ContextBinding {
 }
 
 message LocationsContext {
-  repeated PathValue folders = 1; // Visible user shortcuts in sidebar order.
+  repeated PathValue folders = 1; // Visible Custom Locations in display order.
 }
 
 message HistoryContext {
@@ -156,9 +158,18 @@ message ContextSelection {
   }
 }
 
+// Public projection of the original path and kind. Keep the v1 wire layout
+// but exclude operation evidence, including when reading older messages.
+message ContextItem {
+  PathValue path = 1;
+  ItemKind kind = 2;
+  reserved 3;
+  reserved "expected_identity";
+}
+
 message ResolvedSelection {
   // All selected items, independent of display order. Empty means confirmed empty.
-  repeated ItemTarget items = 1;
+  repeated ContextItem items = 1;
 }
 
 enum SelectionUnavailableReason {

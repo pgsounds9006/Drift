@@ -1,32 +1,46 @@
 //! The session owns tab identities and locations. Only visible rows need icons and captions.
 use super::*;
-use drift_core::v1::{MoveTab, TabHint, placement_preview::Effect};
+use drift_core::v1::{MoveTab, TabHint};
 
 type ButtonPosition<T> = std::rc::Rc<std::cell::Cell<Option<T>>>;
+const TAB_ROW: &str = "tab-row";
 
 #[derive(Default)]
 pub(crate) struct TabButtons {
     pub add: ButtonPosition<Point<Pixels>>,
     pub close: ButtonPosition<(u64, Point<Pixels>)>,
+    active_bounds: ButtonPosition<Bounds<Pixels>>,
+}
+
+#[derive(Clone, Copy)]
+enum SideAction {
+    Files,
+    Settings,
+    Category(InternalPage),
 }
 
 impl Explorer {
-    pub(super) fn tab_target(&self, tab_id: u64, at: Point<Pixels>) -> Option<MoveTab> {
+    // Reordering and opening a hovered tab must agree after scrolling and pixel snapping.
+    pub(super) fn tab_at(&self, at: Point<Pixels>) -> Option<(usize, Pixels)> {
         let scroll = self.tab_scroll.0.borrow();
         let viewport = scroll.base_handle.bounds();
         if !viewport.contains(&at) {
             return None;
         }
         let y = at.y - viewport.top() - scroll.base_handle.offset().y;
-        let height = TWO_LINE_HEIGHT * self.settings.scale();
+        let height = scroll.base_handle.bounds_for_item(0)?.size.height;
         let row = (f32::from(y) / f32::from(height)) as usize;
+        Some((row, y - height * (row as f32 + 0.5)))
+    }
+
+    pub(super) fn tab_target(&self, tab_id: u64, at: Point<Pixels>) -> Option<MoveTab> {
+        let (row, offset) = self.tab_at(at)?;
         let gap = if let Some(target) = self.session.tabs.get(row) {
-            let center = height * (row as f32 + 0.5);
             // A drop exactly on an adjacent row's centre moves past that row.
-            let after = if (y - center).abs() <= px(0.5) {
+            let after = if offset.abs() <= px(0.5) {
                 self.session.tabs[..row].iter().any(|tab| tab.id == tab_id)
             } else {
-                y > center
+                offset > px(0.)
             };
             if target.id == tab_id {
                 return None;
@@ -40,7 +54,7 @@ impl Explorer {
             gap: gap as u64,
         };
         let preview = self.session.tab_placement(movement)?.preview();
-        (preview.effect() == Effect::Move).then_some(movement)
+        preview.changes_order().then_some(movement)
     }
 
     fn drop_tab(&mut self, source: &DragSource, window: &mut Window, cx: &mut Context<Self>) {
@@ -58,10 +72,10 @@ impl Explorer {
         p: Palette,
         width: Pixels,
         height: Pixels,
-        show_keys: bool,
+        window: &Window,
         cx: &Context<Self>,
     ) -> Div {
-        let page = self.page;
+        let page = self.page.filter(|page| *page != InternalPage::OpenTabs);
         let (id, label, scroll, count) = if page.is_some() {
             (
                 "categories",
@@ -90,7 +104,8 @@ impl Explorer {
         if previous > height + px(0.5) {
             scroll.scroll_to_item(selected.unwrap_or(0), ScrollStrategy::Nearest);
         }
-        let occupied = TWO_LINE_HEIGHT * p.zoom * count as f32;
+        let pitch = window.pixel_snap(TWO_LINE_HEIGHT * p.zoom);
+        let occupied = pitch * count as f32;
         let drop = self
             .tab_drop
             .filter(|_| page.is_none() && cx.has_active_drag());
@@ -103,11 +118,11 @@ impl Explorer {
         let rows = uniform_list(
             "tab-rows",
             count,
-            cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+            cx.processor(move |this, range: std::ops::Range<usize>, window, cx| {
                 range
                     .map(|i| match page {
-                        Some(active) => this.category_tab(pages::CATEGORIES[i], active, p, cx),
-                        None => this.session_tab(i, show_keys, close_inset, p, cx),
+                        Some(_) => this.category_tab(pages::CATEGORIES[i], p, cx),
+                        None => this.session_tab(i, window.modifiers(), close_inset, p, cx),
                     })
                     .collect()
             }),
@@ -124,20 +139,17 @@ impl Explorer {
             .w_full()
             .h(height)
             .child(rows)
-            .when_some(selected, |strip, index| {
+            .when_some(selected, |strip, _| {
                 // Paint outside the list's clip so the first tab can curve into the header.
-                let scroll = scroll.clone();
+                let active = self.tab_buttons.active_bounds.clone();
                 strip.child(
                     canvas(
                         |_, _, _| (),
                         move |bounds, _, window, _| {
-                            let offset = scroll.0.borrow().base_handle.offset().y;
-                            let top = bounds.top() + TWO_LINE_HEIGHT * p.zoom * index + offset;
-                            let bottom =
-                                top + TWO_LINE_HEIGHT * p.zoom - design::ROW_GAP.pixels(&p.design);
-                            for (y, direction) in [(top, -1.), (bottom, 1.)] {
+                            let Some(row) = active.take() else { return };
+                            for (y, direction) in [(row.top(), -1.), (row.bottom(), 1.)] {
                                 if (bounds.top()..=bounds.bottom()).contains(&y) {
-                                    tab_corner(point(bounds.right(), y), direction, p, window);
+                                    tab_corner(point(row.right(), y), direction, p, window);
                                 }
                             }
                         },
@@ -161,7 +173,7 @@ impl Explorer {
             })
             .when_some(drop, |strip, movement| {
                 let offset = scroll.0.borrow().base_handle.offset().y;
-                let y = TWO_LINE_HEIGHT * p.zoom * movement.gap as f32 + offset;
+                let y = pitch * movement.gap as f32 + offset;
                 strip.child(
                     div()
                         .id("tab-gap")
@@ -184,80 +196,93 @@ impl Explorer {
             .h_full()
             .flex_shrink_0()
             .child(list)
-            .child(self.mode_button(cx))
+            .child(self.mode_button(p, cx))
     }
 
-    fn mode_button(&self, cx: &Context<Self>) -> Div {
-        let (id, name, tooltip, symbol, next) = if self.page.is_some() {
-            (
-                "back-to-files",
-                self.locale.text(text::TABS_BACK),
-                self.locale.text(text::TABS_BACK_TOOLTIP).to_owned(),
-                IconName::ArrowLeft,
-                None,
-            )
+    fn mode_button(&self, p: Palette, cx: &Context<Self>) -> Div {
+        let (icon, name, action) = if self.page.is_some() {
+            (IconName::ArrowLeft, text::TABS_BACK, SideAction::Files)
         } else {
             (
-                "settings",
-                self.locale.text(text::TABS_SETTINGS),
-                keys::title(self, Control::Settings),
                 IconName::Settings,
-                Some(InternalUri::Settings),
+                text::TABS_SETTINGS,
+                SideAction::Settings,
             )
         };
         horizontal()
-            .h(tab_footer_height() * self.settings.scale())
+            .h(tab_footer_height() * p.zoom)
             .flex_shrink_0()
-            .px(PANE_INSET)
-            .child(
-                Button::new(id)
-                    .ghost()
-                    .w_full()
-                    .h(FOOTER_BUTTON_HEIGHT * self.settings.scale())
-                    .accessibility_label(name)
-                    .tooltip(tooltip)
-                    .child(
-                        horizontal()
-                            .w_full()
-                            .gap(ICON_GAP)
-                            .child(marker_slot().child(icon(symbol)))
-                            .child(div().min_w_0().truncate().child(name)),
-                    )
-                    .on_click(cx.listener(move |this, _, w, cx| this.show_page(next, w, cx))),
-            )
+            .child(self.navigation_item(icon, self.locale.text(name), action, p, cx))
     }
 
-    fn category_tab(
+    fn category_tab(&self, page: InternalPage, p: Palette, cx: &Context<Self>) -> Div {
+        let (name, icon) = pages::label(page, self.locale);
+        self.navigation_item(icon, name, SideAction::Category(page), p, cx)
+    }
+
+    // These are the same navigation controls in both modes. Only category
+    // destinations participate in persistent selection and the active seam.
+    fn navigation_item(
         &self,
-        page: InternalUri,
-        active: InternalUri,
+        symbol: impl Into<Icon>,
+        name: &'static str,
+        action: SideAction,
         p: Palette,
         cx: &Context<Self>,
     ) -> Div {
-        let (name, symbol) = pages::label(page, self.locale);
-        tab_row(
-            page.as_str(),
+        let (id, tooltip, destination) = match action {
+            SideAction::Settings => (
+                "settings",
+                keys::title(self, Control::Settings),
+                Some(InternalPage::Settings),
+            ),
+            SideAction::Files => (
+                "back-to-files",
+                self.locale.text(text::TABS_BACK_TOOLTIP).to_owned(),
+                None,
+            ),
+            SideAction::Category(page) => (page.as_str(), name.to_owned(), Some(page)),
+        };
+        let category = matches!(action, SideAction::Category(_));
+        let selected = category && destination == self.page;
+        let (row, target, feedback) = tab_row(
+            id,
             name,
-            page == active,
+            selected.then_some(&self.tab_buttons.active_bounds),
             p,
-            |target| {
-                target
-                    .focusable()
-                    .tab_stop(true)
-                    .focus_visible(|style| style.bg(p.selected))
-                    .child(marker_slot().child(icon(symbol).text_color(p.dim)))
-                    .child(div().flex_1().truncate().child(name))
-                    .tooltip(move |w, cx| Tooltip::new(name).build(w, cx))
-                    .on_click(cx.listener(move |this, _, w, cx| this.show_page(Some(page), w, cx)))
-            },
-            None,
+            cx,
+        );
+        row.child(
+            target
+                .when(!category, |el| el.role(Role::Button))
+                .pr(PANE_INSET)
+                .focusable()
+                .tab_stop(true)
+                .focus_visible(|s| s.underline())
+                // Focus consumes mouse-down on the way up. Keep the state
+                // inside that target, which already starts at the row inset.
+                .relative()
+                .children(feedback.map(|layer| layer.left_0()))
+                .child(marker_slot().child(icon(symbol).text_color(p.dim)))
+                .child(div().flex_1().truncate().child(name))
+                .tooltip(move |w, cx| Tooltip::new(tooltip.clone()).build(w, cx))
+                .on_click(cx.listener(move |this, _, w, cx| this.show_page(destination, w, cx)))
+                .on_key_down(cx.listener(move |this, event: &KeyDownEvent, w, cx| {
+                    if event.keystroke.modifiers == Modifiers::default()
+                        && matches!(event.keystroke.key.as_str(), "enter" | "space")
+                    {
+                        cx.stop_propagation();
+                        this.show_page(destination, w, cx);
+                    }
+                }))
+                .test_support(),
         )
     }
 
     fn session_tab(
         &self,
         index: usize,
-        show_keys: bool,
+        modifiers: Modifiers,
         close_inset: Pixels,
         p: Palette,
         cx: &Context<Self>,
@@ -265,22 +290,24 @@ impl Explorer {
         let tab = &self.session.tabs[index];
         let id = tab.id;
         let active = id == self.session.active_tab_id;
-        let recent = matches!(tab.load, Some(Load::Recent(_)));
-        let symbol = if recent {
-            gpui_kit::assets::IconName::Clock
+        let recent = tab.recent().is_some();
+        let symbol = if tab.analysis().is_some() {
+            gpui_kit::assets::IconName::ChartPie
+        } else if tab.is_trash() {
+            gpui_kit::assets::IconName::Trash
+        } else if recent {
+            gpui_kit::assets::IconName::RotateCcwClock
         } else {
             gpui_kit::assets::IconName::Search
         };
-        let folder =
-            (!tab.is_virtual()).then(|| tab.location().and_then(path).expect("filesystem tab"));
-        let query = self
-            .listings
-            .get(&id)
-            .and_then(|v| v.search.as_ref())
-            .map(|s| s.query.clone())
-            .unwrap_or_default();
-        let full = if let Some(folder) = &folder {
+        let folder = tab.location().and_then(path);
+        let query = tab.search().map(|s| s.query.clone()).unwrap_or_default();
+        let full = if let Some(session) = tab.analysis() {
+            self.analysis_title(session)
+        } else if let Some(folder) = &folder {
             folder.to_string_lossy().into_owned()
+        } else if tab.is_trash() {
+            self.locale.text(text::TRASH_TITLE).to_owned()
         } else if recent {
             self.locale.text(text::SETTINGS_HISTORY).to_owned()
         } else if query.is_empty() {
@@ -288,7 +315,9 @@ impl Explorer {
         } else {
             text::search_tab_label(self.locale, query.as_str())
         };
+        let show_keys = keys::show_hints(modifiers);
         let hint = TabHint {
+            alt: keys::show_alt_hints(modifiers),
             index: index as u32,
             active,
             control: show_keys,
@@ -309,7 +338,7 @@ impl Explorer {
                 .into_any_element()
         });
         let view = cx.entity();
-        let drag_name = if recent {
+        let drag_name = if recent || tab.is_trash() || tab.analysis().is_some() {
             full.clone()
         } else if query.is_empty() {
             self.locale.text(text::SEARCH_GLOBAL).to_owned()
@@ -328,54 +357,66 @@ impl Explorer {
         };
         let close = (self.session.tabs.len() > 1)
             .then(|| self.tab_close(id, active, show_keys, p, cx).mr(close_inset));
-        tab_row(
+        let (row, target, feedback) = tab_row(
             ("tab", id),
             full.clone(),
-            active,
+            active.then_some(&self.tab_buttons.active_bounds),
             p,
-            |target| {
-                target
-                    .when_some(folder.as_deref(), |el, path| {
-                        Self::drop_target(el, path, p.selected, cx)
-                    })
-                    // The tab strip only consumes the ID. A folder tab may also
-                    // offer its original native path to the shortcut destination.
-                    .on_drag(DragSource::Tab(id), move |_, offset, window, cx| {
-                        let preview = view.update(cx, |view, cx| {
-                            if let Some(folder) = &folder {
-                                view.begin_shortcut(crate::tree::shortcut(folder), cx);
-                                let mut preview =
-                                    DragPreview::new(view, folder, offset, window.scale_factor());
-                                preview.tab_strip = Some(view.tab_scroll.clone());
-                                preview
-                            } else {
-                                view.clear_drag();
-                                DragPreview {
-                                    name: drag_name.clone(),
-                                    locale: view.locale,
-                                    item: PreviewItem::Virtual(symbol),
-                                    offset,
-                                    tab_strip: None,
-                                }
+            cx,
+        );
+        // File tabs include the separate close slot in their feedback.
+        let row = row.children(feedback);
+        row.when_some(folder.as_deref(), |row, path| {
+            Self::file_target(row, path, FileDrops::for_tab(tab), tab_feedback, p, cx)
+        })
+        .when(tab.is_trash(), |row| {
+            Self::trash_target(row, tab_feedback, p, cx)
+        })
+        .child(
+            target
+                // The tab strip only consumes the ID. A folder tab may also
+                // offer its original native path to the shortcut destination.
+                .on_drag(DragSource::Tab(id), move |_, offset, window, cx| {
+                    let preview = view.update(cx, |view, cx| {
+                        if let Some(folder) = &folder {
+                            view.begin_shortcut(crate::tree::shortcut(folder), cx);
+                            let mut preview =
+                                DragPreview::new(view, folder, offset, window.scale_factor());
+                            preview.tab_strip = Some(view.tab_scroll.clone());
+                            preview
+                        } else {
+                            view.clear_drag();
+                            DragPreview {
+                                name: drag_name.clone(),
+                                name_end: view.settings.values.name_ellipsis_at_end,
+                                locale: view.locale,
+                                item: PreviewItem::Virtual(symbol),
+                                offset,
+                                tab_strip: None,
                             }
-                        });
-                        cx.new(|_| preview)
-                    })
-                    .tooltip(move |w, cx| path_tooltip(full.clone(), w, cx))
-                    .on_click(cx.listener(move |this, _, w, cx| {
+                        }
+                    });
+                    cx.new(|_| preview)
+                })
+                .tooltip(move |w, cx| path_tooltip(full.clone(), w, cx))
+                .on_click(
+                    cx.listener(move |this, _, w, cx| {
                         this.dispatch(Intent::ActivateTab(id), w, cx)
-                    }))
-                    .child(marker)
-                    .child(caption)
-                    .when(matches!(tab.load, Some(Load::Pending(_))), |el| {
-                        el.child(Spinner::new().xsmall().color(p.dim))
-                    })
-                    .when(matches!(tab.load, Some(Load::Failed(_))), |el| {
-                        el.child(icon(IconName::TriangleAlert).text_color(p.error))
-                    })
-            },
-            close,
+                    }),
+                )
+                .child(marker)
+                .child(caption)
+                .when(
+                    matches!(tab.directory_load(), Some(Load::Pending(_))),
+                    |el| el.child(Spinner::new().xsmall().color(p.dim)),
+                )
+                .when(
+                    matches!(tab.directory_load(), Some(Load::Failed(_))),
+                    |el| el.child(icon(IconName::TriangleAlert).text_color(p.error)),
+                )
+                .test_support(),
         )
+        .when_some(close, |row, close| row.gap(TIGHT_GAP).child(close))
         .when(
             cx.has_active_drag() && self.tab_drop.is_some_and(|m| m.tab_id == id),
             |row| row.opacity(0.45),
@@ -399,7 +440,7 @@ impl Explorer {
             return Some(badge);
         }
         let title = keys::title(self, binding.command());
-        let request = self.active().request_id;
+        let request = self.active().scan_id;
         Some(
             horizontal()
                 .id(("tab-terminal", id))
@@ -412,7 +453,8 @@ impl Explorer {
                 .h(TWO_LINE_HEIGHT * p.zoom - ROW_GAP)
                 .flex_shrink_0()
                 .rounded(ROW_RADIUS)
-                .hover(|el| el.bg(p.hover))
+                .hover(|el| el.bg(p.states.hover))
+                .active(|el| el.bg(p.states.pressed))
                 .child(
                     div()
                         .id(("terminal-icon", id))
@@ -427,7 +469,7 @@ impl Explorer {
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(move |this, _, w, cx| {
                     cx.stop_propagation();
-                    if this.session.active_tab_id == id && this.active().request_id == request {
+                    if this.session.active_tab_id == id && this.active().scan_id == request {
                         this.invoke_control(Control::Terminal, None, w, cx);
                     }
                 }))
@@ -486,7 +528,7 @@ impl Explorer {
             })
             .when(
                 !active && !self.settings.values.always_show_close_buttons,
-                |el| el.invisible().group_hover("tab-row", |el| el.visible()),
+                |el| el.invisible().group_hover(TAB_ROW, |el| el.visible()),
             )
             .child(close)
     }
@@ -533,51 +575,73 @@ fn tab_corner(at: Point<Pixels>, direction: f32, p: Palette, window: &mut Window
     }
 }
 
-// The surface owns the hover and selection paint. Only the main target
+// The surface owns the active background and seam. Only the main target
 // activates the tab, so a close control never activates the wrong folder.
-fn tab_row(
+// Footer actions, settings categories and folder tabs share the same text baseline and icon slot.
+fn tab_content(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
-    active: bool,
     p: Palette,
-    populate: impl FnOnce(Stateful<Div>) -> Stateful<Div>,
-    close: Option<Div>,
-) -> Div {
-    // A shortcut badge and the centered icon share a fixed-width slot.
+) -> Stateful<Div> {
     let marker_padding = (keys::SLOT - ICON_SIZE) * p.zoom * 0.5;
-    let target = horizontal()
+    horizontal()
         .id(id)
-        .role(Role::Tab)
         .aria_label(label)
-        .aria_selected(active)
         .flex_1()
         .h_full()
         .pl(PANE_INSET - marker_padding)
         .gap(ICON_GAP - marker_padding)
         .body_text()
-        .text_color(p.ink);
-    let body = horizontal()
+        .text_color(p.ink)
+}
+
+// The connected workspace and the temporary state are different surfaces.
+// Even after auto-activation, the state ends before the seam with four round corners.
+fn tab_feedback(p: Palette) -> Div {
+    list_surface(p).left(PANE_INSET).right(PANE_INSET)
+}
+
+fn tab_row(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    active: Option<&ButtonPosition<Bounds<Pixels>>>,
+    p: Palette,
+    cx: &App,
+) -> (Div, Stateful<Div>, Option<Stateful<Div>>) {
+    let id = id.into();
+    let target = tab_content(id.clone(), label, p)
+        .role(Role::Tab)
+        .aria_selected(active.is_some());
+    let row = horizontal()
+        .group(TAB_ROW)
         .relative()
-        .size_full()
-        .when(active, |body| {
-            let radius = design::ROW_RADIUS.pixels(&p.design);
+        .w_full()
+        .h(TWO_LINE_HEIGHT * p.zoom)
+        .pl(PANE_INSET)
+        .when_some(active, |body, bounds| {
+            let bounds = bounds.clone();
+            // UniformList rounds its row pitch before positioning each item.
+            // The first child is the actual painted surface, excluding the gap.
             body.child(
                 row_background(p)
-                    .rounded_tl(radius)
-                    .rounded_bl(radius)
+                    .left(PANE_INSET)
+                    .rounded_tl(design::ROW_RADIUS.pixels(&p.design))
+                    .rounded_bl(design::ROW_RADIUS.pixels(&p.design))
                     .bg(p.paper)
                     .border_t(DIVIDER_WIDTH)
                     .border_l(DIVIDER_WIDTH)
                     .border_b(DIVIDER_WIDTH)
                     .border_color(p.tab_border),
             )
-        })
-        .child(populate(target).test_support())
-        .when_some(close, |body, close| body.gap(TIGHT_GAP).child(close));
-    horizontal()
-        .group("tab-row")
-        .w_full()
-        .h(TWO_LINE_HEIGHT * p.zoom)
-        .pl(PANE_INSET)
-        .child(body)
+            .on_children_prepainted(move |children, _, _| bounds.set(children.first().copied()))
+        });
+    let feedback = (!cx.has_active_drag()).then(|| {
+        tab_feedback(p)
+            .id((id, "feedback"))
+            .when(active.is_none(), |surface| {
+                surface.group_hover(TAB_ROW, |style| style.bg(p.states.hover))
+            })
+            .group_active(TAB_ROW, |style| style.bg(p.states.pressed))
+    });
+    (row, target, feedback)
 }

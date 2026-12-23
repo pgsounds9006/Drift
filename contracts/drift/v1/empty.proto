@@ -1,0 +1,5 @@
+syntax = "proto3";
+package drift.v1;
+
+// Presence of a oneof branch is the entire value.
+message Empty {}

@@ -7,7 +7,8 @@ use std::{
 };
 
 use drift_core::v1::{
-    ActionError, ActionResult, DirectoryError, PathValue, path_value::Representation,
+    ActionError, ActionResult, DirectoryEntry, DirectoryError, PathValue,
+    path_value::Representation,
 };
 use gpui_kit::RenderImage;
 use image::RgbaImage;
@@ -34,64 +35,52 @@ use windows::{
 
 use crate::filesystem::OpenReply;
 
-#[path = "windows/appearance.rs"]
 mod appearance;
-#[path = "windows/identity.rs"]
-mod identity;
-pub(crate) use identity::entries;
-#[path = "windows/watch.rs"]
-mod watch;
-pub use appearance::{attach_window, set_window_mode};
-pub(crate) use watch::Subscription;
-#[path = "windows/clipboard.rs"]
 mod clipboard;
-pub use clipboard::{can_paste, item_commands, watch_cut_items};
-#[path = "windows/cloud.rs"]
 mod cloud;
-pub use cloud::{checked_artwork, may_be_placeholder, sync_roots};
-#[path = "windows/drives.rs"]
-mod drives;
-pub(crate) use drives::{drive_info, drives, watch_drives};
-#[path = "windows/items.rs"]
-mod items;
-#[path = "windows/launch.rs"]
-pub(crate) mod launch;
-#[path = "windows/sta.rs"]
-mod sta;
-#[path = "windows/terminal.rs"]
-mod terminal;
-pub use terminal::{open_terminal, terminal_folder};
-#[path = "windows/transfer.rs"]
-mod transfer;
-pub use transfer::{mutable_items, mutable_path, transfers, valid_name};
-#[path = "windows/context_menu/mod.rs"]
 mod context_menu;
-pub use context_menu::menu_provider;
+mod drives;
 #[cfg(feature = "everything")]
-#[path = "windows/everything.rs"]
 pub mod everything;
-#[path = "windows/icon_resource.rs"]
 mod icon_resource;
-#[path = "windows/network.rs"]
+mod identity;
+mod items;
+pub(crate) mod launch;
 mod network;
-#[path = "windows/paths.rs"]
 mod paths;
-#[path = "windows/presentation.rs"]
 mod presentation;
-pub(crate) fn context_requests(
-    window: &gpui_kit::Window,
-) -> Option<(String, async_channel::Receiver<drift_ipc::Request>)> {
-    drift_ipc::listen(presentation::handle(window)?)
-}
-#[path = "windows/quick_access.rs"]
 pub(crate) mod quick_access;
-#[path = "windows/region.rs"]
 pub mod region;
-pub use network::{has_shares, shares};
+mod registry_watch;
+mod sta;
+mod terminal;
+mod transfer;
+pub(crate) mod trash;
+mod watch;
+
+pub use appearance::{attach_window, set_window_mode};
+pub use clipboard::{can_paste, item_commands, watch_cut_items};
+pub use cloud::{checked_artwork, sync_roots};
+#[cfg(test)]
+pub(crate) use context_menu::isolated_menu_provider;
+pub use context_menu::menu_provider;
+pub(crate) use drives::{directory_slots, drive_info, drives, watch_drives};
+pub(crate) use identity::{entries, index};
+pub use network::{has_shares, named_server, server_addresses, shares};
 #[cfg(feature = "onboarding")]
 pub use paths::ancestors;
+pub(crate) use paths::{address_drive, address_path, address_variable};
 pub use paths::{address_link, drive_letter, folder_name, parent, resolve, server, split_root};
 pub use presentation::{redraw_after_delay, redraw_on_change, redraw_on_input, set_busy};
+pub use terminal::{open_terminal, terminal_folder};
+pub use transfer::{DropSources, mutable_items, mutable_path, transfers, valid_name};
+pub(crate) use watch::Subscription;
+
+pub(crate) fn context_requests(
+    window: &gpui_kit::Window,
+) -> Option<async_channel::Receiver<drift_ipc::Request>> {
+    drift_ipc::listen(presentation::handle(window)?)
+}
 
 pub(crate) fn edit_keybindings(path: &Path) -> std::io::Result<()> {
     let windows = std::env::var_os("SystemRoot").ok_or(std::io::ErrorKind::NotFound)?;
@@ -109,16 +98,24 @@ pub fn background_worker() {
     let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN) };
 }
 
-pub fn is_directory_entry(entry: &std::fs::DirEntry) -> std::io::Result<bool> {
-    use std::os::windows::fs::FileTypeExt;
-    let kind = entry.file_type()?;
-    Ok(kind.is_dir() || kind.is_symlink_dir())
+pub fn entry_metadata(metadata: &std::fs::Metadata) -> DirectoryEntry {
+    use std::os::windows::fs::MetadataExt;
+    entry_attributes(metadata.file_attributes())
 }
 
-pub fn is_hidden(metadata: &std::fs::Metadata) -> bool {
-    use std::os::windows::fs::MetadataExt;
-    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_HIDDEN;
-    metadata.file_attributes() & FILE_ATTRIBUTE_HIDDEN != 0
+// ID enumeration, fallback reads, watcher updates and child probes must classify
+// the attributes from the same directory record without opening the item.
+fn entry_attributes(bits: u32) -> DirectoryEntry {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_SYSTEM,
+    };
+    DirectoryEntry {
+        directory: bits & FILE_ATTRIBUTE_DIRECTORY != 0,
+        hidden: bits & FILE_ATTRIBUTE_HIDDEN != 0,
+        system_managed: bits & FILE_ATTRIBUTE_SYSTEM != 0,
+        may_be_placeholder: cloud::needs_check(bits),
+        ..Default::default()
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -328,12 +325,28 @@ pub fn copy_text(request: crate::filesystem::ClipboardText<'_>) -> ActionResult 
 pub fn native_error(code: i32) -> Option<DirectoryError> {
     match code {
         53 | 64 | 67 | 1231 | 1722 | 2250 | 2310 | 2351 => Some(DirectoryError::Disconnected),
-        121 => Some(DirectoryError::TimedOut),
+        121 | 1460 | 10060 => Some(DirectoryError::TimedOut),
         _ => None,
     }
 }
 
+pub(crate) fn icon_session() -> Option<impl Drop> {
+    sta::Apartment::new().ok()
+}
+
+pub fn recycled_icon(token: &[u8], pixels: u16) -> Option<Arc<RenderImage>> {
+    let path = Path::new(std::str::from_utf8(identity::trash_location(token)?).ok()?);
+    if !drives::local(path) || identity::trash_id(path).as_deref() != Some(token) {
+        return None;
+    }
+    load_icon(path, pixels)
+}
+
 pub fn load_icon(path: &Path, pixels: u16) -> Option<Arc<RenderImage>> {
+    if let Some(bitmap) = icon_resource::item(path, pixels) {
+        return Some(crate::icons::render_rgba(bitmap));
+    }
+    // Preserve the image factory fallback for paths the shell lookup rejects.
     let icon = file_icon_provider::get_file_icon(path, pixels).ok()?;
     let bitmap = RgbaImage::from_raw(icon.width, icon.height, icon.pixels)?;
     Some(crate::icons::render_rgba(bitmap))

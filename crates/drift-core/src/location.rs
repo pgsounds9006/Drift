@@ -11,6 +11,16 @@ impl From<PathValue> for Location {
 }
 
 impl Location {
+    pub fn trash() -> Self {
+        Self {
+            kind: Some(Kind::Trash(crate::v1::Empty {})),
+        }
+    }
+
+    pub fn is_trash(&self) -> bool {
+        matches!(self.kind, Some(Kind::Trash(_)))
+    }
+
     /// Keep old event logs readable without making new producers use that codec.
     #[allow(deprecated)]
     pub fn path_value(&self) -> Option<Cow<'_, PathValue>> {
@@ -24,6 +34,6 @@ impl Location {
     }
 
     pub(super) fn valid(&self) -> bool {
-        matches!(self.kind, Some(Kind::Trash(_))) || self.path_value().is_some_and(|v| v.valid())
+        self.is_trash() || self.path_value().is_some_and(|v| v.valid())
     }
 }

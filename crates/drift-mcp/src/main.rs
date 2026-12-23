@@ -11,15 +11,16 @@ use drift_context::v1::{ContextError, ReadTabContext, TabRef, read_resource::Que
 const CURRENT: &str = "drift://current";
 const JSON: &str = "application/json";
 
-const TABS: &str = "drift://tabs";
+const TABS: &str = TabRef::COLLECTION;
 const SETTINGS: &str = "drift://settings";
 const APPEARANCE: &str = "drift://settings/appearance";
+const INTERACTION: &str = "drift://settings/interaction";
 const TAB_SETTINGS: &str = "drift://settings/tabs";
 const SHORTCUTS: &str = "drift://settings/shortcuts";
 const LOCATIONS: &str = "drift://locations";
 const HISTORY: &str = "drift://history";
 const ABOUT: &str = "drift://about";
-const TAB_TEMPLATE: &str = "drift://tabs/{id}";
+const TAB_TEMPLATE: &str = TabRef::TEMPLATE;
 
 const RESOURCES: &[(&str, &str, &str)] = &[
     (
@@ -35,7 +36,7 @@ const RESOURCES: &[(&str, &str, &str)] = &[
     (
         LOCATIONS,
         "Locations",
-        "Folders saved in the Drift sidebar, in display order.",
+        "Custom Locations in display order, excluding Default Locations.",
     ),
     (
         HISTORY,
@@ -45,7 +46,12 @@ const RESOURCES: &[(&str, &str, &str)] = &[
     (
         SETTINGS,
         "Settings",
-        "General settings, appearance, tab preferences and keyboard shortcuts. Update addresses are omitted.",
+        "General settings, interaction, appearance, tab preferences and keyboard shortcuts. Update addresses are omitted.",
+    ),
+    (
+        INTERACTION,
+        "Interaction",
+        "Back and Forward buttons and file drag area. A null extra width uses the visible columns.",
     ),
     (
         APPEARANCE,
@@ -59,7 +65,7 @@ const RESOURCES: &[(&str, &str, &str)] = &[
     ),
     (
         SHORTCUTS,
-        "Keyboard shortcuts",
+        "Keyboard Shortcuts",
         "Effective command bindings including user overrides.",
     ),
     (
@@ -69,17 +75,6 @@ const RESOURCES: &[(&str, &str, &str)] = &[
     ),
 ];
 
-fn tab_id(window: &str, id: u64) -> String {
-    format!("{window}-{id}")
-}
-
-fn valid_window(window: &str) -> bool {
-    window.len() == 32
-        && window
-            .bytes()
-            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-}
-
 fn query(uri: &str) -> Option<Query> {
     Some(match uri {
         CURRENT => Query::Current(Default::default()),
@@ -87,25 +82,12 @@ fn query(uri: &str) -> Option<Query> {
         LOCATIONS => Query::Locations(Default::default()),
         HISTORY => Query::History(Default::default()),
         ABOUT => Query::About(Default::default()),
-        SETTINGS | APPEARANCE | TAB_SETTINGS | SHORTCUTS => Query::Settings(Default::default()),
-        _ => {
-            let (window, digits) = uri.strip_prefix("drift://tabs/")?.split_once('-')?;
-            if !valid_window(window)
-                || !digits
-                    .as_bytes()
-                    .first()
-                    .is_some_and(|d| matches!(d, b'1'..=b'9'))
-                || digits.len() > 20
-            {
-                return None;
-            }
-            Query::Tab(ReadTabContext {
-                tab: Some(TabRef {
-                    window_id: window.to_owned(),
-                    tab_id: digits.parse().ok()?,
-                }),
-            })
+        SETTINGS | INTERACTION | APPEARANCE | TAB_SETTINGS | SHORTCUTS => {
+            Query::Settings(Default::default())
         }
+        _ => Query::Tab(ReadTabContext {
+            tab: Some(TabRef::from_uri(uri)?),
+        }),
     })
 }
 
@@ -159,9 +141,9 @@ impl ServerHandler for Drift {
         let uri = request.uri;
         let unknown = || ErrorData::resource_not_found("Unknown or closed Drift resource", None);
         let read = query(&uri).ok_or_else(unknown)?;
-        let value = drift_ipc::read_resource(read.clone())
+        let value = drift_ipc::read_resource(read)
             .await
-            .and_then(|result| json::project(&uri, read, result))
+            .and_then(|result| json::project(&uri, result))
             .map_err(|reason| match reason {
                 ContextError::WindowNotFound | ContextError::TabNotFound => unknown(),
                 _ => ErrorData::internal_error(

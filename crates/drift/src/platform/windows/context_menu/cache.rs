@@ -2,13 +2,20 @@
 //! persistence. A cache miss never delays the first popup.
 use super::*;
 use crate::storage;
-use drift_core::v1::{MenuHint, MenuPreview, MenuPreviewCache};
 use lru::LruCache;
 use prost::Message;
 use std::{collections::HashSet, sync::Weak, thread};
+use wire::{MenuHint, MenuPreview, MenuPreviewCache};
+
+mod wire {
+    include!(concat!(env!("OUT_DIR"), "/drift.windows.v1.rs"));
+}
 
 const LIMIT: usize = 256;
 const MAX_BYTES: usize = 8 * 1024 * 1024;
+// Bound the cost of copying and sorting paths before the first popup.
+// An oversized group is queried normally, without keeping a partial key.
+const MAX_SELECTION_BYTES: usize = 256 * 1024;
 
 #[derive(Clone, Copy)]
 pub(super) enum Source {
@@ -22,6 +29,8 @@ pub(super) struct Category {
     pub extension: Option<OsString>,
     pub extended: bool,
     pub language: String,
+    // Only exact multi-selection previews hold names, and only in memory.
+    selection: Arc<[(OsString, MenuKind)]>,
 }
 
 impl Category {
@@ -34,7 +43,28 @@ impl Category {
         } else {
             None
         };
+        let mut selection = Vec::new();
+        if query.kind == MenuKind::Selection
+            && query
+                .items
+                .iter()
+                .map(|(path, _)| {
+                    path.as_os_str().len() + std::mem::size_of::<(OsString, MenuKind)>()
+                })
+                .sum::<usize>()
+                <= MAX_SELECTION_BYTES
+        {
+            selection.extend(
+                query
+                    .items
+                    .iter()
+                    .map(|(path, kind)| (path.as_os_str().to_owned(), *kind)),
+            );
+            // Canonicalize only the cache key. The live query keeps display order.
+            selection.sort_unstable();
+        }
         Self {
+            selection: selection.into(),
             kind: query.kind,
             extension,
             extended: query.extended,
@@ -72,12 +102,7 @@ impl Cache {
         if let Some(cache) = shared.upgrade() {
             return cache;
         }
-        let path = std::env::var_os("XDG_CACHE_HOME")
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute())
-            .or_else(dirs::cache_dir)
-            .filter(|p| p.is_absolute())
-            .map(|p| p.join("Drift").join("menu-v1.pb"));
+        let path = storage::cache_dir().map(|p| p.join("menu-v1.pb"));
         let cache = Self::new(path);
         *shared = Arc::downgrade(&cache);
         cache
@@ -118,7 +143,25 @@ impl Cache {
     }
 
     pub(super) fn save(&self, key: Category, source: Source, path: &Path, hints: Vec<Hint>) {
+        if key.kind == MenuKind::Selection {
+            return;
+        }
         let hints: Arc<[Hint]> = hints.into_iter().filter(|h| h.reusable(path)).collect();
+        if self.remember(&key, source, &hints)
+            && let Some((send, _)) = &self.disk
+        {
+            let _ = send.try_send(Update { key, source, hints });
+        }
+    }
+
+    pub(super) fn remember_selection(&self, key: &Category, source: Source, hints: Vec<Hint>) {
+        debug_assert_eq!(key.kind, MenuKind::Selection);
+        if !key.selection.is_empty() {
+            self.remember(key, source, &hints.into());
+        }
+    }
+
+    fn remember(&self, key: &Category, source: Source, hints: &Arc<[Hint]>) -> bool {
         let mut memory = self.memory.lock().unwrap();
         let previous = &mut memory.get_or_insert_mut(key.clone(), Pages::default)[source as usize];
         if let Some(previous) = previous
@@ -128,12 +171,10 @@ impl Cache {
                 .zip(hints.iter())
                 .all(|(a, b)| a.unchanged(b))
         {
-            return;
+            return false;
         }
         *previous = Some(hints.clone());
-        if let Some((send, _)) = &self.disk {
-            let _ = send.try_send(Update { key, source, hints });
-        }
+        true
     }
 }
 
@@ -166,6 +207,7 @@ fn restore(memory: &Memory, cache: MenuPreviewCache) {
         }
         let key = Category {
             kind: entry.kind(),
+            selection: Default::default(),
             extension: entry.extension.map(Into::into),
             extended: entry.extended,
             language: entry.language,
@@ -307,9 +349,23 @@ fn apply_update(cache: &mut MenuPreviewCache, update: Update) -> bool {
 mod tests {
     use super::*;
 
+    #[test]
+    fn reads_existing_menu_v1_bytes_after_moving_the_cache_to_the_adapter() {
+        // Folder, ko, one classic hint with a verb and label.
+        let bytes = b"\x0a\x0e\x08\x02\x22\x02ko\x2a\x06\x0a\x01v\x12\x01L";
+        let cache = MenuPreviewCache::decode(&bytes[..]).unwrap();
+        let entry = &cache.entries[0];
+        assert_eq!(entry.kind(), MenuKind::Folder);
+        assert_eq!(entry.language, "ko");
+        assert_eq!(entry.classic[0].identity, b"v");
+        assert_eq!(entry.classic[0].label, "L");
+        assert_eq!(cache.encode_to_vec(), bytes);
+    }
+
     fn key(extension: &str) -> Category {
         Category {
             extension: Some(extension.into()),
+            selection: Default::default(),
             kind: MenuKind::File,
             extended: false,
             language: "ko".into(),
@@ -394,6 +450,56 @@ mod tests {
                 )
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn a_selection_preview_belongs_only_to_the_same_set_and_never_reaches_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("menu.pb");
+        let cache = Cache::new(Some(file.clone()));
+        let make = |second: &str, kind, reverse, extended| {
+            let mut items = vec![
+                (PathBuf::from(r"C:\work\a.txt"), MenuKind::File),
+                (PathBuf::from(second), kind),
+            ];
+            if reverse {
+                items.reverse();
+            }
+            Category::new(
+                &Query {
+                    kind: MenuKind::Selection,
+                    extended,
+                    items,
+                },
+                Locale::english(),
+            )
+        };
+        let path = r"C:\work\b.txt";
+        let selected = make(path, MenuKind::File, false, false);
+        let same = make(path, MenuKind::File, true, false);
+        let command = Hint {
+            label: "a.txt target".into(),
+            identity: Some(Identity::Classic("edit".into())),
+            enabled: true,
+            ..Default::default()
+        };
+        cache.remember_selection(&selected, Source::Classic, vec![command]);
+        assert_eq!(cache.get(&same, Source::Classic)[0].label, "a.txt target");
+        for other in [
+            make(r"C:\other\b.txt", MenuKind::File, false, false),
+            make(path, MenuKind::Folder, false, false),
+            make(path, MenuKind::File, false, true),
+            Category {
+                language: "other".into(),
+                ..same.clone()
+            },
+            key("txt"),
+        ] {
+            assert!(cache.get(&other, Source::Classic).is_empty());
+        }
+        assert!(cache.get(&same, Source::Packaged).is_empty());
+        drop(cache);
+        assert!(!file.exists());
     }
 
     #[test]
