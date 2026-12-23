@@ -1,7 +1,9 @@
 name: Release
-run-name: ${{ inputs.version && format('Release {0} v{1}', inputs.product, inputs.version) || format('Build {0} (no publish)', inputs.product) }}
+run-name: ${{ github.event_name == 'push' && 'Release updated products' || inputs.version && format('Release {0} v{1}', inputs.product, inputs.version) || format('Build {0} (no publish)', inputs.product) }}
 
 on:
+  push:
+    branches: [main]
   workflow_dispatch:
     inputs:
       product:
@@ -17,23 +19,88 @@ on:
         type: string
 
 permissions:
-  contents: write
-
-concurrency:
-  group: release-${{ inputs.product }}
-  cancel-in-progress: false
+  contents: read
 
 jobs:
+  plan:
+    if: github.repository == 'pgsounds9006/Drift' && github.repository_id == '1504534290' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      products: ${{ steps.select.outputs.products }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Select new versions
+        id: select
+        shell: python
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PRODUCT: ${{ inputs.product }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          import json, os, re, subprocess, tomllib
+          from pathlib import Path
+
+          manual = os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch"
+          products = {"Drift": ("drift", "v"), "MCP": ("drift-mcp", "mcp-v")}
+          selected = []
+          if manual and os.environ["PRODUCT"] not in products:
+              raise SystemExit("Unexpected product")
+          tags = subprocess.check_output(
+              ["gh", "api", "--paginate", f"repos/{os.environ['GITHUB_REPOSITORY']}/tags?per_page=100",
+               "--jq", ".[].name"], text=True
+          ).splitlines()
+
+          def numeric(value):
+              return tuple(map(int, value.split(".")))
+
+          for product, (package, prefix) in products.items():
+              if manual and product != os.environ["PRODUCT"]:
+                  continue
+              manifest = Path("crates", package, "Cargo.toml")
+              version = tomllib.loads(manifest.read_text(encoding="utf-8"))["package"]["version"]
+              if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
+                  raise SystemExit(f"Expected a stable version for {product}")
+              if manual and not os.environ["VERSION"]:
+                  selected.append({"product": product, "version": ""})
+                  continue
+              if manual and os.environ["VERSION"] != version:
+                  raise SystemExit(f"Expected {product} {version}")
+              published = [numeric(t.removeprefix(prefix)) for t in tags
+                           if re.fullmatch(prefix + r"[0-9]+\.[0-9]+\.[0-9]+", t)]
+              if published and numeric(version) <= max(published):
+                  print(f"Skip {product} {version} (already tagged or older)")
+                  continue
+              print(f"Release {product} {version}")
+              selected.append({"product": product, "version": version})
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              print("products=" + json.dumps(selected), file=output)
+
   release:
-    if: github.repository == 'pgsounds9006/Drift' && github.ref == 'refs/heads/main'
+    needs: plan
+    if: needs.plan.outputs.products != '' && needs.plan.outputs.products != '[]'
+    name: ${{ matrix.product }} ${{ matrix.version || '(no publish)' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.products) }}
+    concurrency:
+      group: release-${{ matrix.product }}
+      cancel-in-progress: false
+    permissions:
+      contents: write
     runs-on: windows-2025
     timeout-minutes: 60
     defaults:
       run:
         shell: pwsh
     env:
-      PRODUCT: ${{ inputs.product }}
-      VERSION: ${{ inputs.version }}
+      PRODUCT: ${{ matrix.product }}
+      VERSION: ${{ matrix.version }}
       DRIFT_STORE_PACKAGE_FAMILY: ${{ vars.DRIFT_STORE_PACKAGE_FAMILY }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -74,7 +141,7 @@ jobs:
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          key: windows-2025-x64-${{ inputs.product }}
+          key: windows-2025-x64-${{ matrix.product }}
           cache-bin: false
           cache-workspace-crates: false
 
@@ -103,7 +170,7 @@ jobs:
           if ($env:VERSION) { New-Item -ItemType Directory -Path $env:STAGE | Out-Null }
 
       - name: Prepare public installer
-        if: inputs.version != '' && inputs.product == 'Drift'
+        if: matrix.version != '' && matrix.product == 'Drift'
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           $stage = $env:STAGE
@@ -124,7 +191,7 @@ jobs:
           & "$env:BIN/drift-update.exe" prepare $stage $version crates/drift-update/resources/release-notes.toml
 
       - name: Prepare standalone MCP server
-        if: inputs.version != '' && inputs.product == 'MCP'
+        if: matrix.version != '' && matrix.product == 'MCP'
         run: |
           $exe = Get-Item "$env:BIN/drift-mcp.exe"
           if ($exe.VersionInfo.ProductName -cne 'Drift MCP' -or $exe.VersionInfo.ProductVersion -cne $env:VERSION) {
@@ -133,9 +200,9 @@ jobs:
           Copy-Item -LiteralPath $exe.FullName,'LICENSE' -Destination $env:STAGE
 
       - name: Sign the selected product
-        if: inputs.version != ''
+        if: matrix.version != ''
         env:
-          DRIFT_ACTIONS_KEY: ${{ secrets[inputs.product == 'Drift' && 'DRIFT_UPDATE_SIGNING_KEY' || 'DRIFT_PLUGIN_SIGNING_KEY'] }}
+          DRIFT_ACTIONS_KEY: ${{ secrets[matrix.product == 'Drift' && 'DRIFT_UPDATE_SIGNING_KEY' || 'DRIFT_PLUGIN_SIGNING_KEY'] }}
         run: |
           $bytes = [Convert]::FromBase64String($env:DRIFT_ACTIONS_KEY)
           $env:DRIFT_ACTIONS_KEY = $null
@@ -166,7 +233,7 @@ jobs:
           }
 
       - name: Verify the signed product
-        if: inputs.version != ''
+        if: matrix.version != ''
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           if ($env:PRODUCT -ceq 'Drift') {
@@ -177,7 +244,7 @@ jobs:
           }
 
       - name: Publish the confirmed version
-        if: inputs.version != ''
+        if: matrix.version != ''
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
