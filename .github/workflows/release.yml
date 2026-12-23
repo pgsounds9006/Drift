@@ -146,8 +146,15 @@ jobs:
           cache-workspace-crates: false
 
       - name: Test Windows x64
+        env:
+          RUST_BACKTRACE: '1'
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
+          # Use the runner's full path for Shell fixtures. Profile temp paths
+          # can use an 8.3 alias while Shell callbacks report the long name.
+          Write-Host "Test temp directory: $env:RUNNER_TEMP (profile temp used a short alias: $($env:TMP -match '~[0-9]'))"
+          $env:TMP = $env:RUNNER_TEMP
+          $env:TEMP = $env:RUNNER_TEMP
           if ($env:PRODUCT -ceq 'Drift') {
               cargo test --locked --workspace
           } else {
