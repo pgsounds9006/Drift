@@ -5,6 +5,7 @@ use gpui_kit::base::{ResizeHandleState, Transition, resize_handle, transition};
 const MIN_TABS: Pixels = px(136.);
 const MIN_TREE: Pixels = px(144.);
 const MIN_FILES: Pixels = px(220.);
+const MIN_ANALYSIS: Pixels = px(306.);
 
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) struct PaneWidths {
@@ -45,14 +46,14 @@ impl PaneWidths {
         }
     }
 
-    pub(super) fn fit(self, width: Pixels, show_tree: bool) -> Self {
+    pub(super) fn fit(self, width: Pixels, show_tree: bool, min_files: Pixels) -> Self {
         if !show_tree {
             return Self {
-                tabs: self.tabs.min((width - MIN_FILES).max(MIN_TABS)),
+                tabs: self.tabs.min((width - min_files).max(MIN_TABS)),
                 tree: px(0.),
             };
         }
-        let available = (width - MIN_FILES).max(MIN_TABS + MIN_TREE);
+        let available = (width - min_files).max(MIN_TABS + MIN_TREE);
         if self.tabs + self.tree <= available {
             return self;
         }
@@ -83,47 +84,43 @@ impl Divider {
     fn line(
         self,
         state: ResizeHandleState,
-        options: &Design,
+        options: &design::Resolved,
         window: &mut Window,
         cx: &mut App,
     ) -> AnyElement {
-        let duration = design::HOVER_MS.value(options);
+        let duration = options.hover_duration;
         let target = if state == ResizeHandleState::Idle {
             0_f32
         } else {
             1.
         };
-        let hover = if duration == 0 {
+        let hover = if duration.is_zero() {
             target
         } else {
             transition(
                 "divider-hover",
                 target,
-                Transition::new(Duration::from_millis(duration.into())),
+                Transition::new(duration),
                 window,
                 cx,
             )
         };
-        let radius = design::PANE_RADIUS.pixels(options);
-        let inset = design::DIVIDER_INSET.pixels(options);
+        let radius = options.pane_radius;
+        let inset = options.divider_inset;
         let theme = cx.theme();
         let (width, color) = match state {
             ResizeHandleState::Pressed => (
-                design::ACTIVE_WIDTH.pixels(options),
-                theme
-                    .caret
-                    .opacity(design::PRESSED_OPACITY.fraction(options)),
+                options.active_width,
+                theme.caret.opacity(options.pressed_opacity),
             ),
             ResizeHandleState::Dragging => (
-                design::ACTIVE_WIDTH.pixels(options),
-                theme.caret.opacity(design::DRAG_OPACITY.fraction(options)),
+                options.active_width,
+                theme.caret.opacity(options.drag_opacity),
             ),
             ResizeHandleState::Idle | ResizeHandleState::Hovered => {
-                let neutral = theme.border.blend(
-                    theme
-                        .muted_foreground
-                        .opacity(design::HOVER_TINT.fraction(options) * hover),
-                );
+                let neutral = theme
+                    .border
+                    .blend(theme.muted_foreground.opacity(options.hover_tint * hover));
                 let opacity = if matches!(self, Self::Tabs) {
                     hover
                 } else {
@@ -163,10 +160,24 @@ impl Divider {
 }
 
 impl Explorer {
+    pub(super) fn min_list_width(&self, scale: f32) -> Pixels {
+        if self.active().analysis().is_some() {
+            MIN_ANALYSIS * scale
+        } else {
+            MIN_FILES
+        }
+    }
+
+    pub(super) fn analysis_tree_fits(&self, width: Pixels, scale: f32) -> bool {
+        self.active().analysis().and_then(|a| a.tree()).is_some()
+            && width >= MIN_TABS + MIN_TREE + self.min_list_width(scale)
+    }
+
     pub(super) fn divider(
         &self,
         divider: Divider,
         left: Pixels,
+        options: design::Resolved,
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let id = match divider {
@@ -174,7 +185,6 @@ impl Explorer {
             Divider::Tree => "tree-divider",
         };
         let view = cx.weak_entity();
-        let options = self.settings.design();
         let handle = resize_handle(id, Axis::Horizontal).with_appearance(std::rc::Rc::new(
             move |handle, window, cx| Some(divider.line(handle.state(), &options, window, cx)),
         ));
@@ -201,11 +211,12 @@ impl Explorer {
         cx: &mut Context<Self>,
     ) {
         let width = window.viewport_size().width;
-        let show_tree = self.tab_has_tree();
         let factor = self.settings.scale();
-        let visible = self.panes.scaled(factor).fit(width, show_tree);
+        let show_tree = self.tab_has_tree() || self.analysis_tree_fits(width, factor);
+        let min_files = self.min_list_width(factor);
+        let visible = self.panes.scaled(factor).fit(width, show_tree, min_files);
         let min_tree = if show_tree { MIN_TREE } else { px(0.) };
-        let available = (width - MIN_FILES).max(MIN_TABS + min_tree);
+        let available = (width - min_files).max(MIN_TABS + min_tree);
         let mut next = visible;
         match divider {
             Divider::Tabs => next.tabs = x.clamp(MIN_TABS, available - visible.tree),

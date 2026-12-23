@@ -47,18 +47,35 @@ fn recent_folders_use_visit_order_and_return_to_the_last_active_matching_tab(
         );
         w.press("enter", cx);
         assert_eq!(
-            app.view.read(cx).session.active_tab_id,
-            app.view.read(cx).session.tabs[1].id
+            app.view.read(cx).tabs.active_id(),
+            app.view.read(cx).tabs.ordered()[1].id
+        );
+        assert_eq!(app.view.read(cx).active().selection.single(), Some(8));
+        // A history row looks like a search hit but must reuse the matching tab.
+        w.press("ctrl-h", cx);
+        w.render_frame(cx);
+        assert_eq!(w.find(("result", 0_usize)).label(), Some(r"C:\WORK"));
+        w.click_with_options(
+            ("result", 0_usize),
+            ClickOptions::new().with_button(MouseButton::Middle),
+            cx,
         );
         assert_eq!(app.view.read(cx).active().selection.single(), Some(8));
         w.press("ctrl-h", cx);
         w.press("ctrl-h", cx);
         w.press("escape", cx);
-        assert_eq!(app.view.read(cx).session.tabs.len(), 4);
+        assert_eq!(app.view.read(cx).tabs.ordered().len(), 4);
         assert_eq!(
-            app.view.read(cx).session.active_tab_id,
-            app.view.read(cx).session.tabs[1].id
+            app.view.read(cx).tabs.active_id(),
+            app.view.read(cx).tabs.ordered()[1].id
         );
+        // Closing the most recent match must expose the other live tab.
+        // No visit or additional directory read is needed.
+        let remaining = app.view.read(cx).tabs.ordered()[2].id;
+        w.press("ctrl-w", cx);
+        w.press("ctrl-h", cx);
+        w.press("enter", cx);
+        assert_eq!(app.view.read(cx).tabs.active_id(), remaining);
         assert!(app.requests.is_empty() && app.searches.is_empty());
     })
     .unwrap();
@@ -109,6 +126,10 @@ fn recent_filter_and_removal_are_local_even_when_everything_is_unavailable(
         w.press("delete", cx);
         assert_eq!(app.view.read(cx).active().row_order().len(), 2);
         w.click("history-clear", cx);
+        w.press("escape", cx);
+        assert!(app.view.read(cx).is_recent());
+        w.click("history-clear", cx);
+        assert_eq!(app.view.read(cx).active().row_order().len(), 2);
         w.click("history-clear", cx);
         assert_eq!(app.view.read(cx).active().row_order().len(), 0);
         assert!(app.transfers.is_empty() && app.searches.is_empty());
@@ -140,8 +161,16 @@ fn history_menu_removes_only_selected_visits(cx: &mut TestAppContext) {
     cx.run_until_parked();
     cx.update_window(app.window.into(), |_, w, cx| {
         w.render_frame(cx);
-        let label = app.view.read(cx).locale.text(text::HISTORY_REMOVE);
-        let row = w.find_by_label(label).bounds();
+        let locale = app.view.read(cx).locale;
+        assert_eq!(
+            w.find("sort-time").label(),
+            Some(locale.text(text::COLUMN_VISITED))
+        );
+        assert!(
+            w.try_find_by_label(locale.text(text::FILE_DELETE_PERMANENTLY))
+                .is_none()
+        );
+        let row = w.find_by_label(locale.text(text::HISTORY_REMOVE)).bounds();
         w.click_at(
             "popup-menu",
             row.center() - w.find("popup-menu").bounds().origin,
@@ -215,7 +244,7 @@ fn plus_hover_is_transient_right_click_pins_and_left_click_always_adds(cx: &mut 
     assert!(visible(150, cx));
     cx.update_window(app.window.into(), |_, w, cx| {
         w.click("new", cx);
-        assert_eq!(app.view.read(cx).session.tabs.len(), 3);
+        assert_eq!(app.view.read(cx).tabs.ordered().len(), 3);
         assert!(!app.view.read(cx).is_recent());
     })
     .unwrap();
@@ -410,7 +439,7 @@ fn restart_keeps_navigation_and_viewport_but_rechecks_entry_identities(cx: &mut 
         w.click("settings", cx);
         w.render_frame(cx);
         assert!(w.try_find("navigation-buttons").is_none());
-        w.click("drift://settings/interaction", cx);
+        w.click("drift://settings/navigation", cx);
         w.render_frame(cx);
         w.click("navigation-buttons", cx);
         w.press("escape", cx);
@@ -531,6 +560,16 @@ fn history_columns_and_range_selection_only_remove_visits(cx: &mut TestAppContex
     cx.update_window(app.window.into(), |_, w, cx| {
         w.render_frame(cx);
         assert!(w.try_find("sort-modified").is_none() && w.try_find("sort-size").is_none());
+        let locale = app.view.read(cx).locale;
+        assert_eq!(
+            w.find("sort-location").label(),
+            Some(locale.text(text::COLUMN_LOCATION))
+        );
+        assert_eq!(
+            w.find("sort-time").label(),
+            Some(locale.text(text::COLUMN_VISITED))
+        );
+        assert!(w.try_find("file-columns").is_none());
         assert!(w.find("sort-time").visible());
         w.click("sort-name", cx);
         w.render_frame(cx);

@@ -20,13 +20,14 @@ mod type_ahead;
 use crate::settings::design;
 pub(crate) use add_menu::AddMenu;
 pub(crate) use caption::Caption;
-use drift_core::v1::preferences::{Design, TabBackdrop};
+pub(crate) use drag::DragSession;
+use drift_core::v1::preferences::TabBackdrop;
 pub(crate) use pages::category_index;
 use panes::Divider;
 pub(crate) use panes::PaneWidths;
-pub(crate) use selection::SelectionArea;
+pub(crate) use selection::RowGesture;
 pub(crate) use tabs::TabButtons;
-use transfer::FileDrops;
+use transfer::DropSite;
 pub(crate) use type_ahead::TypeAhead;
 
 use std::{path::Path, time::Duration};
@@ -48,7 +49,8 @@ use gpui_kit::{prelude::*, *};
 
 use crate::listing::details::Field;
 use crate::{
-    explorer::{Explorer, Notice, control_name},
+    explorer::{Explorer, control_name},
+    feedback::Notice,
     filesystem::{location, path},
     icons::{Availability, Probe, Scan},
     listing::{Column, Row},
@@ -60,7 +62,7 @@ use columns::ColumnLayout;
 
 #[derive(Clone, Copy)]
 struct Palette {
-    design: Design,
+    design: design::Resolved,
     name_end: bool,
     scale: f32,
     zoom: f32,
@@ -79,23 +81,20 @@ struct Palette {
 
 impl Palette {
     fn title_inset(self) -> Pixels {
-        design::TITLE_INSET.pixels(&self.design) * self.zoom
+        self.design.title_inset * self.zoom
     }
 
     fn title_height(self) -> Pixels {
-        (design::INPUT_HEIGHT.pixels(&self.design) + design::TITLE_MARGIN.pixels(&self.design) * 2.)
-            * self.zoom
+        (self.design.input_height + self.design.title_margin * 2.) * self.zoom
     }
 
     fn new(scale: f32, settings: &crate::settings::Settings, cx: &App) -> Self {
         let theme = cx.theme();
-        let design = settings.design();
+        let design = settings.resolved_design();
         let system = crate::theme::SystemAppearance::current(cx);
         let tint = settings
             .accent(system)
-            .map_or_else(transparent_black, |accent| {
-                accent.opacity(design::TAB_TINT.fraction(&design))
-            });
+            .map_or_else(transparent_black, |accent| accent.opacity(design.tab_tint));
         let solid = theme.tab_bar.blend(tint);
         let tabs = match settings.effective_backdrop(system) {
             TabBackdrop::Solid => solid,
@@ -110,9 +109,7 @@ impl Palette {
             paper: theme.background,
             shell: theme.muted,
             tabs,
-            tab_border: theme
-                .foreground
-                .opacity(design::TAB_BORDER.fraction(&design)),
+            tab_border: theme.foreground.opacity(design.tab_border),
             ink: theme.foreground,
             dim: theme.muted_foreground,
             line: theme.border,
@@ -159,21 +156,57 @@ fn row_background(p: Palette) -> Div {
         .top_0()
         .left_0()
         .right_0()
-        .bottom(design::ROW_GAP.pixels(&p.design))
+        .bottom(p.design.row_gap)
 }
 
 fn list_surface(p: Palette) -> Div {
-    row_background(p).rounded(design::ROW_RADIUS.pixels(&p.design))
+    row_background(p).rounded(p.design.row_radius)
 }
 
-fn list_row(p: Palette, selected: bool, highlighted: bool) -> Div {
-    // Reserve row fills for selection, the current folder and the onboarding pointer.
-    horizontal()
-        .relative()
-        .w_full()
-        .when(selected || highlighted, |row| {
-            row.child(list_surface(p).bg(if selected { p.selected } else { p.states.hover }))
-        })
+// The row and the revealed name have the same surface, even when the
+// onboarding pointer reaches a selected file.
+#[derive(Clone, Copy)]
+enum RowFill {
+    Plain,
+    Highlighted,
+    Selected,
+}
+
+impl RowFill {
+    fn resolve(selected: bool, highlighted: bool) -> Self {
+        if selected {
+            Self::Selected
+        } else if highlighted {
+            Self::Highlighted
+        } else {
+            Self::Plain
+        }
+    }
+
+    fn layer(self, p: Palette) -> Option<Hsla> {
+        match self {
+            Self::Plain => None,
+            Self::Highlighted => Some(p.states.hover),
+            Self::Selected => Some(p.selected),
+        }
+    }
+
+    fn row(self, p: Palette) -> Div {
+        horizontal()
+            .relative()
+            .w_full()
+            .when_some(self.layer(p), |row, layer| {
+                row.child(list_surface(p).bg(layer))
+            })
+    }
+
+    fn background(self, p: Palette) -> Hsla {
+        match self.layer(p) {
+            None => p.paper,
+            Some(layer) if layer.a == 1.0 => layer,
+            Some(layer) => p.paper.blend(layer),
+        }
+    }
 }
 
 fn path_tooltip(text: String, window: &mut Window, cx: &mut App) -> AnyView {
@@ -217,12 +250,12 @@ fn status_text(id: &'static str, label: impl Into<SharedString>) -> Stateful<Div
 
 // The address, search and filter inputs share the same neutral frame.
 fn input_bar(id: &'static str, editing: bool, p: Palette) -> Stateful<Div> {
-    let height = design::INPUT_HEIGHT.pixels(&p.design) * p.zoom;
+    let height = p.design.input_height * p.zoom;
     horizontal()
         .id(id)
         .h(height)
-        .px(design::INPUT_PADDING.pixels(&p.design))
-        .rounded(height * 0.5 * design::INPUT_ROUNDING.fraction(&p.design))
+        .px(p.design.input_padding)
+        .rounded(height * 0.5 * p.design.input_rounding)
         .bg(p.shell)
         .border_1()
         .border_color(if editing { p.accent } else { p.shell })
@@ -340,7 +373,7 @@ impl Explorer {
         probe: Probe,
         p: Palette,
     ) -> (Div, Option<Availability>) {
-        let probe = if directory && !matches!(probe, Probe::Recycled(_)) {
+        let probe = if directory && !matches!(probe, Probe::Recycled(_) | Probe::Kind { .. }) {
             self.host.places.folder_probe(path, probe)
         } else {
             probe
@@ -403,10 +436,7 @@ impl Explorer {
                 MouseButton::Left,
                 cx.listener(|this, event: &MouseDownEvent, window, cx| {
                     if !event.modifiers.control && !event.modifiers.shift {
-                        this.listings
-                            .get_mut(&this.session.active_tab_id)
-                            .unwrap()
-                            .clear_selection();
+                        this.tabs.active_mut().clear_selection();
                     }
                     this.focus.focus(window, cx);
                     cx.notify();
@@ -419,11 +449,11 @@ impl Explorer {
             return self.locale.text(text::TABS_BACK_STATUS).into();
         }
         let view = self.active();
-        let tab = self.session.active_tab().unwrap();
+        let tab = self.tabs.active_tab().unwrap();
         if let Some(a) = view.analysis() {
             return a.status(self.locale);
         }
-        if self.is_recent() && self.recent.failed {
+        if self.is_recent() && self.recent.failed() {
             return self.locale.text(text::HISTORY_ERROR).into();
         }
         let mut status = if view.is_history() {
@@ -443,7 +473,7 @@ impl Explorer {
             status.push_str("   ·   ");
             status.push_str(&text::selected_count(self.locale, count));
         }
-        if view.is_query_tab() && count == 1 && self.notice.is_none() && !retry_pages {
+        if view.is_query_tab() && count == 1 && self.feedback.notice().is_none() && !retry_pages {
             status.push_str("     ");
             let reveal = self.settings.keyboard.chord(Control::RevealResult);
             let hint = if self.is_recent() {
@@ -492,6 +522,11 @@ impl Explorer {
             cx.stop_propagation();
             return;
         }
+        if self.active().analysis().is_some() && direction == NavigationDirection::Back {
+            self.analysis_up(cx);
+            cx.stop_propagation();
+            return;
+        }
         let intent = match direction {
             NavigationDirection::Back => Intent::Back(Empty {}),
             NavigationDirection::Forward => Intent::Forward(Empty {}),
@@ -500,25 +535,19 @@ impl Explorer {
         self.dispatch(intent, window, cx);
     }
 
-    fn rename_field(&self, path: &Path, tree_item: Option<&SharedString>) -> Option<Div> {
-        let edit = self.rename.as_ref()?;
-        if edit.path != path || edit.tree_item.as_ref() != tree_item {
-            return None;
-        }
-        Some(
-            div()
-                .flex_1()
-                .min_w_0()
-                .pr(INSET)
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-                .child(
-                    Input::new(&edit.input)
-                        .id("rename-input")
-                        .aria_label(self.locale.text(text::RENAME_INPUT))
-                        .small(),
-                ),
-        )
+    fn rename_field(&self, input: &Entity<InputState>) -> Div {
+        div()
+            .flex_1()
+            .min_w_0()
+            .pr(INSET)
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .child(
+                Input::new(input)
+                    .id("rename-input")
+                    .aria_label(self.locale.text(text::RENAME_INPUT))
+                    .small(),
+            )
     }
 
     fn contents(
@@ -528,7 +557,7 @@ impl Explorer {
         window: &Window,
         cx: &Context<Self>,
     ) -> impl IntoElement {
-        let tab = self.session.active_tab().unwrap();
+        let tab = self.tabs.active_tab().unwrap();
         let listing = self.active();
         // A navigation replaces the folder surface. Query tabs have no scan
         // and keep the same input surface while individual queries change.
@@ -564,18 +593,13 @@ impl Explorer {
         );
         let body = body
             .when_some(listing.field.as_ref(), |el, field| {
-                let editing = field.input.read(cx).focus_handle(cx).is_focused(window);
-                let bar = input_bar("query-bar", editing, p)
-                    .flex_shrink_0()
-                    .my(INSET)
-                    .mr(PANE_INSET);
-                el.child(self.query_bar(bar, field, p, cx))
+                el.child(self.query_bar(field, p, window, cx))
             })
             .on_mouse_down(
                 MouseButton::Right,
                 self.menu_for(folder.clone(), Target::Background, cx),
             )
-            .child(self.with_column_menu(table.header(self, p, cx), cx));
+            .child(self.folder_header(&table, p, cx));
         if listing.rows.is_empty() {
             let message = match tab.directory_load() {
                 Some(Load::Failed(code)) => self.locale.text(folder_error(
@@ -657,11 +681,16 @@ impl Render for Explorer {
             self.tree.layout.measure(window);
         }
         let pending = self.pending();
-        self.progress.update(pending, window, cx);
+        self.feedback.update(pending, window, cx);
         let status_height = px(31.) * p.zoom;
 
         let viewport = window.viewport_size();
-        let panes = self.panes.scaled(p.zoom).fit(viewport.width, show_tree);
+        let analysis_tree = self.analysis_tree_fits(viewport.width, p.zoom);
+        let panes = self.panes.scaled(p.zoom).fit(
+            viewport.width,
+            show_tree || analysis_tree,
+            self.min_list_width(p.zoom),
+        );
         // Keep the seam on the tab side so the active tab can cover it.
         let tab_edge = window.pixel_snap(panes.tabs) - window.pixel_snap(DIVIDER_WIDTH);
         let file_width = viewport.width - panes.tabs - panes.tree;
@@ -701,7 +730,7 @@ impl Render for Explorer {
                     .right_0()
                     .top_0()
                     .bottom(status_height)
-                    .rounded_tl(design::PANE_RADIUS.pixels(&p.design))
+                    .rounded_tl(p.design.pane_radius)
                     .border_l(DIVIDER_WIDTH)
                     .border_color(p.tab_border)
                     .bg(p.paper),
@@ -710,7 +739,7 @@ impl Render for Explorer {
             .child(
                 div()
                     .absolute()
-                    .left(if design::HEADER_RULE.enabled(&p.design) {
+                    .left(if p.design.header_rule {
                         px(0.)
                     } else {
                         panes.tabs
@@ -752,7 +781,11 @@ impl Render for Explorer {
         let workspace = if let Some(page) = self.page {
             workspace.child(self.page_view(page, p, window, cx))
         } else if let Some(analysis) = self.active().analysis() {
-            workspace.child(self.analysis_view(analysis, p, cx))
+            workspace
+                .child(self.analysis_view(analysis, p, panes.tree, file_width, cx))
+                .when(analysis_tree, |area| {
+                    area.child(self.divider(Divider::Tree, panes.tree, p.design, cx))
+                })
         } else {
             workspace
                 .when(show_tree, |area| {
@@ -760,9 +793,10 @@ impl Render for Explorer {
                 })
                 .child(self.contents(p, file_width, window, cx))
                 .when(show_tree, |area| {
-                    area.child(self.divider(Divider::Tree, panes.tree, cx))
+                    area.child(self.divider(Divider::Tree, panes.tree, p.design, cx))
                 })
         };
+        let analysis = self.active().analysis().filter(|_| self.page.is_none());
         root.child(body.child(workspace))
             .child(
                 horizontal()
@@ -773,7 +807,7 @@ impl Render for Explorer {
                     .left(tab_edge)
                     .right_0()
                     .h(status_height)
-                    .rounded_bl(design::PANE_RADIUS.pixels(&p.design))
+                    .rounded_bl(p.design.pane_radius)
                     .border_l(DIVIDER_WIDTH)
                     .overflow_hidden()
                     .px(PANE_INSET)
@@ -783,6 +817,7 @@ impl Render for Explorer {
                     .border_color(p.tab_border)
                     .secondary_text()
                     .text_color(p.dim)
+                    .when_some(analysis, |bar, a| bar.children(self.analysis_total(a, p)))
                     .child(status_text("status-text", self.status(retry_pages)).test_support())
                     .when(retry_pages, |bar| {
                         bar.child(
@@ -794,8 +829,8 @@ impl Render for Explorer {
                                 .label(self.locale.text(text::RETRY_SEARCH_PAGES))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     if let Some(search) = this
-                                        .listings
-                                        .get_mut(&this.session.active_tab_id)
+                                        .tabs
+                                        .listing_mut(this.tabs.active_id())
                                         .and_then(|listing| listing.source.search_mut())
                                     {
                                         search.retry_pages();
@@ -804,16 +839,19 @@ impl Render for Explorer {
                                 })),
                         )
                     })
-                    .when(self.transferring() && self.notice.is_none(), |el| {
-                        el.child(
-                            status_text(
-                                "transfer-progress",
-                                self.locale.text(text::TRANSFER_RUNNING),
+                    .when(
+                        self.transferring() && self.feedback.notice().is_none(),
+                        |el| {
+                            el.child(
+                                status_text(
+                                    "transfer-progress",
+                                    self.locale.text(text::TRANSFER_RUNNING),
+                                )
+                                .test_support(),
                             )
-                            .test_support(),
-                        )
-                    })
-                    .when_some(self.notice.clone(), |el, notice| match notice {
+                        },
+                    )
+                    .when_some(self.feedback.notice(), |el, notice| match notice {
                         Notice::SearchHint => el,
                         Notice::Message(message) => {
                             el.child(status_text("notice-text", self.locale.text(message)))
@@ -834,36 +872,32 @@ impl Render for Explorer {
                         ),
                     })
                     .child(self.status_space(cx).test_support())
+                    .when_some(analysis, |bar, a| bar.children(self.analysis_time(a)))
                     .when(
                         self.page.is_none() && self.active().trash().is_some(),
                         |bar| bar.child(self.trash_controls(cx)),
                     ),
             )
             // Let the resize handle take precedence over title-bar dragging and the status bar.
-            .child(self.divider(Divider::Tabs, tab_edge, cx))
-            .when(matches!(self.notice, Some(Notice::SearchHint)), |root| {
-                root.when_some(self.search_hint(), |root, hint| {
-                    root.child(deferred(
-                        anchored()
-                            .position(point(panes.tabs - px(46.), p.title_height() - px(22.)))
-                            .snap_to_window_with_margin(INSET)
-                            .child(
-                                search::tip(
-                                    self.locale,
-                                    self.search_availability,
-                                    hint,
-                                    self.settings.keyboard.chord(Control::Search),
-                                )
-                                .build(window, cx),
-                            ),
-                    ))
-                })
-            })
+            .child(self.divider(Divider::Tabs, tab_edge, p.design, cx))
+            .when(
+                matches!(self.feedback.notice(), Some(Notice::SearchHint)),
+                |root| {
+                    root.when_some(self.search_tip(), |root, tip| {
+                        root.child(deferred(
+                            anchored()
+                                .position(point(panes.tabs - px(46.), p.title_height() - px(22.)))
+                                .snap_to_window_with_margin(INSET)
+                                .child(tip().build(window, cx)),
+                        ))
+                    })
+                },
+            )
             .when(
                 self.add_menu.visible() && self.page.is_none() && self.menu_session.is_none(),
                 |root| root.child(self.add_popup(p, cx)),
             )
-            .when(self.completion.is_some(), |root| {
+            .when(self.address.completion().is_some(), |root| {
                 root.child(self.completion_popup(p, cx))
             })
             .when_some(self.menu_session.as_ref(), |root, session| {

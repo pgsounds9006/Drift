@@ -35,10 +35,12 @@ impl Explorer {
 
     pub(super) fn tab_target(&self, tab_id: u64, at: Point<Pixels>) -> Option<MoveTab> {
         let (row, offset) = self.tab_at(at)?;
-        let gap = if let Some(target) = self.session.tabs.get(row) {
+        let gap = if let Some(target) = self.tabs.ordered().get(row) {
             // A drop exactly on an adjacent row's centre moves past that row.
             let after = if offset.abs() <= px(0.5) {
-                self.session.tabs[..row].iter().any(|tab| tab.id == tab_id)
+                self.tabs.ordered()[..row]
+                    .iter()
+                    .any(|tab| tab.id == tab_id)
             } else {
                 offset > px(0.)
             };
@@ -47,13 +49,13 @@ impl Explorer {
             }
             row + usize::from(after)
         } else {
-            self.session.tabs.len()
+            self.tabs.ordered().len()
         };
         let movement = MoveTab {
             tab_id,
             gap: gap as u64,
         };
-        let preview = self.session.tab_placement(movement)?.preview();
+        let preview = self.tabs.state().tab_placement(movement)?.preview();
         preview.changes_order().then_some(movement)
     }
 
@@ -88,16 +90,16 @@ impl Explorer {
                 "tabs",
                 self.locale.text(text::SETTINGS_TABS),
                 &self.tab_scroll,
-                self.session.tabs.len(),
+                self.tabs.ordered().len(),
             )
         };
         let selected = match page {
             Some(page) => category_index(page),
             None => self
-                .session
                 .tabs
+                .ordered()
                 .iter()
-                .position(|t| t.id == self.session.active_tab_id),
+                .position(|t| t.id == self.tabs.active_id()),
         };
         // Reveal on shrink, but allow manual scrolling past the active row on repaint.
         let previous = scroll.0.borrow().base_handle.bounds().size.height;
@@ -107,7 +109,8 @@ impl Explorer {
         let pitch = window.pixel_snap(TWO_LINE_HEIGHT * p.zoom);
         let occupied = pitch * count as f32;
         let drop = self
-            .tab_drop
+            .drag
+            .tab_drop()
             .filter(|_| page.is_none() && cx.has_active_drag());
         // The overlay scrollbar intercepts clicks across its entire track.
         let close_inset = if occupied > height {
@@ -121,7 +124,9 @@ impl Explorer {
             cx.processor(move |this, range: std::ops::Range<usize>, window, cx| {
                 range
                     .map(|i| match page {
-                        Some(_) => this.category_tab(pages::CATEGORIES[i], p, cx),
+                        Some(_) => {
+                            this.navigation_item(SideAction::Category(pages::CATEGORIES[i]), p, cx)
+                        }
                         None => this.session_tab(i, window.modifiers(), close_inset, p, cx),
                     })
                     .collect()
@@ -200,48 +205,44 @@ impl Explorer {
     }
 
     fn mode_button(&self, p: Palette, cx: &Context<Self>) -> Div {
-        let (icon, name, action) = if self.page.is_some() {
-            (IconName::ArrowLeft, text::TABS_BACK, SideAction::Files)
+        let action = if self.page.is_some() {
+            SideAction::Files
         } else {
-            (
-                IconName::Settings,
-                text::TABS_SETTINGS,
-                SideAction::Settings,
-            )
+            SideAction::Settings
         };
         horizontal()
             .h(tab_footer_height() * p.zoom)
             .flex_shrink_0()
-            .child(self.navigation_item(icon, self.locale.text(name), action, p, cx))
+            .child(self.navigation_item(action, p, cx))
     }
 
-    fn category_tab(&self, page: InternalPage, p: Palette, cx: &Context<Self>) -> Div {
-        let (name, icon) = pages::label(page, self.locale);
-        self.navigation_item(icon, name, SideAction::Category(page), p, cx)
-    }
-
-    // These are the same navigation controls in both modes. Only category
-    // destinations participate in persistent selection and the active seam.
-    fn navigation_item(
-        &self,
-        symbol: impl Into<Icon>,
-        name: &'static str,
-        action: SideAction,
-        p: Palette,
-        cx: &Context<Self>,
-    ) -> Div {
-        let (id, tooltip, destination) = match action {
+    // Only category destinations participate in persistent selection and the active seam.
+    fn navigation_item(&self, action: SideAction, p: Palette, cx: &Context<Self>) -> Div {
+        let (id, name, symbol, tooltip, destination) = match action {
             SideAction::Settings => (
                 "settings",
+                self.locale.text(text::TABS_SETTINGS),
+                icon(IconName::Settings),
                 keys::title(self, Control::Settings),
                 Some(InternalPage::Settings),
             ),
             SideAction::Files => (
                 "back-to-files",
+                self.locale.text(text::TABS_BACK),
+                icon(IconName::ArrowLeft),
                 self.locale.text(text::TABS_BACK_TOOLTIP).to_owned(),
                 None,
             ),
-            SideAction::Category(page) => (page.as_str(), name.to_owned(), Some(page)),
+            SideAction::Category(page) => {
+                let (name, symbol) = pages::label(page, self.locale);
+                (
+                    page.as_str(),
+                    name,
+                    icon(symbol),
+                    name.to_owned(),
+                    Some(page),
+                )
+            }
         };
         let category = matches!(action, SideAction::Category(_));
         let selected = category && destination == self.page;
@@ -263,7 +264,7 @@ impl Explorer {
                 // inside that target, which already starts at the row inset.
                 .relative()
                 .children(feedback.map(|layer| layer.left_0()))
-                .child(marker_slot().child(icon(symbol).text_color(p.dim)))
+                .child(marker_slot().child(symbol.text_color(p.dim)))
                 .child(div().flex_1().truncate().child(name))
                 .tooltip(move |w, cx| Tooltip::new(tooltip.clone()).build(w, cx))
                 .on_click(cx.listener(move |this, _, w, cx| this.show_page(destination, w, cx)))
@@ -287,9 +288,9 @@ impl Explorer {
         p: Palette,
         cx: &Context<Self>,
     ) -> Div {
-        let tab = &self.session.tabs[index];
+        let tab = &self.tabs.ordered()[index];
         let id = tab.id;
-        let active = id == self.session.active_tab_id;
+        let active = id == self.tabs.active_id();
         let recent = tab.recent().is_some();
         let symbol = if tab.analysis().is_some() {
             gpui_kit::assets::IconName::ChartPie
@@ -301,19 +302,31 @@ impl Explorer {
             gpui_kit::assets::IconName::Search
         };
         let folder = tab.location().and_then(path);
-        let query = tab.search().map(|s| s.query.clone()).unwrap_or_default();
-        let full = if let Some(session) = tab.analysis() {
-            self.analysis_title(session)
+        let (title, subtitle, full) = if let Some(session) = tab.analysis() {
+            let kind = self.locale.text(text::ANALYSIS_TITLE);
+            let (name, path) = self.analysis_target(session);
+            let full = match path {
+                Some(path) => format!("{kind} · {}", path.display()),
+                None => format!("{kind} · {name}"),
+            };
+            (name, Some(kind), full)
         } else if let Some(folder) = &folder {
-            folder.to_string_lossy().into_owned()
-        } else if tab.is_trash() {
-            self.locale.text(text::TRASH_TITLE).to_owned()
-        } else if recent {
-            self.locale.text(text::SETTINGS_HISTORY).to_owned()
-        } else if query.is_empty() {
-            self.locale.text(text::SEARCH_GLOBAL).to_owned()
+            (label(folder), None, folder.to_string_lossy().into_owned())
+        } else if let Some(search) = tab.search().filter(|s| !s.query.is_empty()) {
+            (
+                search.query.clone(),
+                Some(self.locale.text(text::SEARCH_GLOBAL)),
+                text::search_tab_label(self.locale, search.query.as_str()),
+            )
         } else {
-            text::search_tab_label(self.locale, query.as_str())
+            let title = self.locale.text(if tab.is_trash() {
+                text::TRASH_TITLE
+            } else if recent {
+                text::SETTINGS_HISTORY
+            } else {
+                text::SEARCH_GLOBAL
+            });
+            (title.to_owned(), None, title.to_owned())
         };
         let show_keys = keys::show_hints(modifiers);
         let hint = TabHint {
@@ -338,24 +351,12 @@ impl Explorer {
                 .into_any_element()
         });
         let view = cx.entity();
-        let drag_name = if recent || tab.is_trash() || tab.analysis().is_some() {
-            full.clone()
-        } else if query.is_empty() {
-            self.locale.text(text::SEARCH_GLOBAL).to_owned()
-        } else {
-            query.clone()
-        };
         let caption = if let Some(folder) = &folder {
-            Caption::Tab(id).folder(folder, label(folder), self, p)
+            Caption::Tab(id).folder(folder, title.clone(), self, p)
         } else {
-            Caption::Tab(id).search(
-                drag_name.clone(),
-                !recent && !query.is_empty(),
-                self.locale,
-                p,
-            )
+            Caption::Tab(id).named(title.clone(), subtitle, p)
         };
-        let close = (self.session.tabs.len() > 1)
+        let close = (self.tabs.ordered().len() > 1)
             .then(|| self.tab_close(id, active, show_keys, p, cx).mr(close_inset));
         let (row, target, feedback) = tab_row(
             ("tab", id),
@@ -365,14 +366,8 @@ impl Explorer {
             cx,
         );
         // File tabs include the separate close slot in their feedback.
-        let row = row.children(feedback);
-        row.when_some(folder.as_deref(), |row, path| {
-            Self::file_target(row, path, FileDrops::for_tab(tab), tab_feedback, p, cx)
-        })
-        .when(tab.is_trash(), |row| {
-            Self::trash_target(row, tab_feedback, p, cx)
-        })
-        .child(
+        let row = Self::file_target(row.children(feedback), DropSite::Tab(tab), p, cx);
+        row.child(
             target
                 // The tab strip only consumes the ID. A folder tab may also
                 // offer its original native path to the shortcut destination.
@@ -387,7 +382,7 @@ impl Explorer {
                         } else {
                             view.clear_drag();
                             DragPreview {
-                                name: drag_name.clone(),
+                                name: title.clone(),
                                 name_end: view.settings.values.name_ellipsis_at_end,
                                 locale: view.locale,
                                 item: PreviewItem::Virtual(symbol),
@@ -418,9 +413,12 @@ impl Explorer {
         )
         .when_some(close, |row, close| row.gap(TIGHT_GAP).child(close))
         .when(
-            cx.has_active_drag() && self.tab_drop.is_some_and(|m| m.tab_id == id),
+            cx.has_active_drag() && self.drag.tab_drop().is_some_and(|m| m.tab_id == id),
             |row| row.opacity(0.45),
         )
+        // Activation focuses the new content on click. A press can also
+        // reorder or close a tab while the current editor keeps focus.
+        .on_any_mouse_down(|_, window, _| window.prevent_default())
         .on_mouse_down(
             MouseButton::Middle,
             cx.listener(move |this, _, w, cx| this.dispatch(Intent::CloseTab(id), w, cx)),
@@ -469,7 +467,7 @@ impl Explorer {
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(move |this, _, w, cx| {
                     cx.stop_propagation();
-                    if this.session.active_tab_id == id && this.active().scan_id == request {
+                    if this.tabs.active_id() == id && this.active().scan_id == request {
                         this.invoke_control(Control::Terminal, None, w, cx);
                     }
                 }))
@@ -510,7 +508,7 @@ impl Explorer {
             .on_click(cx.listener(move |this, _, w, cx| {
                 cx.stop_propagation();
                 if active {
-                    if this.session.active_tab_id == id {
+                    if this.tabs.active_id() == id {
                         this.invoke_control(Control::CloseTab, None, w, cx);
                     }
                 } else {
@@ -544,7 +542,7 @@ fn marker_slot() -> Div {
 // The tab and workspace already have a border. Painting a translucent stroke
 // across either one darkens the join. Use two concentric, opaque fills instead.
 fn tab_corner(at: Point<Pixels>, direction: f32, p: Palette, window: &mut Window) {
-    let radius = window.pixel_snap(design::PANE_RADIUS.pixels(&p.design));
+    let radius = window.pixel_snap(p.design.pane_radius);
     if radius == px(0.) {
         return;
     }
@@ -597,7 +595,7 @@ fn tab_content(
 
 // The connected workspace and the temporary state are different surfaces.
 // Even after auto-activation, the state ends before the seam with four round corners.
-fn tab_feedback(p: Palette) -> Div {
+pub(super) fn tab_feedback(p: Palette) -> Div {
     list_surface(p).left(PANE_INSET).right(PANE_INSET)
 }
 
@@ -625,8 +623,8 @@ fn tab_row(
             body.child(
                 row_background(p)
                     .left(PANE_INSET)
-                    .rounded_tl(design::ROW_RADIUS.pixels(&p.design))
-                    .rounded_bl(design::ROW_RADIUS.pixels(&p.design))
+                    .rounded_tl(p.design.row_radius)
+                    .rounded_bl(p.design.row_radius)
                     .bg(p.paper)
                     .border_t(DIVIDER_WIDTH)
                     .border_l(DIVIDER_WIDTH)

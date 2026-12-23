@@ -1,5 +1,49 @@
 # Add one bilingual entry with each user-visible change. At release time
 # rename [unreleased] to ["x.y.z"]. Keep published entries unchanged.
+["0.12.0"]
+features = [
+  { ko = "설정 → 파일 색인 → 위치 추가(고정 디스크, 기본 없음)", en = "Settings → File index → Add location (fixed disks, default none)" },
+  { ko = "파일 색인 → 갱신 방식 자동(기본)·매시간·수동", en = "File index → Auto (default), Hourly or Manual" },
+  { ko = "파일 색인 건수·진행률·누락·최근 성공 표시", en = "File index shows totals, progress, gaps and last sync" },
+  { ko = "파일 색인 → 위치별 사용(기본 켜짐)·전체 일시 중지", en = "File index → Toggle folders (on by default) or pause all" },
+  { ko = "파일 색인 → 지금 동기화로 갱신", en = "File index → Sync now checks changes" },
+  { ko = "파일 색인 → 폴더별 재구축", en = "File index → Rebuild a folder" },
+  { ko = "파일 색인 → 폴더 제외·해제", en = "File index → Exclude or include folders" },
+  { ko = "파일 색인 → 등록 해제 시 색인만 삭제", en = "File index → Remove location keeps files" },
+  { ko = "파일 색인 → 저장 위치 변경·복원(기본 사용자 캐시)", en = "File index → Move or reset storage (default user cache)" },
+  { ko = "색인 데이터 삭제 시 일시 중지, 등록·원본 유지", en = "Clear index data pauses indexing, keeping files and locations" },
+  { ko = "시작 시 자동·매시간 색인 복구·검증", en = "Restore and check Auto/Hourly indexes at launch" },
+  { ko = "설정 → 파일 목록 초기화 시 폴더별 정렬·너비 유지", en = "Settings → File list reset keeps per-folder sorts and widths" },
+  { ko = "설정 → 탐색에 탭·주소·드라이브 통합, 너비 별도 복원", en = "Navigation groups tabs, paths and drives. Reset widths separately" },
+  { ko = "설정 → 모양에서 시스템 색·Mica·100%·가운데 말줄임 복원", en = "Appearance reset restores system colors, Mica, 100% and middle ellipsis" },
+  { ko = "분석 트리에서 폴더를 눌러 하위 폴더·파일 비교", en = "Select a tree folder to compare its contents" },
+  { ko = "분석 탭에서 파일 수를 눌러 정렬", en = "Click Files to sort by count" },
+  { ko = "분석 탭에서 파일 더블클릭 또는 Ctrl+Enter로 위치 열기", en = "Double-click a file or use Ctrl+Enter to show its location" },
+]
+fixes = [
+  { ko = "설정의 목록·색인 아이콘 복구", en = "Restore File list and File index icons" },
+  { ko = "재분석 실패 시 비교 유지·오류 표시", en = "Keep results and show rescan errors" },
+  { ko = "다른 탭을 닫아도 검색 커서·선택 유지", en = "Closing other tabs keeps search caret and selection" },
+  { ko = "탭 이동 시 커서 유지", en = "Tab drags keep the caret" },
+  { ko = "대상 교체 시 이름 편집 취소", en = "Cancel rename if the item is replaced" },
+  { ko = "전체 검색 갱신 시 이름 편집 취소", en = "Search refresh cancels rename" },
+  { ko = "전체 검색 갱신 시 우클릭 메뉴 닫기", en = "Search refresh closes context menus" },
+  { ko = "부분 합계에 ≈ 표시, 측정한 용량 기준으로 비중 계산", en = "Show ≈ and shares of observed bytes in partial scans" },
+]
+improvements = [
+  { ko = "공간 분석은 색인 활용, 재분석은 원본 조회", en = "Analyze from the index, rescan from disk" },
+  { ko = "설정 → 일반의 Win+E는 환경에 따라 빠른 실행 필요(기본 둘 다 꺼짐)", en = "General → Win+E may need Quick Launch (both default off)" },
+  { ko = "설정 → 모양의 세부 디자인 기본 접힘·별도 초기화", en = "Appearance details start collapsed and reset separately" },
+  { ko = "설정 → 탐색 → 용량 표시(기본 켜짐)를 꺼도 강조·게이지 값 유지", en = "Navigation → Usage (default on) retains hidden gauge and threshold values" },
+  { ko = "F5로 재분석해도 현재 폴더 유지", en = "F5 keeps the current analysis folder" },
+  { ko = "느린 공유 폴더와 로컬 분석 분리", en = "Slow shares no longer delay local scans" },
+  { ko = "크기·메뉴 캐시 저장 중 창 닫기 허용. 즉시 종료 시 유실 가능", en = "Close during size/menu cache saves. Exiting may lose changes." },
+  { ko = "Ctrl+P 입력 멈추면 탭 저장", en = "Save tabs when Ctrl+P input pauses" },
+  { ko = "분석 탭에 폴더명 또는 개수 표시", en = "Analysis tabs show folder name or count" },
+  { ko = "폴더 분석 탭에 마우스를 올려 경로 확인", en = "Hover a folder analysis tab for its path" },
+  { ko = "상태 표시줄에 분석 합계·시각 표시", en = "Show scan totals and time in the status bar" },
+]
+
 ["0.11.0"]
 features = [
   { ko = "폴더 우클릭 → 공간 사용량 분석으로 하위 폴더별 크기를 봅니다. 빈 곳을 우클릭하면 현재 폴더를 분석합니다.", en = "Right-click a folder and choose Analyze space usage for a breakdown. Right-click blank space to analyze the current folder." },

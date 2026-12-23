@@ -26,9 +26,9 @@ fn settings_replace_navigation_without_losing_the_live_tab(cx: &mut TestAppConte
             let before = app.view.read(cx);
             let scroll = before.active().scroll.0.borrow().base_handle.offset();
             assert!(scroll.y < px(0.));
-            let original = (before.session.active_tab().unwrap().clone(), scroll);
+            let original = (before.tabs.active_tab().unwrap().clone(), scroll);
             let list = w.find("tabs").bounds();
-            let folder = w.find(("tab", before.session.tabs[0].id)).bounds();
+            let folder = w.find(("tab", before.tabs.ordered()[0].id)).bounds();
             let footer = w.find("settings").bounds();
             let add = w.find("new").bounds();
             w.click("settings", cx);
@@ -57,7 +57,7 @@ fn settings_replace_navigation_without_losing_the_live_tab(cx: &mut TestAppConte
             assert_eq!(w.find("drift://settings").bounds(), general);
             assert_eq!(w.find("back-to-files").bounds(), footer);
             w.hover("path", cx);
-            assert!(app.view.read(cx).address_hover.is_none());
+            assert!(app.view.read(cx).address.hover().is_none());
             w.click("copy", cx);
             assert_eq!(app.text.borrow().as_str(), uri);
             assert!(app.copied.borrow().is_empty());
@@ -80,7 +80,7 @@ fn settings_replace_navigation_without_losing_the_live_tab(cx: &mut TestAppConte
                     && app.requests.is_empty()
                     && app.transfers.is_empty()
             );
-            assert_eq!(app.view.read(cx).session.tabs.len(), 2);
+            assert_eq!(app.view.read(cx).tabs.ordered().len(), 2);
             original
         })
         .unwrap();
@@ -97,7 +97,7 @@ fn settings_replace_navigation_without_losing_the_live_tab(cx: &mut TestAppConte
         w.click("back-to-files", cx);
         w.render_frame(cx);
         let view = app.view.read(cx);
-        assert_eq!(view.session.active_tab(), Some(&original.0));
+        assert_eq!(view.tabs.active_tab(), Some(&original.0));
         assert_eq!(view.active().selection.single(), Some(0));
         assert_eq!(
             view.active().scroll.0.borrow().base_handle.offset(),
@@ -105,7 +105,7 @@ fn settings_replace_navigation_without_losing_the_live_tab(cx: &mut TestAppConte
         );
         assert_eq!(view.address.read(cx).value().as_ref(), LOCAL);
         assert!(matches!(
-            view.session.tabs[0].directory_load(),
+            view.tabs.ordered()[0].directory_load(),
             Some(Load::Ready(_))
         ));
         assert!(app.requests.is_empty());
@@ -118,7 +118,7 @@ fn internal_uris_never_become_folder_requests(cx: &mut TestAppContext) {
     let app = open(cx, &[LOCAL]);
     let (_request, _pending) = app.requests.try_recv().unwrap();
     cx.simulate_window_resize(app.window.into(), size(px(540.), px(320.)));
-    let original = cx.update(|cx| app.view.read(cx).session.clone());
+    let original = cx.update(|cx| app.view.read(cx).tabs.state().clone());
     let enter = |text: &str, cx: &mut TestAppContext| {
         cx.update_window(app.window.into(), |_, w, cx| {
             w.render_frame(cx);
@@ -140,15 +140,15 @@ fn internal_uris_never_become_folder_requests(cx: &mut TestAppContext) {
     enter("drift://settings/missing", cx);
     cx.update_window(app.window.into(), |_, w, cx| {
         assert!(matches!(
-            app.view.read(cx).notice,
-            Some(crate::explorer::Notice::Error(_))
+            app.view.read(cx).feedback.notice(),
+            Some(crate::feedback::Notice::Error(_))
         ));
         w.press("escape", cx);
         assert_eq!(app.view.read(cx).address.read(cx).value().as_ref(), uri);
         w.press("escape", cx);
         w.render_frame(cx);
         assert!(w.find("settings").visible());
-        assert_eq!(app.view.read(cx).session, original);
+        assert_eq!(app.view.read(cx).tabs.state(), &original);
         assert!(app.requests.is_empty());
         let footer = w.find("settings").bounds();
         w.press("shift-f1", cx);
@@ -158,7 +158,7 @@ fn internal_uris_never_become_folder_requests(cx: &mut TestAppContext) {
         assert_eq!(w.find(uri).selected(), Some(true));
         w.click("toolbar-back", cx);
         w.render_frame(cx);
-        assert_eq!(app.view.read(cx).session, original);
+        assert_eq!(app.view.read(cx).tabs.state(), &original);
         assert!(w.find("new").visible());
         w.press("f1", cx);
         w.press("ctrl-,", cx);
@@ -190,7 +190,7 @@ fn internal_uris_never_become_folder_requests(cx: &mut TestAppContext) {
         assert!(view.page.is_none());
         assert_eq!(view.path(), PathBuf::from(r"C:\work\reports"));
         assert_eq!(
-            view.session
+            view.tabs
                 .active_tab()
                 .unwrap()
                 .navigation()
@@ -219,9 +219,9 @@ fn internal_uris_never_become_folder_requests(cx: &mut TestAppContext) {
         assert!(w.try_find("places").is_none());
         assert_eq!(app.requests.len(), 1);
         w.press("ctrl-h", cx);
-        assert_eq!(app.view.read(cx).session.tabs.len(), 2);
+        assert_eq!(app.view.read(cx).tabs.ordered().len(), 2);
         assert_eq!(
-            app.view.read(cx).session.tabs[0]
+            app.view.read(cx).tabs.ordered()[0]
                 .navigation()
                 .unwrap()
                 .history
@@ -272,8 +272,13 @@ fn settings_apply_immediately_and_reopen_independently_of_shortcuts(cx: &mut Tes
                 app.view.read(cx).settings.values.tab_backdrop(),
                 TabBackdrop::Acrylic
             );
+            assert!(w.find("acrylic-strength").visible());
             w.click("backdrop-mica-alt", cx);
             w.render_frame(cx);
+            assert_eq!(
+                app.view.read(cx).settings.values.tab_backdrop(),
+                TabBackdrop::MicaAlt
+            );
             assert!(w.try_find("acrylic-strength").is_none());
             let picker = app.view.read(cx).settings.accent_picker().clone();
             picker.update(cx, |picker, cx| {
@@ -304,12 +309,22 @@ fn settings_apply_immediately_and_reopen_independently_of_shortcuts(cx: &mut Tes
             view.set_design(crate::settings::design::HINT_SIZE, 11, cx);
             view.set_design(crate::settings::design::DRIVE_SPACE, 0, cx);
         });
-        w.click("drift://settings/tabs", cx);
+        w.click("drift://settings/navigation", cx);
+        w.render_frame(cx);
+        let locale = app.view.read(cx).locale;
+        assert_eq!(
+            w.find("tab-numbers").label(),
+            Some(locale.text(text::SETTINGS_TAB_NUMBERS_TOGGLE))
+        );
+        assert_eq!(
+            w.find("close-buttons").label(),
+            Some(locale.text(text::SETTINGS_CLOSE_BUTTONS))
+        );
         w.click("tab-numbers", cx);
         w.click("close-buttons", cx);
         w.press("alt-left", cx);
         w.render_frame(cx);
-        let first = app.view.read(cx).session.tabs[0].id;
+        let first = app.view.read(cx).tabs.ordered()[0].id;
         assert!(w.find(("tab-key", first)).visible());
         assert!(w.find(("close", first)).visible());
         let expected = app.view.read(cx).settings.values.clone();
@@ -481,7 +496,7 @@ fn native_backdrops_reach_only_the_tab_column_at_both_brightness_levels(cx: &mut
                 assert!((blank - expected).abs() < 0.001);
                 assert_eq!(transmission(w.find("window-drag").bounds().center()), blank);
                 let view = app.view.read(cx);
-                let active = w.find(("tab", view.session.active_tab_id)).bounds();
+                let active = w.find(("tab", view.tabs.active_id())).bounds();
                 let files = w
                     .find(("contents", view.active().scan_id.unwrap().0))
                     .bounds();
@@ -494,6 +509,164 @@ fn native_backdrops_reach_only_the_tab_column_at_both_brightness_levels(cx: &mut
                     assert_eq!(transmission(area.center()), 0.);
                 }
             }
+        }
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn restoring_one_settings_group_preserves_other_groups_and_manual_widths(cx: &mut TestAppContext) {
+    use drift_core::v1::preferences::{Design, FileColumns, TabBackdrop};
+    let app = open(cx, &[LOCAL]);
+    cx.simulate_window_resize(app.window.into(), size(px(1080.), px(890.)));
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view.update(cx, |view, cx| {
+            view.change_settings(
+                |prefs| {
+                    prefs.tab_backdrop = TabBackdrop::Acrylic.into();
+                    prefs.acrylic_strength = Some(0);
+                    prefs.show_navigation_buttons = true;
+                    prefs.file_columns = Some(FileColumns {
+                        name_width: Some(279),
+                        hide_size: true,
+                        ..Default::default()
+                    });
+                    prefs.drag_extra_width = Some(0);
+                    prefs.design = Some(Design {
+                        tab_border: Some(0),
+                        drive_space: Some(false),
+                        ..Default::default()
+                    });
+                    prefs.pin_in_system_favorites = true;
+                },
+                cx,
+            )
+        });
+        w.render_frame(cx);
+        w.click("settings", cx);
+        w.click("drift://settings/files", cx);
+        w.render_frame(cx);
+        w.click("reset-files", cx);
+        w.render_frame(cx);
+        assert!(w.try_find("drag-extra-width").is_none());
+        let values = &app.view.read(cx).settings.values;
+        assert_eq!(values.file_columns.unwrap().name_width, Some(279));
+        assert!(!values.file_columns.unwrap().hide_size);
+        assert!(values.show_navigation_buttons);
+        w.click("drift://settings/navigation", cx);
+        w.render_frame(cx);
+        w.click("reset-navigation", cx);
+        w.render_frame(cx);
+        let values = &app.view.read(cx).settings.values;
+        assert!(!values.show_navigation_buttons);
+        assert!(values.design.unwrap().drive_space.is_none());
+        assert!(w.find("settings-low-space").visible());
+        assert_eq!(values.acrylic_strength, Some(0));
+        w.click("drift://settings/appearance", cx);
+        w.render_frame(cx);
+        w.click("reset-display", cx);
+        w.render_frame(cx);
+        let values = &app.view.read(cx).settings.values;
+        assert_eq!(values.tab_backdrop(), TabBackdrop::Mica);
+        assert!(w.try_find("acrylic-strength").is_none());
+        assert_eq!(values.design.unwrap().tab_border, Some(0));
+        assert!(values.pin_in_system_favorites);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn index_page_routes_folder_selection_and_confirms_only_index_deletion(cx: &mut TestAppContext) {
+    use crate::index::manager::{Command, Service};
+    let folder = PathBuf::from(LOCAL).join("project-".repeat(25));
+    let commands = cx.update(|cx| Service::fixture(cx, folder));
+    let app = open(cx, &[LOCAL]);
+    cx.simulate_window_resize(app.window.into(), size(px(1080.), px(890.)));
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        w.click("settings", cx);
+        w.click("drift://settings/index", cx);
+        w.render_frame(cx);
+        assert_eq!(
+            app.view.read(cx).address.read(cx).value().as_ref(),
+            "drift://settings/index"
+        );
+        assert!(commands.try_recv().is_err());
+        w.click("index-manual", cx);
+        assert!(matches!(commands.try_recv(), Ok(Command::Schedule(key, crate::index::manager::Schedule::Manual)) if key.is_nil()));
+        w.click("index-sync", cx);
+        assert!(matches!(commands.try_recv(),Ok(Command::Sync(key)) if key.is_nil()));
+        w.click("index-add", cx);
+    })
+    .unwrap();
+    cx.simulate_path_prompt_response(|opts| {
+        assert!(opts.directories && !opts.files && !opts.multiple);
+        Some(vec![PathBuf::from(r"D:\sample")])
+    });
+    cx.run_until_parked();
+    assert!(
+        matches!(commands.try_recv(),Ok(Command::Add(path)) if path == std::path::Path::new(r"D:\sample"))
+    );
+    for accept in [false, true] {
+        let answer = cx
+            .update_window(app.window.into(), |_, w, cx| {
+                w.render_frame(cx);
+                w.click("index-clear", cx);
+                app.view.read(cx).locale.text(if accept {
+                    text::INDEX_CLEAR
+                } else {
+                    text::FILE_CANCEL
+                })
+            })
+            .unwrap();
+        assert!(cx.has_pending_prompt() && commands.try_recv().is_err());
+        cx.simulate_prompt_answer(answer);
+        cx.run_until_parked();
+        assert_eq!(matches!(commands.try_recv(), Ok(Command::Clear)), accept);
+        assert!(app.transfers.is_empty());
+    }
+    cx.simulate_window_resize(app.window.into(), size(px(540.), px(860.)));
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        for id in [
+            "index-enabled",
+            "index-manual",
+            "index-sync",
+            "index-remove",
+            "index-clear",
+        ] {
+            let bounds = w.find(id).bounds();
+            assert!(bounds.right() <= px(540.), "{id} overflowed: {bounds:?}");
+        }
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn win_e_dependency_only_gates_new_registrations_on_affected_pcs(cx: &mut TestAppContext) {
+    use drift_core::v1::RegistrationState::{Off, On};
+    let app = open(cx, &[LOCAL]);
+    cx.simulate_window_resize(app.window.into(), size(px(1000.), px(790.)));
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        w.click("settings", cx);
+        for (requires_quick, quick, shortcut, blocked) in [
+            (true, Off, Off, true),
+            (true, On, Off, false),
+            (true, Off, On, false),
+            (false, Off, Off, false),
+        ] {
+            app.view.update(cx, |view, cx| {
+                let settings = &mut view.settings;
+                settings.launch_requires_quick = requires_quick;
+                settings.launch_busy = false;
+                settings.quick_busy = false;
+                settings.launch.state = shortcut.into();
+                settings.quick.state = quick.into();
+                cx.notify();
+            });
+            w.render_frame(cx);
+            assert_eq!(w.find("launch-shortcut").disabled() == Some(true), blocked);
         }
     })
     .unwrap();

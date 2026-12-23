@@ -268,7 +268,7 @@ impl Explorer {
     fn publish_places(&mut self, cx: &mut Context<Self>) {
         self.tree.replace_places(&self.host.places, cx);
         // A drag's source index refers to the previous visible shortcut order.
-        if self.shortcut_drag.is_some() {
+        if self.drag.shortcut().is_some() {
             self.clear_drag();
         }
     }

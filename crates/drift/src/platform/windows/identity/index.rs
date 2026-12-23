@@ -32,6 +32,22 @@ pub(crate) fn check_root(path: &Path) -> Result<(), DirectoryError> {
     check_directory(path)
 }
 
+/// The volume, file ID and creation time bind a registration to one folder.
+pub(crate) fn root_token(path: &Path) -> Result<Vec<u8>, DirectoryError> {
+    check_root(path)?;
+    let file = OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES.0 | FILE_LIST_DIRECTORY.0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(path)
+        .map_err(filesystem::classify)?;
+    let key = id(&file, Format::Extended).ok_or(DirectoryError::UnsupportedLocation)?;
+    let meta = file.metadata().map_err(filesystem::classify)?;
+    if !meta.is_dir() || unsafe_to_enter(meta.file_attributes()) {
+        return Err(DirectoryError::UnsupportedLocation);
+    }
+    Ok(token(key.volume, &key.value, meta.creation_time()))
+}
+
 pub(crate) fn check_target(
     path: &Path,
     target: &drift_core::v1::ItemTarget,
@@ -52,7 +68,7 @@ pub(crate) fn check_target(
     Ok(())
 }
 
-fn check_directory(path: &Path) -> Result<(), DirectoryError> {
+pub(crate) fn check_directory(path: &Path) -> Result<(), DirectoryError> {
     // Check components from the drive down before registering a recursive watch.
     let mut current = PathBuf::new();
     for part in path.components() {
@@ -124,10 +140,6 @@ fn entry(parent: &super::FileKey, row: Record) -> IndexedEntry {
     }
 }
 
-pub(crate) fn analysis_parallelism(path: &Path) -> usize {
-    if platform::drives::local(path) { 6 } else { 2 }
-}
-
 pub(crate) fn folder_identity(path: &Path) -> Option<EntryIdentity> {
     let parent = super::parent_id(path.parent()?)?;
     let file = super::open(path, false).ok()?;
@@ -177,6 +189,14 @@ pub(crate) struct Reader {
 }
 
 impl Reader {
+    pub fn root_object_id(&self) -> Option<&[u8]> {
+        self.root.as_deref()
+    }
+
+    pub(crate) fn expect_root(&mut self, identity: &[u8]) {
+        self.root = Some(identity.to_vec());
+    }
+
     pub fn same_root(&self, path: &Path) -> bool {
         let Ok(file) = super::open(path, false) else {
             return false;

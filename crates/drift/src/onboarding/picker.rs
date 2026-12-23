@@ -1,8 +1,7 @@
 use super::{Entry, Store, Workspace, lesson, platform, shortcut};
 use crate::{
-    explorer::Notice,
+    feedback::Notice,
     localization::{Message, text},
-    settings::design,
     theme::tokens::*,
 };
 use drift_core::v1::{ActionError, Empty, Shortcut, ShortcutEdit, shortcut_edit::Operation};
@@ -82,7 +81,7 @@ impl Workspace {
                 // Never cover a storage warning or replace a restored session.
                 if live.settings.profile.favorites_import_accepted.is_some()
                     || live.settings.warning.is_some()
-                    || live.tab_memory.is_none()
+                    || !live.tabs.can_save()
                     || !live.host.shortcuts.as_ref().is_some_and(Store::readable)
                 {
                     return;
@@ -236,7 +235,7 @@ impl Picker {
     ) -> Div {
         let theme = cx.theme();
         let locale = live.locale;
-        let design = live.settings.design();
+        let design = live.settings.resolved_design();
         let count = self.folders.iter().filter(|item| item.checked).count();
         let new_count = self
             .folders
@@ -328,7 +327,7 @@ impl Picker {
                         .py(TIGHT_GAP)
                         .px(PANE_INSET)
                         .small()
-                        .rounded(design::ROW_RADIUS.pixels(&design))
+                        .rounded(design.row_radius)
                         .hover(|style| style.bg(theme.accent))
                         .checked(item.checked)
                         .accessibility_label(full.clone())
@@ -346,9 +345,7 @@ impl Picker {
                                         .text_ellipsis_start()
                                         .caption_hint(&design)
                                         .text_color(
-                                            theme
-                                                .muted_foreground
-                                                .opacity(design::HINT_OPACITY.fraction(&design)),
+                                            theme.muted_foreground.opacity(design.hint_opacity),
                                         )
                                         .child(full),
                                 ),

@@ -236,7 +236,7 @@ impl Explorer {
     }
 
     pub(crate) fn plan_checks(&mut self, cx: &mut Context<Self>) {
-        let Some(tab) = self.session.active_tab() else {
+        let Some(tab) = self.tabs.active_tab() else {
             return;
         };
         let ready = matches!(tab.directory_load(), Some(Load::Ready(_)));
@@ -249,7 +249,7 @@ impl Explorer {
                 let parent = filesystem::path(tab.location()?)?;
                 Some(Source::new(
                     parent,
-                    self.listings[&tab.id].unfiltered_rows().clone(),
+                    self.tabs.active().unfiltered_rows().clone(),
                 ))
             });
             let parent = checks
@@ -265,14 +265,14 @@ impl Explorer {
         // A complete unfiltered listing answers this question for every
         // occurrence of its folder, including shortcuts and inactive tabs.
         checks.listings.clear();
-        for tab in &self.session.tabs {
+        for tab in self.tabs.ordered() {
             if !matches!(tab.directory_load(), Some(Load::Ready(_))) {
                 continue;
             }
             let Some(path) = tab.location().and_then(filesystem::path) else {
                 continue;
             };
-            let listing = &self.listings[&tab.id];
+            let listing = self.tabs.listing(tab.id).unwrap();
             if !listing.pending.current() {
                 continue;
             }
@@ -289,9 +289,7 @@ impl Explorer {
     fn pump_checks(&mut self, cx: &mut Context<Self>) {
         if self.tree.is_loading()
             || matches!(
-                self.session
-                    .active_tab()
-                    .and_then(|tab| tab.directory_load()),
+                self.tabs.active_tab().and_then(|tab| tab.directory_load()),
                 None | Some(Load::Pending(_))
             )
         {

@@ -25,18 +25,18 @@ fn resource_links_survive_reordering_but_never_follow_another_tab(cx: &mut TestA
                 panic!()
             };
             let id = current.tab.unwrap();
-            v.listings
-                .get_mut(&id.tab_id)
+            v.tabs
+                .listing_mut(id.tab_id)
                 .unwrap()
                 .select(1, false, false);
             let other = v
-                .session
                 .tabs
+                .ordered()
                 .iter()
                 .find(|t| t.id != id.tab_id)
                 .unwrap()
                 .id;
-            let gap = if v.session.tabs[0].id == id.tab_id {
+            let gap = if v.tabs.ordered()[0].id == id.tab_id {
                 2
             } else {
                 0
@@ -60,7 +60,7 @@ fn resource_links_survive_reordering_but_never_follow_another_tab(cx: &mut TestA
                 panic!()
             };
             assert!(matches!(selection(snapshot), State::Resolved(s) if s.items.len() == 1));
-            assert_eq!(v.session.active_tab_id, other);
+            assert_eq!(v.tabs.active_id(), other);
             let mut stale = id.clone();
             stale.window_id = "another".into();
             assert_eq!(
@@ -156,7 +156,7 @@ fn capture_is_atomic_and_revision_ignores_sort_and_settings(cx: &mut TestAppCont
             assert_eq!(initial.tab.as_ref().unwrap().window_id, "first");
             let before = initial.revision;
             assert!(matches!(selection(initial), State::Resolved(s) if s.items.is_empty()));
-            let listing = view.listings.get_mut(&view.session.active_tab_id).unwrap();
+            let listing = view.tabs.active_mut();
             listing.select(2, false, false);
             let revision = read(view).revision;
             assert!(revision > before);
@@ -173,7 +173,7 @@ fn capture_is_atomic_and_revision_ignores_sort_and_settings(cx: &mut TestAppCont
         let Outcome::Current(current) = resource(view, Query::Current(Default::default())) else {
             panic!()
         };
-        assert_eq!(current.tab.unwrap().tab_id, view.session.active_tab_id);
+        assert_eq!(current.tab.unwrap().tab_id, view.tabs.active_id());
         assert_eq!(current.page.as_deref(), Some("drift://settings"));
         assert_eq!(
             resolve(view.current_context("first", ReadCurrentContext {})).outcome,
@@ -182,14 +182,11 @@ fn capture_is_atomic_and_revision_ignores_sort_and_settings(cx: &mut TestAppCont
         window.press("escape", cx);
         app.view.update(cx, |view, _| {
             assert_eq!(read(view).revision, revision);
-            let listing = view.listings.get_mut(&view.session.active_tab_id).unwrap();
+            let listing = view.tabs.active_mut();
             listing.select(5, false, false);
             listing.select(2, false, false);
             assert!(read(view).revision > revision);
-            view.listings
-                .get_mut(&view.session.active_tab_id)
-                .unwrap()
-                .clear_selection();
+            view.tabs.active_mut().clear_selection();
         });
     })
     .unwrap();
@@ -210,10 +207,7 @@ fn navigation_moves_the_target_before_the_new_selection_is_known(cx: &mut TestAp
     let revision = cx
         .update_window(app.window.into(), |_, window, cx| {
             app.view.update(cx, |view, cx| {
-                view.listings
-                    .get_mut(&view.session.active_tab_id)
-                    .unwrap()
-                    .select(1, false, false);
+                view.tabs.active_mut().select(1, false, false);
                 let before = read(view);
                 view.dispatch(
                     drift_core::v1::event::Action::Navigate(filesystem::location(&next)),
@@ -252,15 +246,15 @@ fn missing_stale_and_oversized_selections_never_return_partial_items(cx: &mut Te
     cx.run_until_parked();
     cx.update(|cx| {
         app.view.update(cx, |view, _| {
-            let id = view.session.active_tab_id;
+            let id = view.tabs.active_id();
             let unavailable = |view: &Explorer, reason: SelectionUnavailableReason| {
                 assert_eq!(selection(read(view)), State::Unavailable(reason.into()));
             };
-            view.listings.get_mut(&id).unwrap().selection.ordinals = vec![2, 9];
+            view.tabs.listing_mut(id).unwrap().selection.ordinals = vec![2, 9];
             unavailable(view, SelectionUnavailableReason::Unresolved);
-            view.listings.get_mut(&id).unwrap().selection.ordinals = (0..1025).collect();
+            view.tabs.listing_mut(id).unwrap().selection.ordinals = (0..1025).collect();
             unavailable(view, SelectionUnavailableReason::TooLarge);
-            view.listings.get_mut(&id).unwrap().selection.request_id += 1;
+            view.tabs.listing_mut(id).unwrap().selection.request_id += 1;
             unavailable(view, SelectionUnavailableReason::Stale);
         })
     });
@@ -275,19 +269,19 @@ fn a_missing_history_selection_is_unresolved_not_empty(cx: &mut TestAppContext) 
     cx.update(|cx| {
         app.view.update(cx, |view, _| {
             assert!(view.active().is_history());
-            let id = view.session.active_tab_id;
+            let id = view.tabs.active_id();
             let ordinal = view.active().rows[0].ordinal;
-            view.listings
-                .get_mut(&id)
+            view.tabs
+                .listing_mut(id)
                 .unwrap()
                 .selection
                 .ordinals
                 .clear();
             assert!(matches!(selection(read(view)), State::Resolved(s) if s.items.is_empty()));
-            view.listings.get_mut(&id).unwrap().selection.ordinals = vec![ordinal];
+            view.tabs.listing_mut(id).unwrap().selection.ordinals = vec![ordinal];
             assert!(matches!(selection(read(view)), State::Resolved(s) if s.items.len() == 1));
-            view.listings
-                .get_mut(&id)
+            view.tabs
+                .listing_mut(id)
                 .unwrap()
                 .selection
                 .ordinals

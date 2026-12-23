@@ -9,7 +9,8 @@ use super::{
     overlay::Removal,
 };
 use crate::{
-    explorer::{Explorer, Notice},
+    explorer::Explorer,
+    feedback::Notice,
     filesystem::{location, path},
     localization::text,
     platform,
@@ -145,7 +146,7 @@ impl Player {
 
     fn tab_id(&self, view: &Explorer, target: &Shortcut) -> Option<u64> {
         // A real tab at the same path must never stand in for a demo tab.
-        view.session.tabs.iter().find_map(|tab| {
+        view.tabs.ordered().iter().find_map(|tab| {
             if !self.added_tabs.contains(&tab.id) {
                 return None;
             }
@@ -165,7 +166,7 @@ impl Player {
             return false;
         };
         let mut folder = None;
-        let active = view.session.active_tab_id;
+        let active = view.tabs.active_id();
         let mut switch = None;
         let at = match step {
             Gesture::AddTab(_) => view.tab_buttons.add.get(),
@@ -209,7 +210,7 @@ impl Player {
             if let Some(path) = folder {
                 if child {
                     view.dispatch(Action::OpenTab(location(&path)), window, cx);
-                    self.added_tabs.push(view.session.active_tab_id);
+                    self.added_tabs.push(view.tabs.active_id());
                 } else {
                     view.open_item(path, true, window, cx);
                 }
@@ -219,7 +220,7 @@ impl Player {
             return false;
         };
         if child {
-            view.notice = Some(Notice::Message(text::DEMO_MIDDLE_CLICK));
+            view.feedback.hint(text::DEMO_MIDDLE_CLICK);
         }
         let start = self.start.unwrap_or(at + point(px(40.), px(28.)));
         self.elapsed += delta;
@@ -237,10 +238,7 @@ impl Player {
                 .find(|row| row.directory && row.name.eq_ignore_ascii_case(name))
                 .map(|row| row.ordinal)
         {
-            view.listings
-                .get_mut(&view.session.active_tab_id)
-                .unwrap()
-                .select(ordinal, false, false);
+            view.tabs.active_mut().select(ordinal, false, false);
             self.pickup = Some(at);
         }
         if t < if double { 0.8 } else { 0.58 } {
@@ -254,7 +252,7 @@ impl Player {
                 } else {
                     view.new_tab(window, cx);
                 }
-                let added = view.session.active_tab_id;
+                let added = view.tabs.active_id();
                 if added == active {
                     return false;
                 }
@@ -385,7 +383,7 @@ impl Player {
                 .current_path()
                 .is_some_and(|p| platform::path_key(&p) == target.key)
             {
-                anchors::tab(view, view.session.active_tab_id)
+                anchors::tab(view, view.tabs.active_id())
             } else {
                 None
             };
@@ -417,13 +415,13 @@ impl Player {
         }
 
         let edit = {
-            if view.shortcut_drag.is_none() {
+            if view.drag.shortcut().is_none() {
                 view.begin_shortcut(target.clone(), cx);
                 self.frame.preview.get_or_insert_with(|| {
                     DragPreview::new(view, &path, Position::default(), window.scale_factor())
                 });
             }
-            if view.shortcut_drag.is_none() {
+            if view.drag.shortcut().is_none() {
                 self.next();
                 return true;
             }
@@ -459,7 +457,7 @@ impl Player {
             if !release {
                 return true;
             }
-            if view.shortcut_drag.as_ref().and_then(|drag| drag.gap) != Some(gap as u64) {
+            if view.drag.shortcut().and_then(|drag| drag.gap) != Some(gap as u64) {
                 self.waiting += delta;
                 return self.waiting <= 0.5;
             }

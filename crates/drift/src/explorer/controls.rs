@@ -1,6 +1,14 @@
 //! Application commands. Key presses and clickable hints converge here.
-use super::*;
-use drift_core::v1::{OpenTerminal, control_binding::Command as Key};
+use super::{Explorer, FileAction, ListInput, files::Direction};
+use crate::{
+    filesystem::location,
+    localization::{Locale, text},
+};
+use drift_core::{
+    InternalPage,
+    v1::{Empty, Location, OpenTerminal, control_binding::Command as Key, event::Action},
+};
+use gpui_kit::{Context, Window};
 
 pub(crate) fn control_name(locale: Locale, command: Key) -> &'static str {
     locale.text(match command {
@@ -34,7 +42,7 @@ pub(crate) fn control_name(locale: Locale, command: Key) -> &'static str {
 
 impl Explorer {
     pub(crate) fn new_tab_target(&self) -> Option<Location> {
-        self.session
+        self.tabs
             .active_tab()
             .and_then(|tab| tab.new_tab_location())
             .cloned()
@@ -52,7 +60,7 @@ impl Explorer {
     }
 
     pub(crate) fn terminal_target(&self) -> Option<OpenTerminal> {
-        let tab = self.session.active_tab()?;
+        let tab = self.tabs.active_tab()?;
         if self.page.is_some() {
             return None;
         }
@@ -69,7 +77,7 @@ impl Explorer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.menu_session.is_some() || self.area.is_some() || cx.has_active_drag() {
+        if self.menu_session.is_some() || self.gesture.selecting() || cx.has_active_drag() {
             return false;
         }
         let global = self.active().is_query_tab();
@@ -78,11 +86,17 @@ impl Explorer {
             Key::Back if self.page.is_some() => self.show_page(None, window, cx),
             Key::Recent => self.dispatch(Action::OpenRecent(Empty {}), window, cx),
             Key::Settings => self.show_page(Some(InternalPage::Settings), window, cx),
-            Key::Address if self.page.is_some() || !global => self.edit_address(window, cx),
+            Key::Address if self.page.is_some() || !global => self.address.edit(window, cx),
             Key::CompletePath => return self.complete_path(window, cx),
             _ if self.page.is_some() => return false,
             Key::Undo => self.replay(Direction::Undo, window, cx),
             Key::Redo => self.replay(Direction::Redo, window, cx),
+            Key::Back | Key::Parent if self.active().analysis().is_some() => self.analysis_up(cx),
+            Key::RevealResult
+                if self.active().analysis().is_some() && self.focus.is_focused(window) =>
+            {
+                self.analysis_enter(true, window, cx)
+            }
             Key::Back => self.dispatch(Action::Back(Empty {}), window, cx),
             Key::Forward => self.dispatch(Action::Forward(Empty {}), window, cx),
             Key::Refresh => self.dispatch(Action::Refresh(Empty {}), window, cx),
@@ -108,9 +122,7 @@ impl Explorer {
                 self.create_folder(&folder, window, cx)
             }
             Key::NewTab => self.new_tab(window, cx),
-            Key::CloseTab => {
-                self.dispatch(Action::CloseTab(self.session.active_tab_id), window, cx)
-            }
+            Key::CloseTab => self.dispatch(Action::CloseTab(self.tabs.active_id()), window, cx),
             Key::OpenCustomLocation => {
                 let Some(path) = position
                     .and_then(|i| self.tree.numbered_locations().nth(i as usize))
@@ -121,7 +133,7 @@ impl Explorer {
                 self.dispatch(Action::Navigate(location(path)), window, cx)
             }
             Key::ActivateTab => {
-                let Some(tab) = position.and_then(|i| self.session.tabs.get(i as usize)) else {
+                let Some(tab) = position.and_then(|i| self.tabs.ordered().get(i as usize)) else {
                     return false;
                 };
                 self.dispatch(Action::ActivateTab(tab.id), window, cx)
@@ -130,10 +142,11 @@ impl Explorer {
                 let Some(request) = self.terminal_target() else {
                     return false;
                 };
-                self.watch_action((self.host.terminal)(request), window, cx);
+                self.feedback
+                    .watch_action((self.host.terminal)(request), window, cx);
             }
             Key::SelectAll if self.focus.is_focused(window) || self.active().trash().is_some() => {
-                let view = self.listings.get_mut(&self.session.active_tab_id).unwrap();
+                let view = self.tabs.active_mut();
                 self.focus.focus(window, cx);
                 view.reveal = None;
                 let order = view.row_order();

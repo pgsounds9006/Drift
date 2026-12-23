@@ -1,7 +1,7 @@
 [package]
 name = "drift"
 default-run = "DriftExplorer"
-version = "0.11.0"
+version = "0.12.0"
 edition = "2024"
 license = "GPL-3.0-only"
 publish = false
@@ -56,6 +56,7 @@ toml = "0.8"
 toml_edit = "0.22"
 unicode-normalization = "0.1"
 unic-langid = "0.9"
+rusqlite = { version = "0.44", features = ["bundled", "fallible_uint"] }
 
 [target.'cfg(windows)'.dependencies]
 notify = { version = "9", default-features = false }

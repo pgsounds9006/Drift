@@ -16,6 +16,7 @@ mod onboarding;
 mod places;
 #[path = "platform/windows/mod.rs"]
 mod platform;
+mod recent;
 mod search;
 mod settings;
 mod shortcuts;
@@ -93,6 +94,7 @@ fn main() {
     let session = pending.clone();
     application().with_assets(icons::AppAssets).run(move |cx| {
         init(cx);
+        index::manager::Service::start(cx);
         if let Some(session) = session {
             session.register(background, cx);
         }
@@ -142,7 +144,7 @@ fn open_window(folders: Vec<PathBuf>, address: Option<String>, cx: &mut App) -> 
         platform::attach_window(window, cx);
         let view = cx.new(|cx| {
             let host = filesystem::Host::system(window, cx);
-            let recent = search::Recent::load(host.shortcuts.as_ref());
+            let recent = recent::Recent::load(host.shortcuts.as_ref());
             let mut view = explorer::Explorer::new(folders, host, recent, window, cx);
             if explicit_folders {
                 view.remember_tabs(cx);
@@ -157,7 +159,7 @@ fn open_window(folders: Vec<PathBuf>, address: Option<String>, cx: &mut App) -> 
             view.update(cx, |view, cx| view.submit_address(&text, window, cx));
         }
         platform::redraw_on_change(&view, window, cx);
-        platform::redraw_on_change(&view.read(cx).address.clone(), window, cx);
+        platform::redraw_on_change(&view.read(cx).address.input().clone(), window, cx);
         platform::redraw_on_change(&view.read(cx).tree.state.clone(), window, cx);
         #[cfg(feature = "onboarding")]
         let view = onboarding::attach(view, startup, window, cx);

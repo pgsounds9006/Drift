@@ -1,5 +1,7 @@
 //! One explicit analysis. Read each directory once, then fold the verified
 //! directory totals back into their parents. Never retain individual files.
+pub(crate) mod files;
+
 use super::{LocalIndex, absolute, store::Sum};
 use crate::{
     filesystem,
@@ -38,57 +40,107 @@ pub(super) fn start_with_index(
     if !request.valid() {
         return Err(DirectoryError::UnsupportedLocation);
     }
-    // A cancelled network read may still be inside the OS. Keep it off the
-    // listing slots and wait asynchronously before starting its replacement.
-    static SLOT: smol::lock::Semaphore = smol::lock::Semaphore::new(1);
     let (tx, rx) = async_channel::bounded(4);
-    filesystem::bounded_worker(
-        "drift-folder-analysis".into(),
-        &SLOT,
-        tx,
-        None,
-        move |tx, _slot| {
-            if !request.force_rescan
-                && let Some(source) = source
-                && let Some(events) = source
-                    .try_lock()
-                    .ok()
-                    .and_then(|mut index| index.capture(&request, &tx))
-            {
-                for event in events {
-                    if tx.send_blocking(event).is_err() {
-                        break;
-                    }
-                }
-                return;
-            }
-            run(request, &tx);
-        },
-    );
+    Scan {
+        request,
+        next: 0,
+        source,
+    }
+    .schedule(tx);
     Ok(rx)
 }
 
-fn run(request: AnalyzeFolders, tx: &Sender<FolderAnalysisEvent>) {
-    let mut pool = None;
-    for (i, target) in request.folders.iter().enumerate() {
+struct Scan {
+    request: AnalyzeFolders,
+    next: usize,
+    source: Option<Arc<Mutex<LocalIndex>>>,
+}
+
+impl Scan {
+    // Continue in selection order. A request spanning drives never waits for
+    // a different drive while holding the previous drive's permits.
+    fn schedule(mut self, tx: Sender<FolderAnalysisEvent>) {
+        const NAME: &str = "drift-folder-analysis";
+        let root = self.request.folders[self.next]
+            .path
+            .as_ref()
+            .and_then(absolute);
+        let drive = platform::AnalysisDrive::of(root.as_deref());
+        filesystem::bounded_worker(NAME.into(), drive.slot(), tx, None, move |tx, volume| {
+            let limits = drive.limits();
+            let run = move |tx: Sender<FolderAnalysisEvent>, slot| {
+                self.run(drive, limits.readers, &tx);
+                drop((slot, volume));
+                if self.next < self.request.folders.len() && !tx.is_closed() {
+                    self.schedule(tx);
+                }
+            };
+            // Reuse the probe thread in the common case. A queued analysis
+            // keeps only its drive permit until a worker can actually start.
+            if let Some(slot) = limits.slot.try_acquire() {
+                run(tx, slot);
+            } else {
+                filesystem::bounded_worker(NAME.into(), &limits.slot, tx, None, run);
+            }
+        });
+    }
+
+    fn run(
+        &mut self,
+        drive: platform::AnalysisDrive,
+        readers: usize,
+        tx: &Sender<FolderAnalysisEvent>,
+    ) {
         if tx.is_closed() {
-            break;
+            return;
         }
-        let progress = Progress {
-            request: request.request_id,
-            index: i as u32,
-            tx,
-            start: Instant::now(),
-            visited: AtomicU64::new(0),
-            interval: AtomicU64::new(0),
-        };
-        let update = match measure(target, &progress, &mut pool) {
-            Ok(Some(tree)) => Update::Tree(tree),
-            Ok(None) => Update::Cancelled(Empty {}),
-            Err(error) => Update::Failed(error.into()),
-        };
-        if tx.send_blocking(progress.event(update)).is_err() {
-            break;
+        // Only the entire request can use one index revision. Once we fall
+        // back to manual reads, never retry the index for a later drive.
+        if !self.request.force_rescan
+            && let Some(source) = self.source.take()
+            && let Some(events) = source
+                .try_lock()
+                .ok()
+                .and_then(|mut index| index.capture(&self.request, tx))
+        {
+            for event in events {
+                if tx.send_blocking(event).is_err() {
+                    break;
+                }
+            }
+            self.next = self.request.folders.len();
+            return;
+        }
+
+        let mut pool = None;
+        while let Some(target) = self.request.folders.get(self.next) {
+            if tx.is_closed() {
+                break;
+            }
+            let root = target.path.as_ref().and_then(absolute);
+            if platform::AnalysisDrive::of(root.as_deref()) != drive {
+                break;
+            }
+            let progress = Progress {
+                request: self.request.request_id,
+                index: self.next as u32,
+                tx,
+                start: Instant::now(),
+                visited: AtomicU64::new(0),
+                interval: AtomicU64::new(0),
+            };
+            let result = root
+                .ok_or(DirectoryError::UnsupportedLocation)
+                .and_then(|root| measure(target, root, &progress, &mut pool, readers));
+            let update = match result {
+                Ok(Some(tree)) => Update::Tree(tree),
+                Ok(None) => Update::Cancelled(Empty {}),
+                Err(error) => Update::Failed(error.into()),
+            };
+            if tx.send_blocking(progress.event(update)).is_err() {
+                break;
+            }
+            self.next += 1;
         }
     }
 }
@@ -193,7 +245,6 @@ impl Folder {
             }
             Ok(())
         })();
-        self.expected = None;
         progress.add(count);
         if let Err(error) = read {
             if self.id == 0 {
@@ -202,6 +253,11 @@ impl Folder {
             self.sum.reason(super::collect::omission(&error).into(), 1);
         }
         self.direct = self.sum.totals();
+        if self.direct.files == 0 {
+            self.expected = None;
+        } else if self.id == 0 {
+            self.expected = reader.root_object_id().map(<[u8]>::to_vec);
+        }
         Ok(children)
     }
 
@@ -308,6 +364,7 @@ impl Analysis<'_> {
             self.tree.nodes[folder.id] = AnalysisNode {
                 parent_id: folder.parent as u64,
                 size: Some(folder.result(freshness)),
+                directory_object_id: folder.expected.take().unwrap_or_default(),
             };
             if let (Some(identity), Some(parent)) = (folder.identity.take(), folder.path.parent()) {
                 samples.push(FolderMeasurement {
@@ -392,14 +449,11 @@ impl Analysis<'_> {
 
 fn measure(
     target: &ItemTarget,
+    root: PathBuf,
     progress: &Progress<'_>,
     pool: &mut Option<rayon::ThreadPool>,
+    readers: usize,
 ) -> Result<Option<AnalysisRoot>, DirectoryError> {
-    let invalid = DirectoryError::UnsupportedLocation;
-    if target.kind() != ItemKind::Folder {
-        return Err(invalid);
-    }
-    let root = target.path.as_ref().and_then(absolute).ok_or(invalid)?;
     index::check_target(&root, target)?;
     if progress.tx.is_closed() {
         return Ok(None);
@@ -438,14 +492,10 @@ fn measure(
         scan.accept(folder, &mut pending);
     }
     if !pending.is_empty() {
-        let concurrency = index::analysis_parallelism(&root);
-        if pool
-            .as_ref()
-            .is_none_or(|p| p.current_num_threads() != concurrency)
-        {
+        if pool.is_none() {
             *pool = Some(
                 rayon::ThreadPoolBuilder::new()
-                    .num_threads(concurrency)
+                    .num_threads(readers)
                     .thread_name(|i| format!("drift-usage-{i}"))
                     .build()
                     .map_err(|_| DirectoryError::Io)?,
@@ -560,6 +610,11 @@ impl LocalIndex {
                 }
                 nodes.push(AnalysisNode {
                     parent_id,
+                    directory_object_id: if size.direct?.files == 0 {
+                        vec![]
+                    } else {
+                        self.folder_object(source)?.to_vec()
+                    },
                     size: Some(size),
                 });
                 pending.extend(
@@ -595,6 +650,63 @@ impl LocalIndex {
 }
 
 #[test]
+fn stalled_share_in_a_mixed_request_releases_the_local_analysis_slot() {
+    let dir = tempfile::tempdir().unwrap();
+    let local = filesystem::item_target(dir.path(), true);
+    // A bare server is rejected without contacting a network. Pause the
+    // consumer with more replies than the bounded channel can hold, keeping
+    // the share worker occupied until the other tab has finished.
+    let server = filesystem::item_target(Path::new(r"\\offline"), true);
+    let mut folders = vec![local.clone()];
+    folders.extend(std::iter::repeat_n(server, 8));
+    folders.push(local.clone());
+    let request = |request_id, folders| {
+        start(AnalyzeFolders {
+            request_id,
+            folders,
+            force_rescan: true,
+        })
+        .unwrap()
+    };
+    let next = |rx: &Reply| {
+        smol::block_on(smol::future::or(
+            async {
+                loop {
+                    let event = rx.recv().await.unwrap();
+                    if !matches!(event.update, Some(Update::Progress(_))) {
+                        return event;
+                    }
+                }
+            },
+            async {
+                smol::Timer::after(Duration::from_secs(5)).await;
+                panic!("a different volume blocked the analysis");
+            },
+        ))
+    };
+    let comparison = request(1, folders);
+    assert!(matches!(next(&comparison).update, Some(Update::Tree(_))));
+    let failed = next(&comparison);
+    assert_eq!(failed.target_index, 1);
+    assert_eq!(
+        failed.update,
+        Some(Update::Failed(DirectoryError::UnsupportedLocation.into()))
+    );
+
+    let independent = request(2, vec![local]);
+    let ready = next(&independent);
+    assert_eq!((ready.request_id, ready.target_index), (2, 0));
+    assert!(matches!(ready.update, Some(Update::Tree(_))));
+
+    for index in 2..=8 {
+        assert_eq!(next(&comparison).target_index, index);
+    }
+    let last = next(&comparison);
+    assert_eq!((last.request_id, last.target_index), (1, 9));
+    assert!(matches!(last.update, Some(Update::Tree(_))));
+}
+
+#[test]
 fn manual_analysis_publishes_a_closed_branch_once_before_the_root() {
     let dir = tempfile::tempdir().unwrap();
     for name in ["a", "b"] {
@@ -614,8 +726,12 @@ fn manual_analysis_publishes_a_closed_branch_once_before_the_root() {
     };
     let tree = measure(
         &filesystem::item_target(dir.path(), true),
+        dir.path().to_owned(),
         &progress,
         &mut None,
+        platform::AnalysisDrive::of(Some(dir.path()))
+            .limits()
+            .readers,
     )
     .unwrap()
     .unwrap();

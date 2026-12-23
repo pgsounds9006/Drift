@@ -1,37 +1,55 @@
 //! The same bounds govern controls, saved overrides and runtime rendering.
 use super::{Explorer, Settings};
-use crate::localization::{Message, text};
+use crate::{
+    localization::{Locale, Message, text},
+    platform::region,
+};
 use drift_core::v1::preferences::Design;
 use gpui_kit::{
     AppContext, Context, Entity, Pixels, Subscription, Window,
     component::slider::{SliderEvent, SliderState},
     px,
 };
-use std::collections::HashMap;
+use std::{collections::HashMap, time::Duration};
 
-#[derive(Clone, Copy, PartialEq)]
-pub(crate) enum Unit {
+#[derive(Clone, Copy)]
+enum Unit {
     Percent,
     Pixels,
     Millis,
     Degrees,
-    Toggle,
+}
+
+impl Unit {
+    fn format(self, locale: Locale, value: u32) -> String {
+        let number = || region::number(&value.to_string(), false);
+        match self {
+            Self::Percent => region::percent(value),
+            Self::Pixels => text::settings_pixels(locale, number()),
+            Self::Millis => text::settings_millis(locale, number()),
+            Self::Degrees => text::settings_degrees(locale, number()),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
 pub(crate) struct OptionSpec {
     pub key: &'static str,
-    pub label: Message,
-    pub unit: Unit,
-    pub min: u32,
-    pub max: u32,
-    pub step: u32,
+    label: Message,
+    unit: Option<Unit>,
+    min: u32,
+    max: u32,
+    step: u32,
     default: u32,
     read: fn(&Design) -> Option<u32>,
     write: fn(&mut Design, Option<u32>),
 }
 
 impl OptionSpec {
+    pub(crate) fn label(self) -> Message {
+        self.label
+    }
+
     pub fn value(self, design: &Design) -> u32 {
         (self.read)(design)
             .filter(|n| {
@@ -40,22 +58,26 @@ impl OptionSpec {
             .unwrap_or(self.default)
     }
 
-    pub fn uses_slider(self) -> bool {
-        self.unit != Unit::Toggle && (self.max - self.min) / self.step > 2
+    pub(crate) fn values(self) -> impl Iterator<Item = u32> {
+        (self.min..=self.max).step_by(self.step as usize)
     }
 
-    pub fn pixels(self, design: &Design) -> Pixels {
-        debug_assert!(self.unit == Unit::Pixels);
+    fn uses_slider(self) -> bool {
+        self.unit.is_some() && (self.max - self.min) / self.step > 2
+    }
+
+    fn pixels(self, design: &Design) -> Pixels {
+        debug_assert!(matches!(self.unit, Some(Unit::Pixels)));
         px(self.value(design) as f32)
     }
 
-    pub fn fraction(self, design: &Design) -> f32 {
-        debug_assert!(self.unit == Unit::Percent);
+    fn fraction(self, design: &Design) -> f32 {
+        debug_assert!(matches!(self.unit, Some(Unit::Percent)));
         self.value(design) as f32 / 100.
     }
 
-    pub fn enabled(self, design: &Design) -> bool {
-        debug_assert!(self.unit == Unit::Toggle);
+    fn enabled(self, design: &Design) -> bool {
+        debug_assert!(self.unit.is_none());
         self.value(design) != 0
     }
 
@@ -70,7 +92,7 @@ macro_rules! metric {
         pub(crate) const $name: OptionSpec = OptionSpec {
             key: stringify!($field),
             label: text::$label,
-            unit: Unit::$unit,
+            unit: Some(Unit::$unit),
             default: $default,
             min: $min,
             max: $max,
@@ -86,7 +108,7 @@ macro_rules! toggle {
         pub(crate) const $name: OptionSpec = OptionSpec {
             key: stringify!($field),
             label: text::$label,
-            unit: Unit::Toggle,
+            unit: None,
             default: $default as u32,
             min: 0,
             max: 1,
@@ -129,10 +151,21 @@ metric! { ACTIVE_WIDTH, active_width, SETTINGS_ACTIVE_WIDTH, Pixels, 1..=3, step
 metric! { PRESSED_OPACITY, pressed_opacity, SETTINGS_PRESSED_OPACITY, Percent, 35..=75, step 5, default 60 }
 metric! { DRAG_OPACITY, drag_opacity, SETTINGS_DRAG_OPACITY, Percent, 80..=100, step 5, default 90 }
 
+pub(crate) const DRIVES: &[OptionSpec] = &[VOLUME_LABEL, DRIVE_SPACE, LOW_SPACE];
+
+// Storage and MCP keys predate the page layout. Only visual groups are reset together.
+pub(crate) fn options() -> impl Iterator<Item = OptionSpec> {
+    SECTIONS
+        .iter()
+        .flat_map(|(_, group)| group.iter().copied())
+        .chain(DRIVES.iter().copied())
+        .chain([HEADER_RULE])
+}
+
 pub(crate) const SECTIONS: &[(Message, &[OptionSpec])] = &[
     (
         text::SETTINGS_TAB_AREA,
-        &[TAB_TINT, TAB_BORDER, PANE_RADIUS, HEADER_RULE],
+        &[TAB_TINT, TAB_BORDER, PANE_RADIUS],
     ),
     (
         text::SETTINGS_ROWS,
@@ -150,15 +183,7 @@ pub(crate) const SECTIONS: &[(Message, &[OptionSpec])] = &[
     ),
     (
         text::SETTINGS_DRIVES,
-        &[
-            VOLUME_LABEL,
-            DRIVE_SPACE,
-            GAUGE_OPACITY,
-            GAUGE_HEIGHT,
-            GAUGE_WIDTH,
-            GAUGE_ANGLE,
-            LOW_SPACE,
-        ],
+        &[GAUGE_OPACITY, GAUGE_HEIGHT, GAUGE_WIDTH, GAUGE_ANGLE],
     ),
     (
         text::SETTINGS_DIVIDERS,
@@ -173,13 +198,94 @@ pub(crate) const SECTIONS: &[(Message, &[OptionSpec])] = &[
     ),
 ];
 
+// Resolve saved overrides and the live preview once, before laying out any rows.
+// Only the settings editor and the context snapshot deal in raw numeric values.
+#[derive(Clone, Copy)]
+pub(crate) struct Resolved {
+    pub tab_tint: f32,
+    pub tab_border: f32,
+    pub pane_radius: Pixels,
+    pub header_rule: bool,
+    pub row_gap: Pixels,
+    pub row_radius: Pixels,
+    pub hint_size: Pixels,
+    pub hint_overlap: Pixels,
+    pub hint_opacity: f32,
+    pub input_height: Pixels,
+    pub input_rounding: f32,
+    pub input_padding: Pixels,
+    pub title_inset: Pixels,
+    pub title_margin: Pixels,
+    pub volume_label: bool,
+    pub drive_space: bool,
+    pub gauge_opacity: f32,
+    pub gauge_height: Pixels,
+    pub gauge_width: Pixels,
+    pub gauge_angle_radians: f32,
+    pub low_space_percent: u32,
+    pub divider_inset: Pixels,
+    pub hover_tint: f32,
+    pub hover_duration: Duration,
+    pub active_width: Pixels,
+    pub pressed_opacity: f32,
+    pub drag_opacity: f32,
+}
+
+impl Resolved {
+    pub(crate) fn new(options: &Design) -> Self {
+        Self {
+            tab_tint: TAB_TINT.fraction(options),
+            tab_border: TAB_BORDER.fraction(options),
+            pane_radius: PANE_RADIUS.pixels(options),
+            header_rule: HEADER_RULE.enabled(options),
+            row_gap: ROW_GAP.pixels(options),
+            row_radius: ROW_RADIUS.pixels(options),
+            hint_size: HINT_SIZE.pixels(options),
+            hint_overlap: HINT_OVERLAP.pixels(options),
+            hint_opacity: HINT_OPACITY.fraction(options),
+            input_height: INPUT_HEIGHT.pixels(options),
+            input_rounding: INPUT_ROUNDING.fraction(options),
+            input_padding: INPUT_PADDING.pixels(options),
+            title_inset: TITLE_INSET.pixels(options),
+            title_margin: TITLE_MARGIN.pixels(options),
+            volume_label: VOLUME_LABEL.enabled(options),
+            drive_space: DRIVE_SPACE.enabled(options),
+            gauge_opacity: GAUGE_OPACITY.fraction(options),
+            gauge_height: GAUGE_HEIGHT.pixels(options),
+            gauge_width: GAUGE_WIDTH.pixels(options),
+            gauge_angle_radians: (GAUGE_ANGLE.value(options) as f32).to_radians(),
+            low_space_percent: LOW_SPACE.value(options),
+            divider_inset: DIVIDER_INSET.pixels(options),
+            hover_tint: HOVER_TINT.fraction(options),
+            hover_duration: Duration::from_millis(HOVER_MS.value(options).into()),
+            active_width: ACTIVE_WIDTH.pixels(options),
+            pressed_opacity: PRESSED_OPACITY.fraction(options),
+            drag_opacity: DRAG_OPACITY.fraction(options),
+        }
+    }
+}
+
+pub(crate) enum Editor<'a> {
+    Toggle(bool),
+    Slider(&'a Entity<SliderState>, String),
+    Choices {
+        selected: u32,
+        choices: Vec<(u32, String)>,
+    },
+}
+
 #[derive(Default)]
 pub(super) struct Controls {
+    specs: &'static [OptionSpec],
     sliders: HashMap<&'static str, (Entity<SliderState>, Subscription)>,
     preview: Option<(OptionSpec, u32)>,
 }
 
 impl Settings {
+    pub(crate) fn resolved_design(&self) -> Resolved {
+        Resolved::new(&self.design())
+    }
+
     pub(crate) fn design(&self) -> Design {
         let mut design = self.values.design.unwrap_or_default();
         if let Some((spec, value)) = self.controls.preview {
@@ -188,16 +294,50 @@ impl Settings {
         design
     }
 
-    pub(crate) fn design_slider(&self, spec: OptionSpec) -> &Entity<SliderState> {
-        &self.controls.sliders[spec.label.id()].0
+    // Only the active section owns mounted sliders. Never look up a state
+    // for a switch, a group of choices or an option from a different section.
+    pub(crate) fn design_editors(
+        &self,
+        locale: Locale,
+    ) -> impl Iterator<Item = (OptionSpec, Editor<'_>)> {
+        let design = self.design();
+        self.controls
+            .specs
+            .iter()
+            .filter(move |spec| spec.key != LOW_SPACE.key || DRIVE_SPACE.enabled(&design))
+            .map(move |&spec| {
+                let value = spec.value(&design);
+                let editor = match spec.unit {
+                    None => Editor::Toggle(value != 0),
+                    Some(unit) if spec.uses_slider() => Editor::Slider(
+                        &self.controls.sliders[spec.label.id()].0,
+                        unit.format(locale, value),
+                    ),
+                    Some(unit) => Editor::Choices {
+                        selected: value,
+                        choices: spec.values().map(|n| (n, unit.format(locale, n))).collect(),
+                    },
+                };
+                (spec, editor)
+            })
     }
 }
 
 impl Explorer {
     pub(crate) fn mount_design(&mut self, window: &Window, cx: &mut Context<Self>) {
-        self.settings.controls = Controls::default();
+        let specs = match self.page {
+            Some(drift_core::InternalPage::Navigation) => DRIVES,
+            Some(drift_core::InternalPage::Appearance) if self.settings.design_open => {
+                SECTIONS[self.settings.design_section].1
+            }
+            _ => &[],
+        };
+        self.settings.controls = Controls {
+            specs,
+            ..Default::default()
+        };
         let design = self.settings.design();
-        for &spec in SECTIONS[self.settings.design_section].1 {
+        for &spec in specs {
             if !spec.uses_slider() {
                 continue;
             }
@@ -240,8 +380,36 @@ impl Explorer {
         );
     }
 
+    pub(crate) fn reset_navigation(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.change_settings(
+            |pref| {
+                pref.show_navigation_buttons = false;
+                pref.hide_tree_paths = false;
+                pref.always_show_tab_numbers = false;
+                pref.always_show_close_buttons = false;
+                let mut design = pref.design.unwrap_or_default();
+                for spec in DRIVES.iter().chain([&HEADER_RULE]) {
+                    (spec.write)(&mut design, None);
+                }
+                pref.design = (design != Design::default()).then_some(design);
+            },
+            cx,
+        );
+        self.mount_design(window, cx);
+        cx.notify();
+    }
+
     pub(crate) fn reset_design(&mut self, window: &Window, cx: &mut Context<Self>) {
-        self.change_settings(|pref| pref.design = None, cx);
+        self.change_settings(
+            |pref| {
+                let mut design = pref.design.unwrap_or_default();
+                for spec in SECTIONS.iter().flat_map(|(_, group)| *group) {
+                    (spec.write)(&mut design, None);
+                }
+                pref.design = (design != Design::default()).then_some(design);
+            },
+            cx,
+        );
         self.mount_design(window, cx);
         cx.notify();
     }

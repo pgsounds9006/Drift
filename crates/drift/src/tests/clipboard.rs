@@ -172,6 +172,27 @@ fn queued_paste_requires_a_revision_from_this_publication(cx: &mut TestAppContex
         assert!(tx.is_empty());
         assert!(app.transfers.is_empty());
     }
+
+    // A newer publication must never inherit the destination of an older one.
+    let (old, first) = async_channel::bounded(1);
+    let (new, second) = async_channel::bounded(1);
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view.update(cx, |view, _| {
+            view.host.item_command = Box::new(move |_| Ok(first.clone()));
+        });
+        w.press("ctrl-x", cx);
+        w.press("ctrl-v", cx);
+        app.view.update(cx, |view, _| {
+            view.host.item_command = Box::new(move |_| Ok(second.clone()));
+        });
+        w.press("ctrl-c", cx);
+    })
+    .unwrap();
+    let _ = old.try_send(ClipboardWrite::published(Some(41)));
+    new.try_send(ClipboardWrite::published(Some(42))).unwrap();
+    cx.run_until_parked();
+    assert!(new.is_empty());
+    assert!(app.transfers.is_empty());
 }
 
 #[gpui_kit::test]

@@ -64,7 +64,7 @@ pub use cloud::{checked_artwork, sync_roots};
 #[cfg(test)]
 pub(crate) use context_menu::isolated_menu_provider;
 pub use context_menu::menu_provider;
-pub(crate) use drives::{directory_slots, drive_info, drives, watch_drives};
+pub(crate) use drives::{AnalysisDrive, directory_slots, drive_info, drives, watch_drives};
 pub(crate) use identity::{entries, index};
 pub use network::{has_shares, named_server, server_addresses, shares};
 #[cfg(feature = "onboarding")]
@@ -340,6 +340,10 @@ pub fn recycled_icon(token: &[u8], pixels: u16) -> Option<Arc<RenderImage>> {
         return None;
     }
     load_icon(path, pixels)
+}
+
+pub fn type_icon(name: &Path, folder: bool, pixels: u16) -> Option<Arc<RenderImage>> {
+    icon_resource::kind(name, folder, pixels).map(crate::icons::render_rgba)
 }
 
 pub fn load_icon(path: &Path, pixels: u16) -> Option<Arc<RenderImage>> {

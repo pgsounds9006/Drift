@@ -1,20 +1,17 @@
 use super::*;
 use crate::view::label as path_label;
-use crate::{
-    platform::region,
-    settings::design::{OptionSpec, Unit},
-};
+use crate::{platform::region, settings::design::Editor};
 use drift_core::v1::preferences::{ColorMode, TabBackdrop};
 use gpui_kit::component::color_picker::ColorSelect;
 
 impl Explorer {
-    pub(super) fn appearance_settings(
+    pub(super) fn appearance_settings<P: ParentElement + FluentBuilder>(
         &self,
-        content: Div,
+        content: P,
         p: Palette,
         window: &Window,
         cx: &Context<Self>,
-    ) -> Div {
+    ) -> P {
         const MODES: [(ColorMode, &str, Message); 3] = [
             (
                 ColorMode::System,
@@ -42,23 +39,19 @@ impl Explorer {
                     window.refresh();
                 }
             }));
-        let current = self.settings.values.color_mode();
-        let modes = ButtonGroup::new("color-mode")
-            .small()
-            .children(MODES.map(|(mode, id, label)| {
-                Button::new(id)
-                    .label(self.locale.text(label))
-                    .selected(mode == current)
-            }))
-            .on_click(cx.listener(|this, selected: &Vec<usize>, window, cx| {
-                let Some(&(mode, _, _)) = selected.first().and_then(|&i| MODES.get(i)) else {
-                    return;
-                };
+        let modes = self.choice_row(
+            ("color-mode", text::SETTINGS_APP_MODE),
+            self.settings.values.color_mode(),
+            MODES,
+            |this, mode, window, cx| {
                 if this.settings.values.color_mode() != mode {
                     this.change_settings(|pref| pref.color_mode = mode.into(), cx);
                     this.apply_appearance(window, cx);
                 }
-            }));
+            },
+            p,
+            cx,
+        );
         let placeholder = self.locale.text(text::SETTINGS_CHOOSE_COLOR);
         // Small ColorSelect uses 0.875rem text, two icons and two gaps.
         // Padding and border stay in px even when the UI scale changes.
@@ -102,39 +95,65 @@ impl Explorer {
                     .test_support(),
             );
         let content = content
-            .child(row(self.locale.text(text::SETTINGS_APP_MODE), modes, p))
+            .child(heading(self.locale.text(text::SETTINGS_THEME)))
+            .child(modes)
             .child(row(self.locale.text(text::SETTINGS_ACCENT), accent, p));
-        let content = self.backdrop_settings(content, p, cx).child(row(
-            self.locale.text(text::SETTINGS_APP_SCALE),
-            scales,
+        let content = self
+            .backdrop_settings(content, p, cx)
+            .child(heading(self.locale.text(text::SETTINGS_DISPLAY)))
+            .child(row(self.locale.text(text::SETTINGS_APP_SCALE), scales, p));
+        let content = content.child(self.choice_row(
+            ("name-ellipsis", text::SETTINGS_NAME_ELLIPSIS),
+            p.name_end,
+            [
+                (false, "ellipsis-middle", text::SETTINGS_ELLIPSIS_MIDDLE),
+                (true, "ellipsis-end", text::SETTINGS_ELLIPSIS_END),
+            ],
+            |this, at_end, _, cx| {
+                this.change_settings(|prefs| prefs.name_ellipsis_at_end = at_end, cx);
+            },
+            p,
+            cx,
+        ));
+        let content = content.child(annotated_row(
+            self.locale.text(text::SETTINGS_RESET_DISPLAY).into(),
+            Some(Note::Hint(self.locale.text(text::SETTINGS_KEEP_DESIGN))),
+            Button::new("reset-display")
+                .small()
+                .label(self.locale.text(text::SETTINGS_RESTORE_DEFAULTS))
+                .on_click(cx.listener(|view, _, window, cx| view.reset_display(window, cx))),
             p,
         ));
-        let ellipsis = ButtonGroup::new("name-ellipsis")
-            .small()
-            .child(
-                Button::new("ellipsis-middle")
-                    .label(self.locale.text(text::SETTINGS_ELLIPSIS_MIDDLE))
-                    .selected(!p.name_end),
-            )
-            .child(
-                Button::new("ellipsis-end")
-                    .label(self.locale.text(text::SETTINGS_ELLIPSIS_END))
-                    .selected(p.name_end),
-            )
-            .on_click(cx.listener(|this, indices: &Vec<usize>, _, cx| {
-                if let Some(&i) = indices.first() {
-                    this.change_settings(|prefs| prefs.name_ellipsis_at_end = i == 1, cx);
-                }
-            }));
-        let content = content.child(row(
-            self.locale.text(text::SETTINGS_NAME_ELLIPSIS),
-            ellipsis,
-            p,
-        ));
+        let content = content.child(
+            horizontal().mt(SECTION_GAP).flex_wrap().gap(INSET).child(
+                Button::new("toggle-design")
+                    .ghost()
+                    .small()
+                    .icon(if self.settings.design_open {
+                        IconName::ChevronDown
+                    } else {
+                        IconName::ChevronRight
+                    })
+                    .label(self.locale.text(text::SETTINGS_DESIGN))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.settings.design_open = !this.settings.design_open;
+                        this.mount_design(window, cx);
+                        cx.notify();
+                    })),
+            ),
+        );
+        if !self.settings.design_open {
+            return content;
+        }
         self.design_settings(content, p, cx)
     }
 
-    fn backdrop_settings(&self, content: Div, p: Palette, cx: &Context<Self>) -> Div {
+    fn backdrop_settings<P: ParentElement + FluentBuilder>(
+        &self,
+        content: P,
+        p: Palette,
+        cx: &Context<Self>,
+    ) -> P {
         const BACKDROPS: [(TabBackdrop, &str, Message); 4] = [
             (
                 TabBackdrop::Solid,
@@ -159,36 +178,28 @@ impl Explorer {
         ];
         let current = self.settings.values.tab_backdrop();
         let available = crate::theme::SystemAppearance::current(cx).transparency;
-        let backdrops = ButtonGroup::new("tab-backdrop")
-            .small()
-            .children(BACKDROPS.map(|(effect, id, label)| {
-                Button::new(id)
-                    .label(self.locale.text(label))
-                    .selected(effect == current)
-            }))
-            .on_click(cx.listener(|this, selected: &Vec<usize>, window, cx| {
-                let Some(&(effect, _, _)) = selected.first().and_then(|&i| BACKDROPS.get(i)) else {
-                    return;
-                };
-                if this.settings.values.tab_backdrop() != effect {
-                    this.change_settings(|prefs| prefs.tab_backdrop = effect.into(), cx);
-                    this.apply_appearance(window, cx);
-                }
-            }));
         content
-            .child(row(self.locale.text(text::SETTINGS_BACKDROP), backdrops, p))
+            .child(self.choice_row(
+                ("tab-backdrop", text::SETTINGS_BACKDROP),
+                current,
+                BACKDROPS,
+                |this, effect, window, cx| {
+                    if this.settings.values.tab_backdrop() != effect {
+                        this.change_settings(|prefs| prefs.tab_backdrop = effect.into(), cx);
+                        this.apply_appearance(window, cx);
+                    }
+                },
+                p,
+                cx,
+            ))
             .when(current == TabBackdrop::Acrylic, |content| {
-                let title = self.locale.text(text::SETTINGS_ACRYLIC_STRENGTH);
-                content.child(row(
-                    title,
-                    slider_row(
-                        "acrylic-strength",
-                        title,
-                        self.settings.slider(),
-                        region::percent(self.settings.strength()),
-                        available,
-                        p,
-                    ),
+                content.child(slider_row(
+                    "acrylic-strength",
+                    self.locale.text(text::SETTINGS_ACRYLIC_STRENGTH),
+                    None,
+                    self.settings.slider(),
+                    region::percent(self.settings.strength()),
+                    available,
                     p,
                 ))
             })
@@ -210,9 +221,14 @@ impl Explorer {
             })
     }
 
-    fn design_settings(&self, content: Div, p: Palette, cx: &Context<Self>) -> Div {
+    fn design_settings<P: ParentElement + FluentBuilder>(
+        &self,
+        content: P,
+        p: Palette,
+        cx: &Context<Self>,
+    ) -> P {
         let selected = self.settings.design_section;
-        let (section, options) = design::SECTIONS[selected];
+        let section = design::SECTIONS[selected].0;
         let sections = horizontal().w_full().flex_wrap().gap(TIGHT_GAP).children(
             design::SECTIONS
                 .iter()
@@ -232,93 +248,76 @@ impl Explorer {
                         }))
                 }),
         );
-        content
-            .child(
-                horizontal()
-                    .w_full()
-                    .mt(SECTION_GAP)
-                    .mb(GROUP_GAP)
-                    .justify_between()
-                    .flex_wrap()
-                    .gap(INSET)
-                    .child(
-                        div()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(self.locale.text(text::SETTINGS_DESIGN)),
-                    )
-                    .child(
-                        Button::new("reset-design")
-                            .small()
-                            .label(self.locale.text(text::SETTINGS_RESET_DESIGN))
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.reset_design(window, cx)),
-                            ),
-                    ),
+        let content = content.child(sections).when(
+            section == text::SETTINGS_ROWS || section == text::SETTINGS_DRIVES,
+            |content| content.child(self.design_sample(section, p)),
+        );
+        let content = if section == text::SETTINGS_DRIVES && !p.design.drive_space {
+            content.child(
+                div()
+                    .py(GROUP_GAP)
+                    .text_color(p.dim)
+                    .child(self.locale.text(text::SETTINGS_GAUGE_HINT)),
             )
-            .child(sections)
-            .when(
-                section == text::SETTINGS_ROWS || section == text::SETTINGS_DRIVES,
-                |content| content.child(self.design_sample(section, p)),
-            )
-            .children(options.iter().map(|&spec| {
-                row(
-                    self.locale.text(spec.label),
-                    self.design_control(spec, p, cx),
-                    p,
-                )
-            }))
-    }
-
-    fn design_control(&self, spec: OptionSpec, p: Palette, cx: &Context<Self>) -> AnyElement {
-        let id = spec.label.id();
-        let label = self.locale.text(spec.label);
-        let value = spec.value(&p.design);
-        if spec.unit == Unit::Toggle {
-            return Switch::new(id)
-                .checked(value != 0)
-                .accessibility_label(label)
-                .on_change(cx.listener(move |this, &checked, _, cx| {
-                    this.set_design(spec, u32::from(checked), cx);
-                }))
-                .into_any_element();
-        }
-        let formatted = |n: u32| {
-            let number = || region::number(&n.to_string(), false);
-            match spec.unit {
-                Unit::Percent => region::percent(n),
-                Unit::Pixels => text::settings_pixels(self.locale, number()),
-                Unit::Millis => text::settings_millis(self.locale, number()),
-                Unit::Degrees => text::settings_degrees(self.locale, number()),
-                Unit::Toggle => unreachable!(),
-            }
+        } else {
+            self.option_rows(content, p, cx)
         };
-        if spec.uses_slider() {
-            return slider_row(
-                id,
-                label,
-                self.settings.design_slider(spec),
-                formatted(value),
-                true,
-                p,
-            )
-            .into_any_element();
-        }
-        ButtonGroup::new(id)
-            .small()
-            .children((spec.min..=spec.max).step_by(spec.step as usize).map(|n| {
-                Button::new((id, n as usize))
-                    .label(formatted(n))
-                    .selected(n == value)
-            }))
-            .on_click(cx.listener(move |this, selection: &Vec<usize>, _, cx| {
-                if let Some(&index) = selection.first() {
-                    this.set_design(spec, spec.min + index as u32 * spec.step, cx);
-                }
-            }))
-            .into_any_element()
+        content.child(
+            horizontal().mt(GROUP_GAP).justify_end().child(
+                Button::new("reset-design")
+                    .small()
+                    .label(self.locale.text(text::SETTINGS_RESET_DESIGN))
+                    .on_click(cx.listener(|this, _, window, cx| this.reset_design(window, cx))),
+            ),
+        )
     }
 
-    fn design_sample(&self, section: Message, p: Palette) -> Div {
+    pub(super) fn option_rows<P: ParentElement>(
+        &self,
+        content: P,
+        p: Palette,
+        cx: &Context<Self>,
+    ) -> P {
+        content.children(
+            self.settings
+                .design_editors(self.locale)
+                .map(|(spec, editor)| {
+                    let id = spec.label().id();
+                    let label = self.locale.text(spec.label());
+                    match editor {
+                        Editor::Toggle(checked) => switch_row(
+                            label,
+                            None,
+                            Switch::new(id).checked(checked).on_change(cx.listener(
+                                move |this, &checked, _, cx| {
+                                    this.set_design(spec, u32::from(checked), cx);
+                                },
+                            )),
+                            p,
+                        ),
+                        Editor::Slider(state, value) => {
+                            slider_row(id, label, None, state, value, true, p)
+                        }
+                        Editor::Choices { selected, choices } => row(
+                            label,
+                            ButtonGroup::new(id)
+                                .small()
+                                .children(choices.into_iter().map(|(value, caption)| {
+                                    Button::new((id, value as usize))
+                                        .label(caption)
+                                        .selected(value == selected)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.set_design(spec, value, cx);
+                                        }))
+                                })),
+                            p,
+                        ),
+                    }
+                }),
+        )
+    }
+
+    fn design_sample(&self, section: Message, p: Palette) -> AnyElement {
         let drives = section == text::SETTINGS_DRIVES;
         let sample = |id: &'static str, selected| {
             let path = Path::new(id);
@@ -332,7 +331,8 @@ impl Explorer {
             } else {
                 Caption::TreeRoot.folder(path, path_label(path), self, p)
             };
-            list_row(p, selected, false)
+            RowFill::resolve(selected, false)
+                .row(p)
                 .id(id)
                 .h(TWO_LINE_HEIGHT * p.zoom)
                 .w_full()
@@ -341,10 +341,9 @@ impl Explorer {
                 .child(icon(folder_icon(path)).text_color(p.dim))
                 .child(caption)
         };
-        row(
-            div()
-                .text_color(p.dim)
-                .child(self.locale.text(text::SETTINGS_PREVIEW)),
+        annotated_row(
+            self.locale.text(text::SETTINGS_PREVIEW).into(),
+            Some(Note::Preview),
             div()
                 .w(px(242.))
                 .max_w_full()

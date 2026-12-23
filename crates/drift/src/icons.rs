@@ -37,10 +37,12 @@ assets::icon_assets!(
         Pencil,
         Trash,
         RotateCcwClock,
-        MousePointerClick,
+        List,
+        Database,
         ListX,
         Undo2,
         FolderOpen,
+        LockKeyhole,
         AppWindow,
         Layers,
         Cloud,
@@ -51,14 +53,16 @@ assets::icon_assets!(
 pub struct AppAssets;
 
 #[test]
-fn list_and_interaction_icons_are_in_the_application_bundle() {
+fn list_action_icons_are_in_the_application_bundle() {
     use assets::IconName;
     for icon in [
         IconName::RotateCcwClock,
-        IconName::MousePointerClick,
         IconName::ListX,
         IconName::Undo2,
         IconName::FolderOpen,
+        IconName::LockKeyhole,
+        IconName::ChartPie,
+        IconName::PanelLeft,
         IconName::Folder,
         IconName::Copy,
         IconName::Trash,
@@ -113,6 +117,10 @@ impl Scan {
 
 #[derive(Clone, Eq, Hash, PartialEq)]
 pub enum Probe {
+    /// Type artwork only. An offline observation must never probe the path.
+    Kind {
+        folder: bool,
+    },
     Recycled(Arc<[u8]>),
     Ordinary,
     Folder,
@@ -155,6 +163,10 @@ impl SystemIcons {
                 };
                 while let Ok(key) = work.recv_blocking() {
                     let artwork = match &key.probe {
+                        Probe::Kind { folder } => Artwork {
+                            image: platform::type_icon(&key.path, *folder, key.pixels),
+                            ..Default::default()
+                        },
                         Probe::Recycled(id) => Artwork {
                             image: platform::recycled_icon(id, key.pixels),
                             ..Default::default()
@@ -239,7 +251,13 @@ impl SystemIcons {
             return Artwork::default();
         }
         let key = Key {
-            path: path.to_owned(),
+            path: match probe {
+                Probe::Kind { folder: true } => PathBuf::from("folder"),
+                Probe::Kind { folder: false } => {
+                    PathBuf::from("item").with_extension(path.extension().unwrap_or_default())
+                }
+                _ => path.to_owned(),
+            },
             pixels: (16. * scale).round() as u16,
             probe,
         };

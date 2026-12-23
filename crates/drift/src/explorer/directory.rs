@@ -1,4 +1,14 @@
-use super::*;
+use super::Explorer;
+use crate::{
+    feedback::Notice,
+    filesystem,
+    listing::{self, Column, Listing, Rows, ScanId, SnapshotId},
+    localization::text,
+};
+use drift_core::v1::{DirectoryError, DirectoryEvent, ListDirectory, directory_event::Update};
+use futures_util::future::{Either, select};
+use gpui_kit::Context;
+use std::time::Duration;
 
 impl Explorer {
     pub(super) fn load(&mut self, id: u64, request: ListDirectory, cx: &mut Context<Self>) {
@@ -12,8 +22,7 @@ impl Explorer {
                 crate::platform::path_key(&path)
             })
             .unwrap_or_default();
-        let view = self.listings.get_mut(&id).unwrap();
-        let tab = self.session.tabs.iter().find(|tab| tab.id == id).unwrap();
+        let (tab, view) = self.tabs.pair_mut(id).unwrap();
         view.start_request(request_id, tab, cx);
         if tab.is_trash() {
             return self.load_trash(id, request_id, cx);
@@ -40,11 +49,11 @@ impl Explorer {
                     Either::Left((batch, _)) => batch,
                     Either::Right((_, pending)) => {
                         let _ = this.update(cx, |this, cx| {
-                            if let Some(view) = this.listings.get_mut(&id)
+                            if let Some(view) = this.tabs.listing_mut(id)
                                 && view.scan_id == Some(request_id)
                             {
                                 view.waiting_for_folder = true;
-                                if this.session.active_tab_id == id {
+                                if this.tabs.active_id() == id {
                                     cx.notify();
                                 }
                             }
@@ -66,8 +75,8 @@ impl Explorer {
                 let mut entries = batch.entries;
                 loop {
                     let Ok(Some(order)) = this.read_with(cx, |this, _| {
-                        this.listings
-                            .get(&id)
+                        this.tabs
+                            .listing(id)
                             .filter(|v| v.scan_id == Some(request_id))
                             .map(Listing::directory_order)
                     }) else {
@@ -89,8 +98,8 @@ impl Explorer {
                     };
                     let published = this.update(cx, |this, cx| {
                         if this
-                            .listings
-                            .get(&id)
+                            .tabs
+                            .listing(id)
                             .is_some_and(|v| !snapshot.matches(&v.directory_order()))
                         {
                             return false;
@@ -116,14 +125,6 @@ impl Explorer {
         }));
     }
 
-    pub(super) fn snapshot(&mut self, count: usize) -> SnapshotRef {
-        self.next_snapshot += 1;
-        SnapshotRef {
-            id: self.next_snapshot,
-            entry_count: count as u64,
-        }
-    }
-
     fn receive(
         &mut self,
         id: u64,
@@ -134,7 +135,7 @@ impl Explorer {
     ) {
         let update = match &payload {
             Ok((rows, complete)) => {
-                let snapshot = self.snapshot(rows.len());
+                let snapshot = self.tabs.snapshot(rows.len());
                 if *complete {
                     Update::Completed(snapshot)
                 } else {
@@ -148,39 +149,23 @@ impl Explorer {
             sequence,
             update: Some(update),
         };
-        let accepted = self.reduce(Action::Directory(reply)).is_some();
+        let accepted = self.tabs.accept_directory(reply);
         if accepted
             && payload.is_ok()
             && let Some(started) = self
-                .listings
-                .get_mut(&id)
+                .tabs
+                .listing_mut(id)
                 .and_then(|view| view.visit_started.take())
         {
             self.record_visit(id, started, cx);
         }
-        if accepted && let Some(view) = self.listings.get_mut(&id) {
+        let active = self.tabs.active_id() == id;
+        if accepted && let Some(view) = self.tabs.listing_mut(id) {
             view.sorting = None;
             view.waiting_for_folder = false;
-            if view.displayed != SnapshotId::Scan(request_id) || payload.is_err() {
+            let replaced = view.displayed != SnapshotId::Scan(request_id) || payload.is_err();
+            if replaced {
                 view.begin_snapshot(SnapshotId::Scan(request_id));
-                if self.session.active_tab_id == id {
-                    self.area = None;
-                    if self
-                        .rename
-                        .as_ref()
-                        .is_some_and(|edit| edit.tree_item.is_none())
-                    {
-                        self.rename = None;
-                    }
-                }
-                if self.session.active_tab_id == id
-                    && self
-                        .menu_session
-                        .as_ref()
-                        .is_some_and(|menu| menu.row_targets.is_some())
-                {
-                    self.menu_session = None;
-                }
             }
             let complete = matches!(payload, Ok((_, true)));
             let finished = complete || payload.is_err();
@@ -193,11 +178,14 @@ impl Explorer {
             }
             if complete && !view.filtering() && view.reveal.is_some() && !view.reveal_if_present() {
                 view.reveal = None;
-                if self.session.active_tab_id == id && view.filter().is_none() {
+                if active && view.filter().is_none() {
                     self.notify(Notice::Error(text::SEARCH_HIT_MISSING), cx);
                 }
             }
-            if complete && id == self.session.active_tab_id {
+            if replaced && active {
+                self.retire_listing_inputs();
+            }
+            if complete && active {
                 self.flush_directory(cx);
             }
             if finished {
@@ -208,35 +196,29 @@ impl Explorer {
     }
 
     pub fn sort(&mut self, column: Column, cx: &mut Context<Self>) {
-        let id = self.session.active_tab_id;
-        let view = self.listings.get_mut(&id).unwrap();
+        let id = self.tabs.active_id();
+        let view = self.tabs.listing_mut(id).unwrap();
         view.sort.toggle(column);
         self.settings.folders.set_sort(&view.folder_key, view.sort);
         self.resort(id, cx);
     }
 
     pub(crate) fn resort(&mut self, id: u64, cx: &mut Context<Self>) {
-        let view = self.listings.get_mut(&id).unwrap();
+        let (tab, view) = self.tabs.pair_mut(id).unwrap();
         view.capture_sizes(&self.folder_sizes);
         let order = view.directory_order();
         let sort = order.sort;
         let rows = view.unfiltered_rows().clone();
-        let source = self
-            .session
-            .tabs
-            .iter()
-            .find(|t| t.id == id)
-            .unwrap()
-            .snapshot();
+        let source = tab.snapshot();
         view.sorting = Some(cx.spawn(async move |this, cx| {
             let sorted = cx
                 .background_executor()
                 .spawn(async move { listing::sorted(rows, order) })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                let current = this.session.tabs.iter().find(|tab| tab.id == id);
+                let current = this.tabs.state().tab(id);
                 if current.is_some_and(|tab| tab.snapshot() == source)
-                    && let Some(view) = this.listings.get_mut(&id)
+                    && let Some(view) = this.tabs.listing_mut(id)
                     && view.sort == sort
                 {
                     view.sorting = None;
@@ -259,7 +241,7 @@ impl Explorer {
         cx: &mut Context<Self>,
     ) {
         self.receive(
-            self.session.active_tab_id,
+            self.tabs.active_id(),
             ScanId(request),
             1,
             Ok((rows, true)),

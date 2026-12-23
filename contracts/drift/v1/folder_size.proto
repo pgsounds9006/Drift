@@ -60,7 +60,10 @@ message AnalysisRoot {
 message AnalysisNode {
   uint64 parent_id = 1; // Always smaller than folder_id, except at the root.
   FolderSize size = 2;
-  reserved 3; // Identity evidence travels only with FolderMeasurement.
+  reserved 3; // Listing identity travels only with FolderMeasurement.
+  // Optional IndexedEntry.object_id of this directory for a one-level detail
+  // read. Never authorizes a file operation. Absent keeps the offline sum.
+  bytes directory_object_id = 4;
 }
 
 // While the tab is open a result remains readable without its source or index.

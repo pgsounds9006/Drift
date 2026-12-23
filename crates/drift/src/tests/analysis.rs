@@ -58,6 +58,7 @@ fn complete(
             .map(|size| AnalysisNode {
                 parent_id: 0,
                 size: Some(size),
+                directory_object_id: vec![],
             })
             .collect(),
         ..Default::default()
@@ -83,6 +84,34 @@ fn progress(
             measurements,
         })),
     }
+}
+
+// Check the painted fraction, including the compact bar under the label.
+fn check_share_bar(w: &gpui_kit::Window, row: usize, ratio: f32) {
+    let cell = w
+        .find(("usage-share", row))
+        .bounds()
+        .scale(w.scale_factor());
+    let mut widths: Vec<_> = w
+        .painted_quads()
+        .iter()
+        .map(|q| &q.bounds)
+        .filter(|b| {
+            b.left() >= cell.left()
+                && b.right() <= cell.right()
+                && b.top() >= cell.top()
+                && b.bottom() <= cell.bottom()
+                && b.size.height.0 > 0.
+        })
+        .map(|b| b.size.width.0)
+        .collect();
+    widths.sort_by(f32::total_cmp);
+    // GPUI may split a rounded surface into several clipped quads.
+    widths.dedup();
+    assert!(
+        widths.len() == 2 && (widths[0] - widths[1] * ratio).abs() <= 1.0,
+        "{cell:?}: {widths:?}"
+    );
 }
 
 fn sample(bytes: u64) -> FolderSize {
@@ -141,9 +170,23 @@ fn analysis_tab_keeps_its_request_and_fits_both_themes(cx: &mut TestAppContext) 
     .unwrap();
     tx.try_send(progress(request.request_id, 0, 49, vec![]))
         .unwrap();
+    tx.try_send(progress(request.request_id, 0, 23, vec![]))
+        .unwrap();
     cx.run_until_parked();
     keys(&app, cx, &["ctrl-2"]);
-    cx.update(|cx| assert_eq!(app.view.read(cx).active().analysis().unwrap().visited, 49));
+    cx.update(|cx| {
+        assert_eq!(
+            app.view
+                .read(cx)
+                .active()
+                .analysis()
+                .unwrap()
+                .progress()
+                .unwrap()
+                .visited,
+            49
+        )
+    });
     let mut root = sample(12288);
     root.direct = sample(2048).direct;
     root.coverage
@@ -167,8 +210,11 @@ fn analysis_tab_keeps_its_request_and_fits_both_themes(cx: &mut TestAppContext) 
     cx.update_window(app.window.into(), |_, w, cx| {
         w.render_frame(cx);
         let view = app.view.read(cx);
-        assert_eq!(view.session.tabs.len(), 2);
+        assert_eq!(view.tabs.ordered().len(), 2);
         assert!(!view.active().analysis().unwrap().running());
+        let tab = view.tabs.active_id();
+        let kind = view.locale.text(text::ANALYSIS_TITLE);
+        let full = format!(r"{kind} · {LOCAL}\자료");
         for (mode, scale) in [
             (WindowAppearance::Light, 100),
             (WindowAppearance::Dark, 125),
@@ -183,6 +229,14 @@ fn analysis_tab_keeps_its_request_and_fits_both_themes(cx: &mut TestAppContext) 
                 view.apply_appearance(w, cx);
             });
             w.render_frame(cx);
+            let title = w.find(("tab-title", tab));
+            let hint = w.find(("tab-parent", tab));
+            assert_eq!(title.label(), Some("자료"));
+            assert_eq!(hint.label(), Some(kind));
+            assert_eq!(w.find(("tab", tab)).label(), Some(full.as_str()));
+            assert_eq!(title.bounds().left(), hint.bounds().left());
+            assert!(title.bounds().top() < hint.bounds().top());
+            assert!(hint.bounds().bottom() <= w.find(("tab", tab)).bounds().bottom());
             let panel = w.find("analysis-panel").bounds();
             let total = w.find("analysis-total").bounds();
             let row = w.find(("usage-row", 0_usize)).bounds();
@@ -191,11 +245,33 @@ fn analysis_tab_keeps_its_request_and_fits_both_themes(cx: &mut TestAppContext) 
                 panel.top() >= px(0.) && panel.right() <= px(540.) && panel.bottom() <= px(420.),
                 "{panel:?}"
             );
+            let footer = w.find("status-bar").bounds();
             assert!(
-                total.right() <= panel.right()
-                    && row.top() >= warning.bottom()
-                    && row.bottom() <= panel.bottom()
+                total.left() >= footer.left()
+                    && total.right() <= warning.left()
+                    && warning.right() <= footer.right()
             );
+            assert!(row.top() >= panel.top() && row.bottom() <= panel.bottom());
+            assert!(w.find("analysis-total").label().unwrap().starts_with('≈'));
+            let percent = crate::platform::region::percent("16.7");
+            let share = w.find(("usage-share", 0_usize));
+            assert_eq!(share.label(), Some(percent.as_str()));
+            assert!(share.bounds().right() <= w.find(("usage-size", 0_usize)).bounds().left());
+            check_share_bar(w, 0, 1. / 6.);
+            assert!(w.find("analysis-tree-toggle").visible());
+            w.click("analysis-tree-toggle", cx);
+            w.render_frame(cx);
+            assert!(w.find("analysis-tree").visible());
+            assert!(w.try_find(("usage-row", 0_usize)).is_none());
+            w.press("down", cx);
+            w.render_frame(cx);
+            assert!(w.find("path").label().unwrap().ends_with("child-1"));
+            assert!(w.find("analysis-tree").visible());
+            w.press("escape", cx);
+            w.render_frame(cx);
+            assert!(w.try_find("analysis-tree").is_none());
+            w.click("analysis-up", cx);
+            w.render_frame(cx);
         }
         w.press("ctrl-w", cx);
         w.render_frame(cx);
@@ -204,6 +280,284 @@ fn analysis_tab_keeps_its_request_and_fits_both_themes(cx: &mut TestAppContext) 
     })
     .unwrap();
     assert!(calls.is_empty() && app.requests.is_empty());
+}
+
+#[gpui_kit::test]
+fn analysis_scope_controls_shares_and_direct_files_but_never_file_actions(cx: &mut TestAppContext) {
+    use crate::index::analysis::files::{Failure, File};
+    let app = open(cx, &[LOCAL]);
+    let calls = mock_analysis(&app, cx);
+    let (reads, requested) = async_channel::unbounded();
+    cx.update(|cx| {
+        app.view.update(cx, |view, _| {
+            view.settings.values.show_navigation_buttons = true;
+            view.host.analysis_files = Box::new(move |request| {
+                let (tx, rx) = async_channel::bounded(1);
+                reads.try_send((request, tx)).unwrap();
+                rx
+            });
+        })
+    });
+    scan(
+        &app,
+        vec![DirectoryEntry {
+            directory: true,
+            ..entry(1, "reports")
+        }],
+    );
+    cx.run_until_parked();
+    choose(&app, cx, ("entry-name", 1_u64).into(), false);
+    let (request, tx) = calls.try_recv().unwrap();
+    let mut root = sample(100);
+    root.direct = Some(FolderTotals {
+        folders: 4,
+        ..Default::default()
+    });
+    root.subtree = Some(FolderTotals {
+        logical_bytes: 100,
+        files: 3,
+        folders: 4,
+    });
+    root.coverage
+        .as_mut()
+        .unwrap()
+        .omissions
+        .push(IndexOmission::AccessDenied.into());
+    let children = [
+        ("videos", 60, 2),
+        ("images", 40, 1),
+        ("empty", 0, 0),
+        ("protected", 0, 0),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(i, (name, logical_bytes, files))| {
+        let totals = Some(FolderTotals {
+            logical_bytes,
+            files,
+            folders: 0,
+        });
+        FolderSize {
+            folder_id: i as u64 + 1,
+            name: Some(crate::platform::encode(name.as_ref())),
+            direct: totals,
+            subtree: totals,
+            coverage: if name == "protected" {
+                root.coverage.clone()
+            } else {
+                sample(0).coverage
+            },
+        }
+    })
+    .collect();
+    let mut event = complete(&request, 0, root, children);
+    let Some(Update::Tree(tree)) = &mut event.update else {
+        unreachable!()
+    };
+    for i in [1, 2] {
+        tree.nodes[i].directory_object_id = vec![i as u8];
+    }
+    tx.try_send(event).unwrap();
+    cx.run_until_parked();
+    let rate = crate::platform::region::percent;
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        assert_eq!(
+            w.find(("usage-share", 0_usize)).label(),
+            Some(rate("60.0").as_str())
+        );
+        assert_eq!(
+            w.find(("usage-share", 1_usize)).label(),
+            Some(rate("40.0").as_str())
+        );
+        assert_eq!(
+            w.find(("usage-share", 2_usize)).label(),
+            Some(rate("0.0").as_str())
+        );
+        assert_eq!(w.find(("usage-share", 3_usize)).label(), Some("—"));
+        assert_eq!(w.find(("usage-size", 3_usize)).label(), Some("—"));
+        check_share_bar(w, 0, 0.6);
+        assert!(
+            w.find(("analysis-branch", 1_usize)).bounds().right()
+                <= w.find(("usage-row", 0_usize)).bounds().left()
+        );
+        assert!(w.try_find(("usage-toggle", 1_usize)).is_none());
+        w.double_click(("usage-name", 1_usize), cx);
+        w.render_frame(cx);
+        assert!(w.find("path").label().unwrap().ends_with("images"));
+        w.click(("analysis-branch", 1_usize), cx);
+        w.render_frame(cx);
+        assert!(w.find("path").label().unwrap().ends_with("videos"));
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let (images, stale) = requested.try_recv().unwrap();
+    assert_eq!(images.object, vec![2]);
+    assert!(stale.is_closed());
+    let (videos, reply) = requested.try_recv().unwrap();
+    assert_eq!(videos.path, PathBuf::from(r"C:\work\reports\videos"));
+    assert_eq!(videos.object, vec![1]);
+    assert_eq!(videos.totals.files, 2);
+    reply
+        .try_send(Ok(vec![
+            File {
+                name: "a.mp4".into(),
+                bytes: Some(15),
+                hidden: false,
+            },
+            File {
+                name: "big.mp4".into(),
+                bytes: Some(45),
+                hidden: false,
+            },
+        ]))
+        .unwrap();
+    cx.run_until_parked();
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        assert_eq!(
+            w.find(("usage-share", 0_usize)).label(),
+            Some(rate("75.0").as_str())
+        );
+        w.click(("usage-row", 0_usize), cx);
+        w.render_frame(cx);
+        w.click("sort-name", cx);
+        w.render_frame(cx);
+        assert!(
+            w.find(("usage-row", 1_usize))
+                .label()
+                .unwrap()
+                .starts_with("big.mp4")
+        );
+        w.press("delete", cx);
+        w.press("ctrl-enter", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(app.transfers.is_empty() && app.commands.is_empty() && app.opened.is_empty());
+    scan(&app, vec![entry(10, "a.mp4"), entry(20, "big.mp4")]);
+    cx.run_until_parked();
+    assert_eq!(selected(&app, cx), vec![20]);
+    cx.update(|cx| assert_eq!(app.view.read(cx).path(), videos.path));
+    keys(&app, cx, &["ctrl-w", "alt-up"]);
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        assert!(w.find("path").label().unwrap().ends_with("reports"));
+        // The outline keeps its own ordering after the table sort.
+        w.click(("analysis-branch", 2_usize), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let (_, reply) = requested.try_recv().unwrap();
+    reply.try_send(Err(Failure::Changed)).unwrap();
+    cx.run_until_parked();
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        assert!(w.find("analysis-detail-warning").visible());
+        assert!(
+            w.find(("usage-row", 0_usize))
+                .label()
+                .unwrap()
+                .starts_with(app.view.read(cx).locale.text(text::ANALYSIS_DIRECT))
+        );
+        w.click("history-back", cx);
+        w.render_frame(cx);
+        assert!(w.find("path").label().unwrap().ends_with("reports"));
+    })
+    .unwrap();
+    assert!(requested.is_empty() && calls.is_empty() && app.requests.is_empty());
+}
+
+#[gpui_kit::test]
+fn rescan_follows_names_and_a_stale_sort_cannot_change_the_open_folder(cx: &mut TestAppContext) {
+    let app = open(cx, &[LOCAL]);
+    let calls = mock_analysis(&app, cx);
+    scan(
+        &app,
+        vec![DirectoryEntry {
+            directory: true,
+            ..entry(1, "reports")
+        }],
+    );
+    cx.run_until_parked();
+    choose(&app, cx, ("entry-name", 1_u64).into(), false);
+    // The same folder moves to a different node number on the next scan,
+    // then disappears. Neither its old number nor a pending sort may win.
+    let respond = |count: u64, special: u64| {
+        let (request, tx) = calls.try_recv().unwrap();
+        let mut parent = sample(count);
+        parent.direct = Some(FolderTotals {
+            folders: count,
+            ..Default::default()
+        });
+        parent.subtree = Some(FolderTotals {
+            logical_bytes: count,
+            files: count,
+            folders: count,
+        });
+        let children = (1..=count)
+            .map(|id| {
+                let name = if id == special {
+                    "current".to_owned()
+                } else {
+                    format!("folder-{id}")
+                };
+                FolderSize {
+                    folder_id: id,
+                    name: Some(crate::platform::encode(name.as_ref())),
+                    ..sample(1)
+                }
+            })
+            .collect();
+        tx.try_send(complete(&request, 0, parent, children))
+            .unwrap();
+    };
+    respond(1200, 1);
+    cx.run_until_parked();
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        w.click("sort-name", cx);
+        w.render_frame(cx);
+        w.click(("analysis-branch", 1_usize), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    keys(&app, cx, &["f5"]);
+    respond(3, 2);
+    cx.run_until_parked();
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        assert!(w.find("path").label().unwrap().ends_with("current"));
+        assert!(w.try_find(("usage-row", 1_usize)).is_none());
+    })
+    .unwrap();
+    keys(&app, cx, &["f5"]);
+    respond(3, 0);
+    cx.run_until_parked();
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        assert!(w.find("path").label().unwrap().ends_with("reports"));
+        assert!(
+            w.find(("usage-row", 0_usize))
+                .label()
+                .unwrap()
+                .starts_with("folder-1")
+        );
+        w.click(("usage-row", 0_usize), cx);
+        w.render_frame(cx);
+        w.click(("usage-reveal", 0_usize), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    scan(
+        &app,
+        vec![DirectoryEntry {
+            directory: true,
+            ..entry(42, "folder-1")
+        }],
+    );
+    cx.run_until_parked();
+    assert_eq!(selected(&app, cx), vec![42]);
 }
 
 #[gpui_kit::test]
@@ -237,9 +591,18 @@ fn analysis_compares_only_selected_folders_without_changing_the_listing(cx: &mut
     cx.run_until_parked();
     cx.update_window(app.window.into(), |_, w, cx| {
         w.render_frame(cx);
-        let job = app.view.read(cx).active().analysis().unwrap();
-        assert_eq!(job.reports[0].path, PathBuf::from(LOCAL).join("b"));
+        let view = app.view.read(cx);
+        let tab = view.tabs.active_id();
+        let count = text::analysis_folders(view.locale, 2);
+        assert_eq!(w.find(("tab-title", tab)).label(), Some(count.as_str()));
+        assert_eq!(
+            w.find(("tab-parent", tab)).label(),
+            Some(view.locale.text(text::ANALYSIS_TITLE))
+        );
+        let job = view.active().analysis().unwrap();
+        assert_eq!(job.reports()[0].path, PathBuf::from(LOCAL).join("b"));
         assert!(w.try_find("analysis-total").is_none());
+        assert!(w.try_find(("usage-share", 0_usize)).is_none());
         assert!(
             w.find(("usage-row", 0_usize)).bounds().bottom()
                 <= w.find(("usage-row", 1_usize)).bounds().top()
@@ -412,7 +775,8 @@ fn analysis_shows_finished_branches_during_scan_and_keeps_them_after_stop(cx: &m
     cx.update_window(app.window.into(), |_, w, cx| {
         w.render_frame(cx);
         let job = app.view.read(cx).active().analysis().unwrap();
-        assert!(job.running() && job.completed == 0 && job.visited == 50);
+        let progress = job.progress().unwrap();
+        assert!(progress.completed == 0 && progress.visited == 50);
         w.press("ctrl-1", cx);
         w.render_frame(cx);
         let locale = app.view.read(cx).locale;
@@ -518,8 +882,9 @@ fn analysis_restores_matching_rows_on_first_listing_without_rescanning(cx: &mut 
     .unwrap();
     tx.try_send(complete(&req, 0, sample(150), vec![])).unwrap();
     cx.run_until_parked();
-    // Drop the writer immediately. No debounce wait or shared in-memory cache.
+    // Close before the debounce expires, then wait for disk outside GPUI.
     cx.update(|cx| first.view.update(cx, |v, _| v.host.size_cache = None));
+    smol::block_on(crate::storage::cache_writes(Some(&path)));
     let saved = std::fs::read(&path).unwrap();
     assert!(!saved.is_empty());
     assert!(
@@ -581,6 +946,97 @@ fn analysis_restores_matching_rows_on_first_listing_without_rescanning(cx: &mut 
 }
 
 #[gpui_kit::test]
+fn partial_rescan_keeps_the_comparison_but_updates_verified_sizes(cx: &mut TestAppContext) {
+    use drift_core::v1::DirectoryError;
+
+    let app = open(cx, &[LOCAL]);
+    let calls = mock_analysis(&app, cx);
+    let identity = EntryIdentity {
+        folder_key: vec![1],
+        entry_key: vec![2],
+    };
+    scan(
+        &app,
+        vec![
+            DirectoryEntry {
+                directory: true,
+                ..entry(0, "a")
+            },
+            DirectoryEntry {
+                directory: true,
+                identity: Some(identity.clone()),
+                ..entry(1, "b")
+            },
+        ],
+    );
+    cx.run_until_parked();
+    keys(&app, cx, &["ctrl-a"]);
+    choose(&app, cx, ("entry-name", 0_u64).into(), false);
+    let (first, reply) = calls.try_recv().unwrap();
+    for (index, bytes) in [(0, 10), (1, 20)] {
+        reply
+            .try_send(complete(&first, index, sample(bytes), vec![]))
+            .unwrap();
+    }
+    cx.run_until_parked();
+    keys(&app, cx, &["f5"]);
+    let (next, reply) = calls.try_recv().unwrap();
+    reply
+        .try_send(FolderAnalysisEvent {
+            request_id: next.request_id,
+            target_index: 0,
+            update: Some(Update::Failed(DirectoryError::Disconnected.into())),
+        })
+        .unwrap();
+    // A late success for the failed folder must not stand in for the next one.
+    reply
+        .try_send(complete(&next, 0, sample(90), vec![]))
+        .unwrap();
+    let measurement = FolderMeasurement {
+        parent: Some(crate::platform::encode(LOCAL.as_ref())),
+        identity: Some(identity),
+        observed_unix_ms: 1_750_000_000_000,
+        logical_bytes: 30,
+        coverage: sample(30).coverage,
+    };
+    reply
+        .try_send(progress(next.request_id, 1, 5, vec![measurement]))
+        .unwrap();
+    reply
+        .try_send(complete(&next, 1, sample(30), vec![]))
+        .unwrap();
+    cx.run_until_parked();
+    cx.update(|cx| {
+        let view = app.view.read(cx);
+        let analysis = view.active().analysis().unwrap();
+        assert!(!analysis.running() && !analysis.stopped() && analysis.failed());
+        assert_eq!(analysis.tree().unwrap().result.request_id, first.request_id);
+        assert_eq!(analysis.reports()[0].result, Some(Ok(sample(30))));
+        assert_eq!(
+            analysis.reports()[1].result,
+            Some(Err(DirectoryError::Disconnected))
+        );
+        let source = view.tabs.listing(view.tabs.ordered()[0].id).unwrap();
+        let sizes = view.folder_sizes.for_parent(&source.folder_key);
+        assert_eq!(sizes.get(&source.rows[1]).unwrap().bytes, 30);
+        app.view.update(cx, |view, _| {
+            view.host.analyze = Box::new(|_| Err(DirectoryError::Disconnected));
+        });
+    });
+
+    // A rejected request must not leave the old comparison looking up to date.
+    keys(&app, cx, &["f5"]);
+    cx.run_until_parked();
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        let analysis = app.view.read(cx).active().analysis().unwrap();
+        assert_eq!(analysis.tree().unwrap().result.request_id, first.request_id);
+        assert!(w.find("analysis-error").visible());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn invalid_or_cancelled_rescan_keeps_the_previous_tree(cx: &mut TestAppContext) {
     let app = open(cx, &[LOCAL]);
     let calls = mock_analysis(&app, cx);
@@ -611,7 +1067,7 @@ fn invalid_or_cancelled_rescan_keeps_the_previous_tree(cx: &mut TestAppContext) 
         cx.update(|cx| {
             let analysis = app.view.read(cx).active().analysis().unwrap();
             assert_eq!(
-                analysis.tree.as_ref().unwrap().result.request_id,
+                analysis.tree().unwrap().result.request_id,
                 request.request_id
             );
             assert_eq!(
@@ -623,8 +1079,8 @@ fn invalid_or_cancelled_rescan_keeps_the_previous_tree(cx: &mut TestAppContext) 
                     .logical_bytes,
                 10
             );
-            assert_eq!(analysis.stopped, cancelled);
-            assert_eq!(analysis.error.is_some(), !cancelled);
+            assert_eq!(analysis.stopped(), cancelled);
+            assert_eq!(analysis.failed(), !cancelled);
             assert!(!analysis.running());
         });
     }
@@ -672,7 +1128,7 @@ fn analysis_tab_address_survives_rescan_and_restart_restores_only_targets(cx: &m
     cx.run_until_parked();
     let uri = cx.update(|cx| {
         let v = app.view.read(cx);
-        let result = &v.active().analysis().unwrap().tree.as_ref().unwrap().result;
+        let result = &v.active().analysis().unwrap().tree().unwrap().result;
         assert_eq!(result.roots[0].observed_unix_ms, 1_750_000_000_000);
         v.address.read(cx).value().to_string()
     });
@@ -681,7 +1137,12 @@ fn analysis_tab_address_survives_rescan_and_restart_restores_only_targets(cx: &m
         w.render_frame(cx);
         w.click(("usage-toggle", 0_usize), cx);
         w.render_frame(cx);
-        assert!(w.find(("usage-row", 2_usize)).visible());
+        assert!(w.try_find(("analysis-branch", 1_usize)).is_none());
+        assert!(w.find(("usage-row", 1_usize)).visible());
+        assert!(w.try_find(("usage-row", 2_usize)).is_none());
+        w.click(("usage-toggle", 0_usize), cx);
+        w.render_frame(cx);
+        assert!(w.find(("analysis-branch", 2_usize)).visible());
         w.click("sort-name", cx);
         w.render_frame(cx);
         assert!(
@@ -736,12 +1197,11 @@ fn analysis_tab_address_survives_rescan_and_restart_restores_only_targets(cx: &m
             .active()
             .analysis()
             .unwrap()
-            .tree
-            .as_ref()
+            .tree()
             .unwrap()
             .rows
             .len()),
-        3
+        2
     );
     let restored = open_with_store(cx, &[] as &[&str], Some(store()));
     let scans = mock_analysis(&restored, cx);
@@ -750,10 +1210,22 @@ fn analysis_tab_address_survives_rescan_and_restart_restores_only_targets(cx: &m
         w.render_frame(cx);
         let v = restored.view.read(cx);
         let a = v.active().analysis().unwrap();
-        assert!(a.waiting() && !a.running() && a.tree.is_none());
-        assert_eq!(a.reports[0].path, PathBuf::from(LOCAL).join("reports"));
+        assert!(a.waiting() && !a.running() && a.tree().is_none());
+        assert_eq!(a.reports()[0].path, PathBuf::from(LOCAL).join("reports"));
         assert_ne!(v.address.read(cx).value().as_ref(), uri);
         assert!(w.find("analysis-again").visible());
+        w.hover(("tab", v.tabs.active_id()), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(550));
+    cx.run_until_parked();
+    cx.update_window(restored.window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        let kind = restored.view.read(cx).locale.text(text::ANALYSIS_TITLE);
+        let full = format!(r"{kind} · {LOCAL}\reports");
+        assert_eq!(w.find("path-tooltip").label(), Some(full.as_str()));
     })
     .unwrap();
     assert!(restored.requests.is_empty() && scans.is_empty());
@@ -779,7 +1251,7 @@ fn disconnected_analysis_can_retry_the_same_targets_in_the_open_tab(cx: &mut Tes
     cx.run_until_parked();
     choose(&app, cx, ("entry-name", 0_u64).into(), false);
     let (first, tx) = calls.try_recv().unwrap();
-    let tab = cx.update(|cx| app.view.read(cx).session.active_tab_id);
+    let tab = cx.update(|cx| app.view.read(cx).tabs.active_id());
     tx.try_send(FolderAnalysisEvent {
         request_id: first.request_id,
         update: Some(Update::Failed(DirectoryError::Disconnected.into())),
@@ -789,10 +1261,10 @@ fn disconnected_analysis_can_retry_the_same_targets_in_the_open_tab(cx: &mut Tes
     cx.run_until_parked();
     cx.update(|cx| {
         let view = app.view.read(cx);
-        assert_eq!(view.session.active_tab_id, tab);
-        let session = view.session.active_tab().unwrap().analysis().unwrap();
+        assert_eq!(view.tabs.active_id(), tab);
+        let session = view.tabs.active_tab().unwrap().analysis().unwrap();
         assert_eq!(session.request_id, 0);
-        let report = &view.active().analysis().unwrap().reports[0];
+        let report = &view.active().analysis().unwrap().reports()[0];
         assert_eq!(report.result, Some(Err(DirectoryError::Disconnected)));
     });
     assert!(calls.is_empty());
@@ -803,7 +1275,7 @@ fn disconnected_analysis_can_retry_the_same_targets_in_the_open_tab(cx: &mut Tes
     assert_ne!(retry.request_id, first.request_id);
     assert!(retry.force_rescan);
     cx.update(|cx| {
-        let active = app.view.read(cx).session.active_tab().unwrap();
+        let active = app.view.read(cx).tabs.active_tab().unwrap();
         assert_eq!(active.id, tab);
         assert_eq!(active.analysis().unwrap().request_id, retry.request_id);
     });

@@ -1,6 +1,4 @@
-use super::item_list::{
-    ColumnSpec, Editor, Item, ItemList, PathHeading, Pickup, Source, file_editor, live_item,
-};
+use super::item_list::{DetailRows, Item, ItemList, Source};
 use super::*;
 use crate::{
     explorer::LocalAction as Command,
@@ -11,325 +9,160 @@ use gpui_kit::component::{
     menu::{ContextMenuExt, PopupMenuItem},
 };
 
-struct History;
-struct Recycle;
-struct Results;
-
-const NAME: Field = Field::File(Column::Name);
-const SIZE: Field = Field::File(Column::Size);
-const MODIFIED: Field = Field::File(Column::Modified);
-
-impl<S: Source> ItemList<S> {
-    fn details(
-        source: S,
-        location: Message,
-        fields: &[(Field, Message)],
-        view: &Explorer,
-        width: Pixels,
-        p: Palette,
-        window: &Window,
-    ) -> Self {
-        let list = view.active();
-        let date = view.column_metrics(window).modified.max(px(118.) * p.zoom);
-        let drag = view
-            .column_drag
-            .filter(|d| d.tab == view.session.active_tab_id && d.next.is_some());
-        let heading = |title| {
-            label_width(window, view.locale.text(title).into(), SECONDARY_SIZE).ceil()
-                + PANE_INSET * 2.
-                + ICON_SIZE * p.zoom
-                + INSET
+impl Source for DetailRows {
+    fn current(list: &Listing, item: &Item) -> bool {
+        let Some(search) = list.search() else {
+            return true;
         };
-        let path = PathHeading {
-            title: location,
-            width: heading(location),
-        };
-        let mut columns = Vec::with_capacity(fields.len() + 1);
-        for (field, title) in
-            std::iter::once((NAME, text::COLUMN_ITEM)).chain(fields.iter().copied())
-        {
-            let (id, default) = match field {
-                NAME => ("sort-name", px(280.) * p.zoom),
-                Field::Location => unreachable!("location shares the item column"),
-                Field::Time => ("sort-time", date),
-                MODIFIED => ("sort-modified", date),
-                SIZE => ("sort-size", px(76.) * p.zoom),
-            };
-            let (min, max) = field.limits();
-            let minimum = if field == NAME {
-                heading(title) + path.width
-            } else {
-                min * p.zoom
-            };
-            let width = drag
-                .filter(|d| d.field == field)
-                .and_then(|d| d.next)
-                .or_else(|| {
-                    list.details
-                        .widths
-                        .iter()
-                        .find_map(|(k, n)| (*k == field).then_some(*n))
-                })
-                .map(|n| px(n as f32) * p.zoom)
-                .unwrap_or(default)
-                .clamp(minimum, max * p.zoom);
-            columns.push(ColumnSpec {
-                field,
-                header: (id, title),
-                width,
-                path: (field == NAME).then_some(path),
+        search.hit(item.row.ordinal as usize).is_some_and(|hit| {
+            hit.item.path == item.path && hit.item.directory == item.row.directory
+        })
+    }
+
+    fn prepare(v: &mut Explorer, range: std::ops::Range<usize>, cx: &mut Context<Explorer>) {
+        if v.active().search().is_some() {
+            v.fetch_pages(range, cx);
+        }
+    }
+
+    fn item(&self, v: &Explorer, index: usize) -> Option<Item> {
+        let list = v.active();
+        if let Some(search) = list.search() {
+            let hit = search.hit(index)?;
+            let probe = Scan::Search(list.displayed.sequence())
+                .probe(hit.item.directory, hit.file.may_be_placeholder);
+            return Some(Item {
+                row: hit.file.clone(),
+                path: hit.item.path.clone(),
+                measured: None,
+                probe,
+                when: None,
             });
         }
-        Self {
-            source,
-            columns,
-            viewport: width,
-            short_date: false,
+
+        let row = list.rows.get(index)?.clone();
+        let ordinal = row.ordinal as usize;
+        let entry = list.details.entries.get(ordinal)?;
+        let (probe, when) = match &list.source {
+            ListingSource::History => {
+                let when = entry.time.map(|time| {
+                    let full =
+                        crate::platform::region::date_time(time / 1_000_000).unwrap_or_default();
+                    let relative = search::visit_time(v.locale, time);
+                    (full.clone().into(), format!("{relative} · {full}").into())
+                });
+                (Probe::Ordinary, when)
+            }
+            ListingSource::Trash(trash) => {
+                let id = trash.ids.get(ordinal)?;
+                let when = entry
+                    .time
+                    .and_then(crate::platform::region::date_time)
+                    .map(|s| (s.clone().into(), s.into()));
+                (Probe::Recycled(id.as_slice().into()), when)
+            }
+            _ => return None,
+        };
+        Some(Item {
+            row,
+            path: entry.path.clone(),
+            probe,
+            measured: None,
+            when,
+        })
+    }
+
+    fn order(v: &Explorer) -> (Field, bool) {
+        if let Some(search) = v.tabs.active_tab().and_then(|tab| tab.search()) {
+            return (Field::from_search(search.order()), search.descending);
+        }
+        let details = &v.active().details;
+        (details.field, !details.ascending)
+    }
+
+    fn sort(v: &mut Explorer, field: Field, cx: &mut Context<Explorer>) {
+        match &v.active().source {
+            ListingSource::Search(_) => v.start_search_in(
+                v.tabs.active_id(),
+                crate::search::SearchStart::Sort(field.search_order()),
+                cx,
+            ),
+            ListingSource::History | ListingSource::Trash(_) => {
+                let list = v.tabs.active_mut();
+                let options = &mut list.details;
+                options.ascending = options.field != field || !options.ascending;
+                options.field = field;
+                options.sort(&mut list.rows);
+                cx.notify();
+            }
+            ListingSource::Directory { .. } | ListingSource::Analysis(_) => {}
         }
     }
 }
 
-fn toggle(list: &mut Listing, field: Field) {
-    let options = &mut list.details;
-    options.ascending = options.field != field || !options.ascending;
-    options.field = field;
-}
-
-fn sort_local(view: &mut Explorer, field: Field, cx: &mut Context<Explorer>) {
-    let list = view.listings.get_mut(&view.session.active_tab_id).unwrap();
-    toggle(list, field);
-    list.details.sort(&mut list.rows);
-    cx.notify();
-}
-
-impl Source for History {
-    type Item = Item;
-    const ROW: &'static str = "result";
-    const AREA: &'static str = "results";
-    fn item(&self, v: &Explorer, index: usize) -> Option<Item> {
-        let list = v.active();
-        let row = list.rows.get(index)?.clone();
-        let d = list.details.entries.get(row.ordinal as usize)?;
-        let when = d.time.map(|time| {
-            let full = crate::platform::region::date_time(time / 1_000_000).unwrap_or_default();
-            let relative = search::visit_time(v.locale, time);
-            (full.clone().into(), format!("{relative} · {full}").into())
-        });
-        Some(Item {
-            row,
-            path: d.path.clone(),
-            probe: Probe::Ordinary,
-            measured: None,
-            when,
-        })
-    }
-    fn sort(v: &mut Explorer, f: Field, cx: &mut Context<Explorer>) {
-        sort_local(v, f, cx)
-    }
-    fn bind(
-        v: &Explorer,
-        el: Stateful<Div>,
-        item: &Item,
-        _: Palette,
-        cx: &Context<Explorer>,
-    ) -> AnyElement {
-        let folder = item.path.clone();
-        let el = el.on_mouse_down(
-            MouseButton::Middle,
-            cx.listener(move |v, _, w, cx| v.open_recent_folder(folder.clone(), w, cx)),
-        );
-        local_menu(v, el, item, cx)
-    }
-}
-
-impl Source for Recycle {
-    type Item = Item;
-    const ROW: &'static str = "trash-row";
-    const AREA: &'static str = "trash-list";
-    fn item(&self, v: &Explorer, index: usize) -> Option<Item> {
-        let list = v.active();
-        let row = list.rows.get(index)?.clone();
-        let ordinal = row.ordinal as usize;
-        let d = list.details.entries.get(ordinal)?;
-        let id = list.trash()?.ids.get(ordinal)?;
-        let when = d
-            .time
-            .and_then(crate::platform::region::date_time)
-            .map(|s| (s.clone().into(), s.into()));
-        Some(Item {
-            row,
-            path: d.path.clone(),
-            probe: Probe::Recycled(id.as_slice().into()),
-            measured: None,
-            when,
-        })
-    }
-    fn sort(v: &mut Explorer, f: Field, cx: &mut Context<Explorer>) {
-        sort_local(v, f, cx)
-    }
-    fn bind(
-        v: &Explorer,
-        el: Stateful<Div>,
-        item: &Item,
-        _: Palette,
-        cx: &Context<Explorer>,
-    ) -> AnyElement {
-        local_menu(v, el, item, cx)
-    }
-}
-
-impl Source for Results {
-    type Item = Item;
-    const ROW: &'static str = "result";
-    const AREA: &'static str = "results";
-    const PICKUP: Option<Pickup<Item>> = Some(Self::pickup);
-    const EDITOR: Option<Editor<Item>> = Some(file_editor);
-    fn current(list: &Listing, item: &Item) -> bool {
-        list.search()
-            .and_then(|s| s.hit(item.row.ordinal as usize))
-            .is_some_and(|hit| {
-                hit.item.path == item.path && hit.item.directory == item.row.directory
-            })
-    }
-    fn prepare(v: &mut Explorer, range: std::ops::Range<usize>, cx: &mut Context<Explorer>) {
-        v.fetch_pages(range, cx);
-    }
-    fn item(&self, v: &Explorer, index: usize) -> Option<Item> {
-        let list = v.active();
-        let hit = list.search()?.hit(index)?;
-        let probe = Scan::Search(list.displayed.sequence())
-            .probe(hit.item.directory, hit.file.may_be_placeholder);
-        Some(Item {
-            row: hit.file.clone(),
-            path: hit.item.path.clone(),
-            measured: None,
-            probe,
-            when: None,
-        })
-    }
-    fn order(v: &Explorer) -> (Field, bool) {
-        let search = v.session.active_tab().unwrap().search().unwrap();
-        (Field::from_search(search.order()), search.descending)
-    }
-    fn sort(v: &mut Explorer, f: Field, cx: &mut Context<Explorer>) {
-        v.start_search_in(
-            v.session.active_tab_id,
-            crate::search::SearchStart::Sort(f.search_order()),
-            cx,
-        );
-    }
-    fn bind(
-        v: &Explorer,
-        el: Stateful<Div>,
-        item: &Item,
-        p: Palette,
-        cx: &Context<Explorer>,
-    ) -> AnyElement {
-        live_item(
-            v,
-            el,
-            item,
-            Target::Search(item.row.ordinal as usize),
-            p,
-            cx,
-        )
-    }
-}
-
-impl Results {
-    fn pickup(
-        v: &Explorer,
-        el: Stateful<Div>,
-        item: &Item,
-        _: drift_core::v1::EntryPress,
-        cx: &Context<Explorer>,
-    ) -> Stateful<Div> {
-        let origin = v.listing_origin();
-        let picked = crate::search::Hit {
-            path: item.path.clone(),
-            directory: item.row.directory,
-        };
-        let index = item.row.ordinal as usize;
-        Explorer::file_source(el, cx, false, move |v| {
-            if v.listing_origin() != origin {
-                return None;
-            }
-            let list = v.active();
-            list.search()?.drag_items(index, &picked, &list.selection)
-        })
-    }
-}
-
-fn local_menu(
+pub(super) fn local_menu(
     view: &Explorer,
-    el: Stateful<Div>,
-    item: &Item,
+    ordinal: u64,
     cx: &Context<Explorer>,
-) -> AnyElement {
+) -> Option<impl IntoElement + use<>> {
     use gpui_kit::assets::IconName as Art;
-    let Some(actions) = view.active().source.local_actions() else {
-        return el.test_support().into_any_element();
-    };
+    let actions = view.active().source.local_actions()?;
     let owner = cx.weak_entity();
-    let origin = view.listing_origin();
-    let ordinal = item.row.ordinal;
+    let origin = view.tabs.origin();
     let locale = view.locale;
-    el.child(
-        div()
-            .id(("row-menu", ordinal))
-            .absolute()
-            .inset_0()
-            .context_menu(move |menu, window, cx| {
-                let Ok(Some((selected, busy))) = owner.update(cx, |view, cx| {
-                    if view.listing_origin() != origin {
-                        return None;
-                    }
-                    let list = view.listings.get_mut(&origin.tab())?;
-                    if !list.selection.contains(ordinal) {
-                        list.select(ordinal, false, false);
-                    }
-                    let selected = list.selection.ordinals.clone();
-                    cx.notify();
-                    Some((selected, view.transferring()))
-                }) else {
-                    return menu;
-                };
-                let mut menu = crate::menu::popup(window, cx, menu);
-                for &command in actions {
-                    let (label, icon, disabled) = match command {
-                        Command::Visit => (text::MENU_OPEN, Art::FolderOpen, selected.len() != 1),
-                        Command::Reveal => (text::MENU_REVEAL, Art::Folder, selected.len() != 1),
-                        Command::Copy => (text::FILE_COPY, Art::Copy, false),
-                        Command::CopyPath => (text::FILE_COPY_PATH, Art::Link, false),
-                        Command::OriginalPath => (text::TRASH_COPY_PATH, Art::Link, false),
-                        Command::Forget => (text::HISTORY_REMOVE, Art::ListX, false),
-                        Command::Restore => (text::TRASH_RESTORE, Art::Undo2, busy),
-                        Command::Purge => (text::FILE_DELETE_PERMANENTLY, Art::Trash, busy),
-                    };
-                    let owner = owner.clone();
-                    let current = selected.clone();
-                    menu = menu.item(
-                        PopupMenuItem::new(locale.text(label))
-                            .icon(icon)
-                            .disabled(disabled)
-                            .on_click(move |_, w, cx| {
-                                let _ = owner.update(cx, |view, cx| {
-                                    if view.listing_origin() != origin
-                                        || view.active().selection.ordinals != current
-                                    {
-                                        return;
-                                    }
-                                    view.focus.focus(w, cx);
-                                    view.invoke_local(command, w, cx);
-                                });
-                            }),
-                    );
+    let layer = div()
+        .id(("row-menu", ordinal))
+        .absolute()
+        .inset_0()
+        .context_menu(move |menu, window, cx| {
+            let Ok(Some((selected, busy))) = owner.update(cx, |view, cx| {
+                if view.tabs.origin() != origin {
+                    return None;
                 }
-                menu
-            }),
-    )
-    .test_support()
-    .into_any_element()
+                let list = view.tabs.listing_mut(origin.tab())?;
+                if !list.selection.contains(ordinal) {
+                    list.select(ordinal, false, false);
+                }
+                let selected = list.selection.ordinals.clone();
+                cx.notify();
+                Some((selected, view.transferring()))
+            }) else {
+                return menu;
+            };
+            let mut menu = crate::menu::popup(window, cx, menu);
+            for &command in actions {
+                let (label, icon, disabled) = match command {
+                    Command::Visit => (text::MENU_OPEN, Art::FolderOpen, selected.len() != 1),
+                    Command::Reveal => (text::MENU_REVEAL, Art::Folder, selected.len() != 1),
+                    Command::Copy => (text::FILE_COPY, Art::Copy, false),
+                    Command::CopyPath => (text::FILE_COPY_PATH, Art::Link, false),
+                    Command::OriginalPath => (text::TRASH_COPY_PATH, Art::Link, false),
+                    Command::Forget => (text::HISTORY_REMOVE, Art::ListX, false),
+                    Command::Restore => (text::TRASH_RESTORE, Art::Undo2, busy),
+                    Command::Purge => (text::FILE_DELETE_PERMANENTLY, Art::Trash, busy),
+                };
+                let owner = owner.clone();
+                let current = selected.clone();
+                menu = menu.item(
+                    PopupMenuItem::new(locale.text(label))
+                        .icon(icon)
+                        .disabled(disabled)
+                        .on_click(move |_, w, cx| {
+                            let _ = owner.update(cx, |view, cx| {
+                                if view.tabs.origin() != origin
+                                    || view.active().selection.ordinals != current
+                                {
+                                    return;
+                                }
+                                view.focus.focus(w, cx);
+                                view.invoke_local(command, w, cx);
+                            });
+                        }),
+                );
+            }
+            menu
+        });
+    Some(layer)
 }
 
 impl Explorer {
@@ -348,79 +181,33 @@ impl Explorer {
             .min_h_0()
             .min_w_0()
             .overflow_hidden();
+        if let Some(search) = list.search()
+            && search.total.unwrap_or(0) == 0
+        {
+            return self.results(search, p, cx);
+        }
+        let Some(table) = ItemList::details(self, width, p, window) else {
+            return body;
+        };
+        body = body.child(table.header(self, p, cx));
+        if list.trash().is_some_and(|trash| trash.incomplete) {
+            body = body.child(
+                div()
+                    .p(PANE_INSET)
+                    .text_color(p.error)
+                    .child(self.locale.text(text::TRASH_INCOMPLETE)),
+            );
+        }
+        if list.row_order().len() != 0 {
+            return body.child(table.body(self, p, cx));
+        }
         let message = match &list.source {
-            ListingSource::Directory { .. } | ListingSource::Analysis(_) => return body,
-            ListingSource::Trash(trash) => {
-                let table = ItemList::details(
-                    Recycle,
-                    text::COLUMN_ORIGINAL,
-                    &[
-                        (Field::Time, text::COLUMN_REMOVED),
-                        (SIZE, text::COLUMN_SIZE),
-                        (MODIFIED, text::COLUMN_MODIFIED),
-                    ],
-                    self,
-                    width,
-                    p,
-                    window,
-                );
-                body = body.child(table.header(self, p, cx));
-                if trash.incomplete {
-                    body = body.child(
-                        div()
-                            .p(PANE_INSET)
-                            .text_color(p.error)
-                            .child(self.locale.text(text::TRASH_INCOMPLETE)),
-                    );
-                }
-                if !list.rows.is_empty() {
-                    return body.child(table.body(self, p, cx));
-                }
-                if list.scan.is_some() {
-                    text::TRASH_LOADING
-                } else if trash.incomplete {
-                    return body;
-                } else {
-                    trash.error.unwrap_or(text::TRASH_EMPTY)
-                }
-            }
-            ListingSource::History => {
-                let table = ItemList::details(
-                    History,
-                    text::COLUMN_LOCATION,
-                    &[(Field::Time, text::COLUMN_VISITED)],
-                    self,
-                    width,
-                    p,
-                    window,
-                );
-                body = body.child(table.header(self, p, cx));
-                if !list.rows.is_empty() {
-                    return body.child(table.body(self, p, cx));
-                }
-                if self.recent.has_entries() {
-                    text::SEARCH_NO_RESULTS
-                } else {
-                    text::HISTORY_EMPTY
-                }
-            }
-            ListingSource::Search(search) => {
-                if search.total.unwrap_or(0) == 0 {
-                    return self.results(search, p, cx);
-                }
-                let table = ItemList::details(
-                    Results,
-                    text::COLUMN_LOCATION,
-                    &[(MODIFIED, text::COLUMN_MODIFIED), (SIZE, text::COLUMN_SIZE)],
-                    self,
-                    width,
-                    p,
-                    window,
-                );
-                return body
-                    .child(table.header(self, p, cx))
-                    .child(table.body(self, p, cx));
-            }
+            ListingSource::Trash(_) if list.scan.is_some() => text::TRASH_LOADING,
+            ListingSource::Trash(trash) if trash.incomplete => return body,
+            ListingSource::Trash(trash) => trash.error.unwrap_or(text::TRASH_EMPTY),
+            ListingSource::History if self.recent.has_entries() => text::SEARCH_NO_RESULTS,
+            ListingSource::History => text::HISTORY_EMPTY,
+            _ => return body,
         };
         body.child(
             div()

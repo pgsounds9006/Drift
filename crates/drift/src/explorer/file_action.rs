@@ -1,13 +1,18 @@
 //! File shortcuts, menu captions and the settings page share the same bindings.
-use super::*;
+use super::{Explorer, ListInput};
 use crate::{
+    feedback::Notice,
     filesystem::{ClipboardText, Transfer},
+    listing::ListingOrigin,
+    localization::{Message, text},
     platform,
 };
-use drift_core::v1::control_binding::Command as Key;
 use drift_core::v1::{
-    CopyPaths, DeleteItems, ItemTarget, delete_items::Mode, item_command::Operation,
+    CopyPaths, DeleteItems, Empty, ItemTarget, control_binding::Command as Key, delete_items::Mode,
+    event::Action, item_command::Operation,
 };
+use gpui_kit::{Context, Focusable, Window};
+use std::path::Path;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FileAction {
@@ -58,8 +63,8 @@ impl Explorer {
     pub(crate) fn create_folder(&mut self, path: &Path, window: &Window, cx: &mut Context<Self>) {
         if !path.is_absolute()
             || platform::server(path).is_some()
-            || self.transfers_in_flight > 0
-            || self.rename.is_some()
+            || self.files.transferring()
+            || self.rename.edit().is_some()
         {
             return;
         }
@@ -163,7 +168,7 @@ impl Explorer {
                 } else {
                     Mode::ConfirmIfPermanent
                 };
-                let origin = tree_item.is_none().then(|| self.listing_origin());
+                let origin = tree_item.is_none().then(|| self.tabs.origin());
                 return self.delete_items(items, mode, origin, window, cx);
             }
             FileAction::Paste => return,
@@ -189,17 +194,21 @@ impl Explorer {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        if self.deleting || items.is_empty() || self.area.is_some() || cx.has_active_drag() {
+        if self.files.deleting()
+            || items.is_empty()
+            || self.gesture.selecting()
+            || cx.has_active_drag()
+        {
             return;
         }
         if !platform::mutable_items(&items) {
             return self.notify(Notice::Message(text::FILE_DELETE_LOCATION), cx);
         }
-        if self.transfers_in_flight != 0 {
+        if self.files.transferring() {
             return self.notify(Notice::Message(text::FILE_OPERATION_BUSY), cx);
         }
         if let Some(origin) = origin
-            && let Some(list) = self.listing_at_mut(origin)
+            && let Some(list) = self.tabs.at_mut(origin)
         {
             list.prepare_delete();
         }
@@ -208,7 +217,7 @@ impl Explorer {
             mode: mode.into(),
         };
         self.transfer_from(
-            origin.unwrap_or_else(|| self.listing_origin()),
+            origin.unwrap_or_else(|| self.tabs.origin()),
             Transfer::Delete(request),
             window,
             cx,

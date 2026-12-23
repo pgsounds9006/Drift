@@ -1,6 +1,42 @@
 use super::*;
 
-const TREE_INDENT: f32 = 8.;
+pub(super) const TREE_INDENT: f32 = 8.;
+
+pub(super) fn tree_marker(
+    artwork: Div,
+    expanded: Option<bool>,
+    revealable: bool,
+    focused: bool,
+    p: Palette,
+) -> Div {
+    let show_arrow = expanded == Some(true) || (revealable && focused);
+    let arrow = if expanded == Some(true) {
+        IconName::ChevronDown
+    } else {
+        IconName::ChevronRight
+    };
+    let artwork = artwork
+        .id("place-icon")
+        .when(show_arrow, |el| el.invisible())
+        .when(revealable, |el| {
+            el.group_hover(TREE_ROW, |el| el.invisible())
+        })
+        .test_support();
+    let caret = horizontal()
+        .id("place-arrow")
+        .absolute()
+        .inset_0()
+        .justify_center()
+        .when(!show_arrow, |el| el.invisible())
+        .when(revealable, |el| el.group_hover(TREE_ROW, |el| el.visible()))
+        .child(icon(arrow))
+        .test_support();
+    div()
+        .relative()
+        .size(ICON_SIZE * p.zoom)
+        .child(artwork)
+        .when(expanded.is_some(), |el| el.child(caret))
+}
 
 struct TreeRowState {
     has_children: bool,
@@ -10,7 +46,7 @@ struct TreeRowState {
     modifiers: Modifiers,
 }
 
-fn insertion_slot(mark: crate::tree::Insertion, color: Hsla) -> impl IntoElement {
+fn insertion_slot(mark: crate::tree::Insertion, p: Palette) -> impl IntoElement {
     let height = mark.height.max(px(2.));
     div()
         .id("shortcut-slot")
@@ -20,7 +56,7 @@ fn insertion_slot(mark: crate::tree::Insertion, color: Hsla) -> impl IntoElement
         .top(PANE_INSET + mark.top + (mark.height - height))
         .h(height)
         .rounded(ROW_RADIUS)
-        .bg(color.opacity(0.12))
+        .bg(p.accent.opacity(0.12))
         .child(
             div()
                 .id("shortcut-gap")
@@ -30,7 +66,7 @@ fn insertion_slot(mark: crate::tree::Insertion, color: Hsla) -> impl IntoElement
                 .top((height - px(2.)) * 0.5)
                 .h(px(2.))
                 .rounded(px(1.))
-                .bg(color)
+                .bg(p.accent)
                 .test_support(),
         )
         .test_support()
@@ -59,7 +95,8 @@ impl Explorer {
         let tree_focus = focus.clone();
         let current = self.current_path();
         let insertion = self
-            .insertion
+            .drag
+            .insertion()
             .filter(|_| cx.has_active_drag() || self.pointer.is_some());
         // Keep TreeState's visible order and selection. Its built-in renderer
         // assumes every entry has the first row's height.
@@ -92,7 +129,7 @@ impl Explorer {
                         let row_state = TreeRowState {
                             has_children,
                             selected: selected && focused,
-                            pointed: pointed && this.shortcut_drag.is_none(),
+                            pointed: pointed && this.drag.shortcut().is_none(),
                             reveal: reveal || pointed,
                             modifiers: window.modifiers(),
                         };
@@ -178,9 +215,7 @@ impl Explorer {
             .when(insertion.is_none(), |el| {
                 el.child(self.sticky_parents(p, width, cx))
             })
-            .when_some(insertion, |el, mark| {
-                el.child(insertion_slot(mark, p.accent))
-            })
+            .when_some(insertion, |el, mark| el.child(insertion_slot(mark, p)))
             .vertical_scrollbar(&self.tree.layout.scroll)
     }
 
@@ -301,12 +336,12 @@ impl Explorer {
                         .child(icon(gpui_kit::assets::IconName::Trash).text_color(p.dim)),
                 )
                 .child(div().min_w_0().truncate().child(self.tree_label(item)));
-            let row = list_row(
-                p,
+            let row = RowFill::resolve(
                 state.selected,
                 !cx.has_active_drag() && (state.pointed || self.active().trash().is_some()),
-            );
-            return Self::trash_target(row, list_surface, p, cx).child(self.place_link(
+            )
+            .row(p);
+            return Self::file_target(row, DropSite::TrashRow, p, cx).child(self.place_link(
                 name,
                 item.id.clone(),
                 Location::trash(),
@@ -321,11 +356,11 @@ impl Explorer {
                     .text_color(p.dim),
             );
         };
-        let row = list_row(
-            p,
+        let row = RowFill::resolve(
             state.selected,
             state.pointed || Some(path.as_path()) == current,
         )
+        .row(p)
         .group(TREE_ROW)
         .pl(indent);
         let expanded = entry.is_expanded();
@@ -352,18 +387,12 @@ impl Explorer {
         let marker = if let Some(binding) = hint {
             keys::badge("location-key", binding, true, p)
         } else {
-            let arrow = if expanded {
-                IconName::ChevronDown
-            } else {
-                IconName::ChevronRight
-            };
             // Expanded rows keep their collapse arrow even during a drag.
             // Only collapsed branches swap the icon on hover or keyboard focus.
             let revealable = state.has_children
                 && !expanded
                 && !cx.has_active_drag()
-                && self.shortcut_drag.is_none();
-            let show_arrow = expanded || (revealable && state.reveal);
+                && self.drag.shortcut().is_none();
             let hidden = (!entry.is_root()).then(|| self.tree.hidden.contains(&item.id));
             let probe = if entry.is_root() || self.tree.placeholders.contains(&item.id) {
                 Probe::Folder
@@ -371,28 +400,14 @@ impl Explorer {
                 Probe::Ordinary
             };
             let (artwork, _) = self.item_icon(path, true, hidden, probe, p);
-            let artwork = artwork
-                .id("place-icon")
-                .when(show_arrow, |el| el.invisible())
-                .when(revealable, |el| {
-                    el.group_hover(TREE_ROW, |el| el.invisible())
-                })
-                .test_support();
-            let caret = horizontal()
-                .id("place-arrow")
-                .absolute()
-                .inset_0()
-                .justify_center()
-                .when(!show_arrow, |el| el.invisible())
-                .when(revealable, |el| el.group_hover(TREE_ROW, |el| el.visible()))
-                .child(icon(arrow))
-                .test_support();
-            div()
-                .relative()
-                .size(ICON_SIZE * p.zoom)
-                .child(artwork)
-                .when(expandable, |el| el.child(caret))
-                .into_any_element()
+            tree_marker(
+                artwork,
+                expandable.then_some(expanded),
+                revealable,
+                state.reveal,
+                p,
+            )
+            .into_any_element()
         };
         let leading = horizontal()
             .h_full()
@@ -419,8 +434,11 @@ impl Explorer {
         } else {
             (None, Some(leading))
         };
-        if let Some(editor) = self.rename_field(path, Some(&item.id)) {
-            return row.children(toggle).children(plain).child(editor);
+        if let Some(input) = self.rename.tree_input(path, &item.id) {
+            return row
+                .children(toggle)
+                .children(plain)
+                .child(self.rename_field(input));
         }
         let name = horizontal()
             .id(SharedString::from(format!("place-{}", item.id)))
@@ -442,7 +460,7 @@ impl Explorer {
                     el.child(name_label(p.name_end).child(item.label.clone()))
                 }
             });
-        Self::file_target(row, path, FileDrops::ExternalOnly, list_surface, p, cx)
+        Self::file_target(row, DropSite::TreeFolder(path), p, cx)
             .on_mouse_down(
                 MouseButton::Right,
                 self.menu_for(

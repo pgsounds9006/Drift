@@ -122,6 +122,7 @@ impl Workspace {
         // handles. No writer or shell commands can escape this view.
         let host = Host {
             analyze: Box::new(|_| Err(drift_core::v1::DirectoryError::UnsupportedLocation)),
+            analysis_files: Box::new(|_| async_channel::bounded(1).1),
             size_cache: None,
             watches: None,
             places: live.host.places.clone(),
@@ -152,42 +153,12 @@ impl Workspace {
             // Copy only the current presentation. Never rescan every open
             // location (possibly an unavailable network share) during import.
             view.panes = live.panes;
-            view.session = live.session.clone();
-            // Show the search tab's originating folder in the preview. Its
-            // real query and results stay in the live explorer.
-            if !live.tab_has_tree()
-                && let Some(origin) = live.new_tab_target()
-                && let Some(tab) = view
-                    .session
-                    .tabs
-                    .iter_mut()
-                    .find(|tab| tab.id == live.session.active_tab_id)
-            {
-                tab.content = Some(drift_core::v1::tab::Content::Navigation(
-                    drift_core::v1::NavigationSession::dormant(origin),
-                ));
-                tab.return_to = None;
-            }
-            view.next_snapshot = live.next_snapshot;
-            for tab in &view.session.tabs {
-                let mut copy = crate::listing::Listing::for_tab(tab);
-                if let Some(list) = live.listings.get(&tab.id)
-                    && !list.is_query_tab()
-                {
-                    copy.rows = list.rows.clone();
-                    copy.scan_id = list.scan_id;
-                    copy.displayed = list.displayed;
-                    copy.selection = list.selection.clone();
-                    copy.sort = list.sort;
-                    if let crate::listing::ListingSource::Trash(copy_trash) = &mut copy.source
-                        && let Some(trash) = list.trash()
-                    {
-                        copy_trash.clone_from(trash);
-                        copy.details = list.details.clone();
-                    }
-                }
-                view.listings.insert(tab.id, copy);
-            }
+            let origin = if live.tab_has_tree() {
+                None
+            } else {
+                live.new_tab_target()
+            };
+            view.tabs = live.tabs.preview(origin);
             view.show_page(None, window, cx);
             view
         });
@@ -228,8 +199,7 @@ impl Workspace {
                 None
             };
             if !running && !cx.has_active_drag() {
-                view.shortcut_drag = None;
-                view.insertion = None;
+                view.clear_drag();
             }
             cx.notify();
             running

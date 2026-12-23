@@ -93,6 +93,9 @@ fn virtual_rows_align_with_headers_regardless_of_filename_length(cx: &mut TestAp
     cx.run_until_parked();
     cx.update_window(app.window.into(), |_, window, cx| {
         window.render_frame(cx);
+        assert!(window.find("file-columns").visible());
+        assert!(window.try_find("sort-time").is_none());
+        assert!(window.try_find("sort-location").is_none());
         for (header, field) in [("sort-modified", "modified"), ("sort-size", "size")] {
             let target = window.find(header).bounds();
             for id in [0_u64, 1] {
@@ -292,6 +295,8 @@ fn file_columns_share_settings_and_long_names_expand_without_reflow(cx: &mut Tes
         assert!(app.menus.is_empty());
 
         w.click("settings", cx);
+        w.render_frame(cx);
+        w.click("drift://settings/files", cx);
         w.render_frame(cx);
         w.click("show-file-modified", cx);
         assert!(w.try_find(("file-name-extra-width", 0_u32)).is_none());

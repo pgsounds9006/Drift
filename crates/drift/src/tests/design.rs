@@ -59,6 +59,8 @@ fn compact_tree_keeps_the_full_path_after_one_hover_and_scales_with_rows(cx: &mu
         assert!(w.try_find("place-parent").is_some());
         w.click("settings", cx);
         w.render_frame(cx);
+        w.click("drift://settings/navigation", cx);
+        w.render_frame(cx);
         w.click("tree-paths", cx);
         w.press("escape", cx);
         w.render_frame(cx);
@@ -103,16 +105,25 @@ fn invalid_design_values_fall_back_per_field_and_keep_explicit_zero() {
         input_height: Some(29),
         gauge_width: Some(u32::MAX),
         hover_ms: Some(0),
+        header_rule: Some(true),
+        drive_space: Some(false),
+        hint_opacity: Some(85),
+        gauge_angle: Some(20),
+        low_space: Some(17),
         ..Default::default()
     };
-    assert_eq!(TAB_BORDER.value(&design), 0);
-    assert_eq!(INPUT_HEIGHT.value(&design), 32);
-    assert_eq!(GAUGE_WIDTH.value(&design), 7);
-    assert_eq!(HOVER_MS.value(&design), 0);
-    for &option in SECTIONS.iter().flat_map(|(_, controls)| *controls) {
+    let resolved = Resolved::new(&design);
+    assert_eq!(resolved.tab_border, 0.);
+    assert_eq!(resolved.input_height, px(32.));
+    assert_eq!(resolved.gauge_width, px(7.));
+    assert!(resolved.hover_duration.is_zero());
+    assert!(resolved.header_rule && !resolved.drive_space);
+    assert_eq!(resolved.hint_opacity, 0.85);
+    assert_eq!(resolved.gauge_angle_radians, 20_f32.to_radians());
+    assert_eq!(resolved.low_space_percent, 17);
+    for option in options() {
         let value = option.value(&Default::default());
-        assert!((option.min..=option.max).contains(&value));
-        assert_eq!((value - option.min) % option.step, 0);
+        assert!(option.values().any(|choice| choice == value));
     }
 }
 
@@ -140,12 +151,14 @@ fn design_limits_keep_hit_targets_and_text_lines_intact(cx: &mut TestAppContext)
     cx.update_window(app.window.into(), |_, w, cx| {
         for high in [true, false] {
             app.view.update(cx, |view, cx| {
-                for &spec in SECTIONS.iter().flat_map(|(_, controls)| *controls) {
-                    view.set_design(spec, if high { spec.max } else { spec.min }, cx);
+                for spec in options() {
+                    let mut values = spec.values();
+                    let value = if high { values.last() } else { values.next() };
+                    view.set_design(spec, value.unwrap(), cx);
                 }
             });
             w.render_frame(cx);
-            let id = app.view.read(cx).session.active_tab_id;
+            let id = app.view.read(cx).tabs.active_id();
             let tab = w.find(("tab", id)).bounds();
             assert_eq!(tab.size.height, px(38.));
             let name = w.find(("tab-title", id)).bounds();
@@ -222,9 +235,12 @@ fn design_controls_preview_persist_and_reset_only_visual_overrides(cx: &mut Test
         w.click("settings", cx);
         w.click("drift://settings/appearance", cx);
         w.render_frame(cx);
-        let defaults = app.view.read(cx).settings.design();
-        assert_eq!(TAB_BORDER.value(&defaults), 15);
-        assert_eq!(TAB_TINT.value(&defaults), 5);
+        let defaults = app.view.read(cx).settings.resolved_design();
+        assert_eq!(defaults.tab_border, 0.15);
+        assert_eq!(defaults.tab_tint, 0.05);
+        assert!(w.try_find("settings-tab-tint").is_none());
+        w.click("toggle-design", cx);
+        w.render_frame(cx);
         w.click("settings-tab-tint", cx);
     })
     .unwrap();
@@ -236,17 +252,46 @@ fn design_controls_preview_persist_and_reset_only_visual_overrides(cx: &mut Test
         );
         w.click("settings-rows", cx);
         w.render_frame(cx);
+        let caption = text::settings_pixels(app.view.read(cx).locale, "11".to_owned());
+        assert_eq!(
+            w.find(("settings-hint-size", 11_usize)).label(),
+            Some(caption.as_str())
+        );
         w.click(("settings-hint-size", 11_usize), cx);
         w.click(("settings-hint-overlap", 0_usize), cx);
         w.render_frame(cx);
         assert_eq!(app.view.read(cx).settings.design().hint_size, Some(11));
         assert_eq!(app.view.read(cx).settings.design().hint_overlap, Some(0));
+        w.click(("settings-hint-size", 10_usize), cx);
+        w.render_frame(cx);
+        let design = app.view.read(cx).settings.design();
+        assert_eq!(design.hint_size, None);
+        assert_eq!(design.hint_overlap, Some(0));
         w.click("settings-drives", cx);
         w.render_frame(cx);
         assert!(w.find("drive-space").visible());
+        w.click("drift://settings/navigation", cx);
+        w.render_frame(cx);
+        w.click("settings-header-rule", cx);
+        let size = w.find("settings-low-space").bounds().size;
+        w.click_at(
+            "settings-low-space",
+            gpui_kit::point(size.width - px(2.), size.height * 0.5),
+            cx,
+        );
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        assert_eq!(app.view.read(cx).settings.design().low_space, Some(20));
         w.click("settings-drive-space", cx);
         w.render_frame(cx);
+        assert!(w.try_find("settings-low-space").is_none());
+        w.click("drift://settings/appearance", cx);
+        w.render_frame(cx);
         assert!(w.try_find("drive-space").is_none());
+        assert!(w.try_find("settings-gauge-width").is_none());
         w.click("settings-fields", cx);
         w.render_frame(cx);
         let slider = w.find("settings-input-height").bounds().size;
@@ -279,7 +324,12 @@ fn design_controls_preview_persist_and_reset_only_visual_overrides(cx: &mut Test
         w.click("reset-design", cx);
         w.render_frame(cx);
         let settings = &app.view.read(cx).settings;
-        assert_eq!(settings.values.design, None);
+        let saved = settings.design();
+        assert_eq!(saved.tab_tint, None);
+        assert_eq!(saved.active_width, None);
+        assert_eq!(saved.drive_space, Some(false));
+        assert_eq!(saved.header_rule, Some(true));
+        assert_eq!(saved.low_space, Some(20));
         assert_eq!(settings.strength(), 15);
         assert!(settings.values.always_show_close_buttons);
         assert_eq!(w.find("path-bar").bounds().size.height, px(32.));

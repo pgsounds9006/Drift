@@ -1,11 +1,381 @@
-//! Restore locations and stable bookmarks. Tasks and tab IDs never cross restarts.
-use super::*;
-use crate::{platform, storage::Store};
-use drift_core::v1::{ActionError, SavedTabs, SessionState, saved_tab::Content};
+//! A tab owns one live listing. Session changes, restoration and the isolated
+//! onboarding preview are the only ways to create or remove that pair.
+use super::Explorer;
+use crate::{
+    feedback::Notice,
+    filesystem::{self, location},
+    listing::{Listing, ListingOrigin, ScanId, SnapshotId, analysis::Analysis},
+    localization::text,
+    platform,
+    storage::Store,
+};
+use drift_core::{
+    transition,
+    v1::{
+        ActionError, DirectoryEvent, DirectoryPatch, Effect, EndAnalysis, Event, FilterRecent,
+        Outcome, SavedTabs, SearchStatus, SessionState, SnapshotRef, StartSearch, Tab,
+        event::Action, saved_tab::Content,
+    },
+};
+use gpui_kit::{Context, Task, Window};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+#[derive(Default)]
+pub(crate) struct Tabs {
+    state: SessionState,
+    live: HashMap<u64, LiveTab>,
+    activation: u64,
+    next_snapshot: u64,
+    memory: Option<TabMemory>,
+}
+
+// Activation order belongs to open tabs, including duplicates of the same
+// folder. It is neither persisted as a visit nor shared across windows.
+struct LiveTab {
+    listing: Listing,
+    last_active: u64,
+}
+
+impl LiveTab {
+    fn new(tab: &Tab) -> Self {
+        Self {
+            listing: Listing::for_tab(tab),
+            last_active: 0,
+        }
+    }
+}
+
+pub(super) struct TabChange {
+    pub(super) effects: Vec<Effect>,
+    pub(super) target: u64,
+    pub(super) active: ActiveChange,
+    pub(super) visit: bool,
+}
+
+// Tab membership can change without replacing the current input context.
+#[derive(Clone, Copy)]
+pub(super) enum ActiveChange {
+    Unchanged,
+    Navigate,
+    Reveal { index: usize, opening: bool },
+}
+
+impl Tabs {
+    pub(crate) fn state(&self) -> &SessionState {
+        &self.state
+    }
+
+    pub(crate) fn ordered(&self) -> &[Tab] {
+        &self.state.tabs
+    }
+
+    pub(crate) fn active_id(&self) -> u64 {
+        self.state.active_tab_id
+    }
+
+    pub(crate) fn active_tab(&self) -> Option<&Tab> {
+        self.state.active_tab()
+    }
+
+    pub(crate) fn last_active_folder(&self, target: &Path) -> Option<u64> {
+        let key = platform::path_key(target);
+        self.ordered()
+            .iter()
+            .filter(|tab| {
+                tab.location()
+                    .and_then(filesystem::path)
+                    .is_some_and(|path| platform::path_key(&path) == key)
+            })
+            .max_by_key(|tab| self.live[&tab.id].last_active)
+            .map(|tab| tab.id)
+    }
+
+    pub(crate) fn active(&self) -> &Listing {
+        &self.live[&self.active_id()].listing
+    }
+
+    pub(crate) fn active_mut(&mut self) -> &mut Listing {
+        self.listing_mut(self.active_id()).unwrap()
+    }
+
+    pub(crate) fn listing(&self, id: u64) -> Option<&Listing> {
+        self.live.get(&id).map(|tab| &tab.listing)
+    }
+
+    pub(crate) fn listing_mut(&mut self, id: u64) -> Option<&mut Listing> {
+        self.live.get_mut(&id).map(|tab| &mut tab.listing)
+    }
+
+    // Borrow the metadata and its listing together without copying a tab's
+    // history or looking up the row by its current position.
+    pub(crate) fn pair_mut(&mut self, id: u64) -> Option<(&Tab, &mut Listing)> {
+        Some((self.state.tab(id)?, &mut self.live.get_mut(&id)?.listing))
+    }
+
+    pub(crate) fn entries(&self) -> impl Iterator<Item = (u64, &Listing)> {
+        self.live.iter().map(|(&id, tab)| (id, &tab.listing))
+    }
+
+    pub(crate) fn for_matching(
+        &mut self,
+        matches: impl Fn(&Tab) -> bool,
+        mut visit: impl FnMut(u64, &mut Listing),
+    ) {
+        for tab in &self.state.tabs {
+            if matches(tab) {
+                visit(tab.id, &mut self.live.get_mut(&tab.id).unwrap().listing);
+            }
+        }
+    }
+
+    pub(crate) fn origin(&self) -> ListingOrigin {
+        ListingOrigin::new(self.active_id(), self.active().displayed)
+    }
+
+    pub(crate) fn at_mut(&mut self, origin: ListingOrigin) -> Option<&mut Listing> {
+        self.listing_mut(origin.tab())
+            .filter(|listing| listing.displayed == origin.snapshot())
+    }
+
+    pub(crate) fn snapshot(&mut self, count: usize) -> SnapshotRef {
+        self.next_snapshot += 1;
+        SnapshotRef {
+            id: self.next_snapshot,
+            entry_count: count as u64,
+        }
+    }
+
+    fn transition(&mut self, action: Action) -> Option<Vec<Effect>> {
+        let result = transition(
+            std::mem::take(&mut self.state),
+            Event {
+                action: Some(action),
+            },
+        );
+        let applied = result.outcome() == Outcome::Applied;
+        self.state = result.state.expect("transition returns a session");
+        applied.then_some(result.effects)
+    }
+
+    // Background traffic never reconciles tab membership or emits UI commands.
+    // Keep this private so a caller cannot discard the effects of a navigation.
+    fn update(&mut self, action: Action) -> Option<()> {
+        let effects = self.transition(action)?;
+        debug_assert!(effects.is_empty());
+        Some(())
+    }
+
+    pub(super) fn accept_directory(&mut self, event: DirectoryEvent) -> bool {
+        self.update(Action::Directory(event)).is_some()
+    }
+
+    pub(crate) fn patch(&mut self, patch: DirectoryPatch) -> Option<&mut Listing> {
+        let id = patch.tab_id;
+        self.update(Action::PatchDirectory(patch))?;
+        self.listing_mut(id)
+    }
+
+    // Both kinds of query allocate one ID in the transition. Capture it
+    // before the caller can advance this session again.
+    pub(crate) fn start_search(
+        &mut self,
+        request: StartSearch,
+    ) -> Option<(SnapshotId, &mut Listing)> {
+        let id = request.tab_id;
+        self.update(Action::StartSearch(request))?;
+        Some((SnapshotId::Query(self.state.last_id), self.listing_mut(id)?))
+    }
+
+    pub(crate) fn filter_recent(
+        &mut self,
+        id: u64,
+        filter: String,
+    ) -> Option<(SnapshotId, &mut Listing)> {
+        self.update(Action::FilterRecent(FilterRecent { tab_id: id, filter }))?;
+        Some((SnapshotId::Query(self.state.last_id), self.listing_mut(id)?))
+    }
+
+    pub(crate) fn search_status(&mut self, status: SearchStatus) {
+        self.update(Action::SearchStatus(status));
+    }
+
+    pub(super) fn start_analysis(&mut self, id: u64) -> Option<u64> {
+        self.update(Action::StartAnalysis(id))?;
+        Some(self.state.last_id)
+    }
+
+    pub(super) fn pending_analysis(&mut self, id: u64, request_id: u64) -> Option<&mut Analysis> {
+        let (tab, listing) = self.pair_mut(id)?;
+        tab.analysis().filter(|a| a.request_id == request_id)?;
+        listing.analysis_mut()
+    }
+
+    pub(super) fn end_analysis(&mut self, tab_id: u64, request_id: u64) -> Option<&mut Listing> {
+        self.update(Action::EndAnalysis(EndAnalysis { tab_id, request_id }))?;
+        self.listing_mut(tab_id)
+    }
+
+    pub(super) fn cancel_scan(&mut self, id: u64, request: ScanId) {
+        if let Some(view) = self.listing_mut(id)
+            && view.scan_id == Some(request)
+        {
+            view.scan = None;
+        }
+    }
+
+    pub(super) fn apply(&mut self, action: Action) -> Option<TabChange> {
+        let previous = self.active_id();
+        let closed = match &action {
+            Action::CloseTab(id) => Some(*id),
+            _ => None,
+        };
+        let target = match &action {
+            Action::RefreshTab(id) => Some(*id),
+            _ => closed,
+        };
+        let opening = action.is_open_request();
+        // An explicit activation also initializes the current tab on restore.
+        let activate = opening || matches!(action, Action::ActivateTab(_));
+        let navigate = matches!(
+            action,
+            Action::Navigate(_) | Action::Back(_) | Action::Forward(_) | Action::Refresh(_)
+        );
+        let new_location = matches!(&action, Action::Navigate(location)
+            if self.active_tab().is_some_and(|tab| tab.location() != Some(location)));
+        let visit = new_location
+            || matches!(
+                action,
+                Action::OpenTab(_) | Action::Back(_) | Action::Forward(_)
+            );
+
+        let effects = self.transition(action)?;
+
+        // A rejected close (including the last tab) must keep its tasks.
+        if let Some(id) = closed {
+            self.live.remove(&id);
+        }
+        let id = self.active_id();
+        let active = if activate || id != previous {
+            let index = self.state.tabs.iter().position(|tab| tab.id == id).unwrap();
+            self.activation += 1;
+            self.live
+                .entry(id)
+                .or_insert_with(|| LiveTab::new(&self.state.tabs[index]))
+                .last_active = self.activation;
+            ActiveChange::Reveal { index, opening }
+        } else if navigate {
+            ActiveChange::Navigate
+        } else {
+            ActiveChange::Unchanged
+        };
+        if new_location && id == previous {
+            self.active_mut().discard_forward();
+        }
+        Some(TabChange {
+            effects,
+            target: target.unwrap_or(id),
+            active,
+            visit,
+        })
+    }
+
+    fn from_state(state: SessionState) -> Self {
+        let live = state
+            .tabs
+            .iter()
+            .map(|tab| (tab.id, LiveTab::new(tab)))
+            .collect();
+        Self {
+            state,
+            live,
+            ..Self::default()
+        }
+    }
+
+    fn restore(state: SessionState, saved: &SavedTabs, folders_first: bool) -> Self {
+        let mut tabs = Self::from_state(state);
+        for entry in &saved.tabs {
+            let id = tabs.state.tabs[entry.position as usize].id;
+            let listing = tabs.listing_mut(id).unwrap();
+            listing.sort.folders_first = folders_first;
+            if let Some(Content::Navigation(nav)) = &entry.content
+                && listing.is_directory()
+            {
+                listing.resume_folder(nav);
+            }
+        }
+        tabs
+    }
+
+    #[cfg(feature = "onboarding")]
+    pub(crate) fn preview(&self, origin: Option<drift_core::v1::Location>) -> Self {
+        let mut state = self.state.clone();
+        // The lesson shows the source folder of a query without sharing its
+        // live tasks or acquiring a writer for the user's session.
+        if let Some(origin) = origin
+            && let Some(tab) = state
+                .tabs
+                .iter_mut()
+                .find(|tab| tab.id == state.active_tab_id)
+        {
+            tab.content = Some(drift_core::v1::tab::Content::Navigation(
+                drift_core::v1::NavigationSession::dormant(origin),
+            ));
+            tab.return_to = None;
+        }
+        let mut preview = Self::from_state(state);
+        preview.next_snapshot = self.next_snapshot;
+        for (&id, tab) in &mut preview.live {
+            let copy = &mut tab.listing;
+            if let Some(list) = self.listing(id)
+                && !list.is_query_tab()
+            {
+                copy.rows = list.rows.clone();
+                copy.scan_id = list.scan_id;
+                copy.displayed = list.displayed;
+                copy.selection = list.selection.clone();
+                copy.sort = list.sort;
+                if let crate::listing::ListingSource::Trash(copy_trash) = &mut copy.source
+                    && let Some(trash) = list.trash()
+                {
+                    copy_trash.clone_from(trash);
+                    copy.details = list.details.clone();
+                }
+            }
+        }
+        preview
+    }
+
+    #[cfg(any(feature = "onboarding", test))]
+    pub(crate) fn can_save(&self) -> bool {
+        self.memory.is_some()
+    }
+
+    #[cfg(all(test, feature = "onboarding"))]
+    pub(crate) fn disable_save(&mut self) {
+        self.memory = None;
+    }
+
+    fn saved(&self, closing: bool) -> SavedTabs {
+        let mut saved = self.state.saved_tabs();
+        for entry in &mut saved.tabs {
+            let tab = &self.state.tabs[entry.position as usize];
+            if let Some(Content::Navigation(nav)) = &mut entry.content
+                && !tab.is_trash()
+            {
+                self.live[&tab.id].listing.save_folder(nav, closing);
+            }
+        }
+        saved
+    }
+}
 
 pub(crate) struct TabMemory {
     file: Store<SavedTabs>,
-    pending: Option<SavedTabs>,
     timer: Option<Task<()>>,
 }
 
@@ -45,15 +415,6 @@ impl TabMemory {
     }
 }
 
-impl Drop for TabMemory {
-    fn drop(&mut self) {
-        // Closing during the debounce interval must keep the final edit.
-        if let Some(tabs) = self.pending.take() {
-            let _ = self.file.save(tabs);
-        }
-    }
-}
-
 impl Explorer {
     pub(super) fn open_tabs(
         &mut self,
@@ -63,7 +424,6 @@ impl Explorer {
     ) {
         let mut memory = self.host.shortcuts.as_ref().map(|store| TabMemory {
             file: store.sibling(TabMemory::FILE),
-            pending: None,
             timer: None,
         });
         let saved = memory
@@ -75,20 +435,9 @@ impl Explorer {
         if folders.is_empty()
             && let Ok(Some((tabs, state))) = saved
         {
-            self.session = state;
             self.panes = crate::view::PaneWidths::restored(tabs.tabs_width, tabs.tree_width);
-            for entry in &tabs.tabs {
-                let tab = &self.session.tabs[entry.position as usize];
-                let mut listing = Listing::for_tab(tab);
-                listing.sort.folders_first = self.settings.values.folders_first;
-                if let Some(Content::Navigation(nav)) = &entry.content
-                    && listing.is_directory()
-                {
-                    listing.resume_folder(nav);
-                }
-                self.listings.insert(tab.id, listing);
-            }
-            self.dispatch(Action::ActivateTab(self.session.active_tab_id), window, cx);
+            self.tabs = Tabs::restore(state, &tabs, self.settings.values.folders_first);
+            self.dispatch(Action::ActivateTab(self.tabs.active_id()), window, cx);
             self.tree.resume_branches(&tabs.expanded, &self.host, cx);
         } else {
             if folders.is_empty() {
@@ -107,8 +456,8 @@ impl Explorer {
         if invalid {
             self.notify(Notice::Error(text::TABS_READ_ERROR), cx);
         } else {
-            self.tab_memory = memory;
-            if self.tab_memory.is_some() {
+            self.tabs.memory = memory;
+            if self.tabs.memory.is_some() {
                 cx.on_release(|view, _| view.flush_tabs()).detach();
                 cx.on_app_quit(|view, _| {
                     view.flush_tabs();
@@ -120,42 +469,43 @@ impl Explorer {
     }
 
     pub(crate) fn flush_tabs(&mut self) {
-        if let Some(mut memory) = self.tab_memory.take() {
-            memory.pending = Some(self.saved_tabs(true));
+        if let Some(mut memory) = self.tabs.memory.take() {
+            // Capture the final edit and bookmarks even during the debounce interval.
+            let _ = memory.file.save(self.saved_tabs(true));
             // Dropping the store drains writes before reopening a tray window.
         }
     }
 
     fn saved_tabs(&self, closing: bool) -> SavedTabs {
-        let mut saved = self.session.saved_tabs();
+        let mut saved = self.tabs.saved(closing);
         saved.tabs_width = f32::from(self.panes.tabs).round() as u32;
         saved.tree_width = f32::from(self.panes.tree).round() as u32;
         saved.expanded = self.tree.saved_branches();
-        for entry in &mut saved.tabs {
-            let tab = &self.session.tabs[entry.position as usize];
-            if let Some(Content::Navigation(nav)) = &mut entry.content
-                && !tab.is_trash()
-            {
-                self.listings[&tab.id].save_folder(nav, closing);
-            }
-        }
         saved
     }
 
     pub(crate) fn remember_tabs(&mut self, cx: &mut Context<Self>) {
-        if self.tab_memory.is_none() {
-            return;
+        if let Some(memory) = &mut self.tabs.memory {
+            memory.schedule(cx);
         }
-        let saved = self.saved_tabs(false);
-        let memory = self.tab_memory.as_mut().unwrap();
-        memory.pending = Some(saved);
-        memory.timer = Some(cx.spawn(async move |view, cx| {
+    }
+}
+
+impl TabMemory {
+    fn schedule(&mut self, cx: &mut Context<Explorer>) {
+        // Debounce the snapshot itself. Each IME change can update a search.
+        self.timer = Some(cx.spawn(async move |view, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(220))
                 .await;
             let reply = view.update(cx, |this, _| {
-                let memory = this.tab_memory.as_mut()?;
-                Some(memory.file.save(memory.pending.take()?))
+                let saved = this.saved_tabs(false);
+                let file = &mut this.tabs.memory.as_mut()?.file;
+                let reply = file.save(saved);
+                // GPUI's test scheduler cannot be woken by the native writer.
+                #[cfg(test)]
+                file.flush();
+                Some(reply)
             });
             let Ok(Some(reply)) = reply else { return };
             let error = match reply {
@@ -165,7 +515,7 @@ impl Explorer {
             if let Some(error) = error {
                 let _ = view.update(cx, |this, cx| {
                     let message = if error == ActionError::Conflict {
-                        this.tab_memory = None;
+                        this.tabs.memory = None;
                         text::TABS_SAVE_CONFLICT
                     } else {
                         text::TABS_SAVE_ERROR

@@ -40,6 +40,7 @@ pub enum ClipboardText<'a> {
 /// network connection and observe copy requests without opening the clipboard.
 pub struct Host {
     pub analyze: Box<crate::index::analysis::Analyze>,
+    pub analysis_files: Box<crate::index::analysis::files::Read>,
     pub size_cache: Option<crate::listing::SizeCache>,
     pub watches: Option<crate::changes::Watches>,
     pub icons: Option<std::rc::Rc<crate::icons::SystemIcons>>,
@@ -70,7 +71,8 @@ impl Host {
     ) -> Self {
         platform::watch_cut_items(cx);
         Self {
-            analyze: Box::new(crate::index::analysis::start),
+            analyze: crate::index::manager::Service::analyzer(cx),
+            analysis_files: crate::index::manager::Service::analysis_files(cx),
             size_cache: crate::listing::SizeCache::system(),
             watches: Some(crate::changes::Watches::new(cx)),
             icons: crate::icons::SystemIcons::start(cx).map(std::rc::Rc::new),

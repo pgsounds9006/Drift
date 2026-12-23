@@ -1,6 +1,5 @@
 //! Shared dimensions in logical pixels. Row heights include the gap between highlights.
 use crate::settings::design;
-use drift_core::v1::preferences::Design;
 use gpui_kit::{Pixels, Rems, Styled, Window, px, rems};
 
 pub(crate) const FONT_FAMILY: &str = "Segoe UI";
@@ -63,11 +62,11 @@ pub(crate) trait Typography: Styled {
             .line_height(scaled(SECONDARY_LINE))
     }
 
-    fn caption_hint(self, options: &Design) -> Self {
+    fn caption_hint(self, options: &design::Resolved) -> Self {
         // Overlap the line boxes while keeping the full height for descenders.
-        self.text_size(scaled(design::HINT_SIZE.pixels(options)))
+        self.text_size(scaled(options.hint_size))
             .line_height(scaled(SECONDARY_LINE))
-            .mt(scaled(-design::HINT_OVERLAP.pixels(options)))
+            .mt(scaled(-options.hint_overlap))
     }
 }
 

@@ -2,13 +2,13 @@ use super::*;
 use crate::settings::keyboard::Slot;
 
 impl Explorer {
-    pub(super) fn keyboard_settings(
+    pub(super) fn keyboard_settings<P: ParentElement + FluentBuilder>(
         &self,
-        mut content: Div,
+        mut content: P,
         p: Palette,
         window: &Window,
         cx: &Context<Self>,
-    ) -> Div {
+    ) -> P {
         let keyboard = &self.settings.keyboard;
         if keyboard.path.is_some() {
             let controls = horizontal()
@@ -170,13 +170,8 @@ impl Explorer {
             if let Some((target, index)) = editor.recording
                 && target == slot
             {
-                let mut prompt = div()
-                    .flex()
-                    .flex_col()
-                    .gap(TIGHT_GAP)
-                    .child(slot.label(self.locale));
-                if let Some((_, problem)) = &editor.problem {
-                    prompt = prompt.child(binding_problem(problem, p));
+                let note = if let Some((_, problem)) = &editor.problem {
+                    Note::BindingProblem(problem)
                 } else {
                     let caption = match &editor.candidate {
                         Some((key, _)) => key.clone(),
@@ -186,10 +181,11 @@ impl Explorer {
                         Some(original) => format!("{original} → {caption}"),
                         None => caption,
                     };
-                    prompt = prompt.child(div().text_color(p.dim).child(caption));
-                }
-                content = content.child(row(
-                    prompt,
+                    Note::Recording(caption)
+                };
+                content = content.child(annotated_row(
+                    slot.label(self.locale).into(),
+                    Some(note),
                     self.confirm_binding(editor.candidate.is_some(), cx),
                     p,
                 ));
@@ -283,7 +279,7 @@ impl Explorer {
     }
 }
 
-fn binding_problem(problem: &str, p: Palette) -> impl IntoElement {
+pub(super) fn binding_problem(problem: &str, p: Palette) -> impl IntoElement {
     div()
         .id("key-problem")
         .aria_label(problem.to_owned())

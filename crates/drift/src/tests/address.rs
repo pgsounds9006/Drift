@@ -6,8 +6,8 @@ fn tab_links_activate_only_the_named_live_tab_in_its_window(cx: &mut TestAppCont
     let ids = cx.update(|cx| {
         app.view
             .read(cx)
-            .session
             .tabs
+            .ordered()
             .iter()
             .map(|tab| tab.id)
             .collect::<Vec<_>>()
@@ -48,20 +48,20 @@ fn tab_links_activate_only_the_named_live_tab_in_its_window(cx: &mut TestAppCont
                 cx,
             );
         });
-        assert_eq!(app.view.read(cx).session.tabs[1].id, ids[0]);
+        assert_eq!(app.view.read(cx).tabs.ordered()[1].id, ids[0]);
     })
     .unwrap();
     enter(&uri.to_uppercase(), cx);
     cx.update(|cx| {
         let v = app.view.read(cx);
         assert_eq!(target.window_id, v.window_id);
-        assert_eq!(v.session.active_tab_id, ids[0]);
-        assert_eq!(v.session.tabs.len(), 2);
+        assert_eq!(v.tabs.active_id(), ids[0]);
+        assert_eq!(v.tabs.ordered().len(), 2);
         assert!(v.page.is_none());
         assert_eq!(v.address.read(cx).value().as_ref(), LOCAL);
     });
     keys(&app, cx, &["ctrl-w"]);
-    let remaining = cx.update(|cx| app.view.read(cx).session.clone());
+    let remaining = cx.update(|cx| app.view.read(cx).tabs.state().clone());
     for link in [
         uri,
         format!("drift://tabs/{:032x}-{}", 0, ids[1]),
@@ -70,8 +70,11 @@ fn tab_links_activate_only_the_named_live_tab_in_its_window(cx: &mut TestAppCont
         enter(&link, cx);
         cx.update(|cx| {
             let v = app.view.read(cx);
-            assert_eq!(v.session, remaining);
-            assert!(matches!(v.notice, Some(crate::explorer::Notice::Error(_))));
+            assert_eq!(v.tabs.state(), &remaining);
+            assert!(matches!(
+                v.feedback.notice(),
+                Some(crate::feedback::Notice::Error(_))
+            ));
         });
         keys(&app, cx, &["escape"]);
     }
@@ -263,7 +266,7 @@ fn address_candidates_belong_to_the_draft_and_escape_only_dismisses_them(cx: &mu
     cx.update(|cx| {
         let view = app.view.read(cx);
         assert_eq!(view.address.read(cx).value().as_ref(), r"C:\작업\docs\");
-        assert!(view.completion.is_none());
+        assert!(view.address.completion().is_none());
     });
 }
 
@@ -315,7 +318,7 @@ fn completing_a_selected_folder_replaces_the_path_from_there(cx: &mut TestAppCon
     scan(&app, vec![]);
     cx.run_until_parked();
     keys(&app, cx, &["ctrl-l"]);
-    let address = cx.update(|cx| app.view.read(cx).address.clone());
+    let address = cx.update(|cx| app.view.read(cx).address.input().clone());
     address.update(cx, |input, cx| {
         input.set_selected_range(r"C:\작업\".len()..r"C:\작업\설계".len(), cx);
     });
@@ -379,11 +382,11 @@ fn file_launch_uses_native_name_and_does_not_steal_address_enter(cx: &mut TestAp
         window.render_frame(cx);
         window.click(("entry-name", 10_u64), cx);
         assert!(app.opened.is_empty());
-        assert!(!app.view.read(cx).progress.visible);
+        assert!(!app.view.read(cx).feedback.busy());
         window.double_click(("entry-name", 10_u64), cx);
         let (path, done) = app.opened.try_recv().unwrap();
         assert_eq!(path, original);
-        assert!(app.view.read(cx).progress.visible);
+        assert!(app.view.read(cx).feedback.busy());
         done.try_send(ActionResult::completed()).unwrap();
     })
     .unwrap();
@@ -416,8 +419,8 @@ fn file_launch_uses_native_name_and_does_not_steal_address_enter(cx: &mut TestAp
     );
     cx.update(|cx| {
         assert!(matches!(
-            app.view.read(cx).notice,
-            Some(crate::explorer::Notice::Error(_))
+            app.view.read(cx).feedback.notice(),
+            Some(crate::feedback::Notice::Error(_))
         ))
     });
     cx.update_window(app.window.into(), |_, window, cx| {
@@ -436,7 +439,7 @@ fn title_bar_allows_path_selection_without_navigation(cx: &mut TestAppContext) {
     let app = open(cx, &[folder]);
     cx.update_window(app.window.into(), |_, w, cx| {
         w.render_frame(cx);
-        let input = app.view.read(cx).address.clone();
+        let input = app.view.read(cx).address.input().clone();
         let range = r"C:\".len()..r"C:\업무\설계".len();
         let bounds = input.read(cx).range_to_bounds(&range).unwrap();
         let from = gpui_kit::point(bounds.left() + px(1.), bounds.center().y);
@@ -466,7 +469,7 @@ fn address_bar_distinguishes_server_from_share(cx: &mut TestAppContext) {
             let center = input.range_to_bounds(&range).unwrap().center();
             let offset = center - w.find("path").bounds().origin;
             w.simulate_mouse_move(center, cx);
-            assert_eq!(app.view.read(cx).address_hover.as_ref(), Some(&range));
+            assert_eq!(app.view.read(cx).address.hover().as_ref(), Some(&range));
             w.click_at("path", offset, cx);
             assert_eq!(app.view.read(cx).path(), PathBuf::from(expected));
         }
@@ -488,7 +491,7 @@ fn path_links_and_mouse_history_distinguish_parent_from_previous(cx: &mut TestAp
         let part = input.range_to_bounds(&range).unwrap().center();
         let offset = part - window.find("path").bounds().origin;
         window.simulate_mouse_move(part, cx);
-        assert_eq!(app.view.read(cx).address_hover.as_ref(), Some(&range));
+        assert_eq!(app.view.read(cx).address.hover().as_ref(), Some(&range));
         window.click_at("path", offset, cx);
         assert_eq!(app.view.read(cx).path(), PathBuf::from(r"C:\업무"));
         let side = |dir| ClickOptions::new().with_button(MouseButton::Navigate(dir));
@@ -589,11 +592,11 @@ fn copy_uses_committed_location_and_tabs_stay_interactive_during_a_scan(cx: &mut
         assert_eq!(check.bounds(), copy.bounds());
         window.press("ctrl-1", cx);
         window.render_frame(cx);
-        assert!(!app.view.read(cx).progress.visible);
+        assert!(!app.view.read(cx).feedback.busy());
         assert_eq!(app.view.read(cx).path(), PathBuf::from(LOCAL));
         assert!(window.try_find(("entry", 0_u64)).is_some());
         window.press("ctrl-2", cx);
-        let active = app.view.read(cx).session.active_tab().unwrap();
+        let active = app.view.read(cx).tabs.active_tab().unwrap();
         assert!(matches!(active.directory_load(), Some(Load::Pending(_))));
     })
     .unwrap();

@@ -1,12 +1,19 @@
 //! Each location owns its listing. Undo belongs to the window.
-use super::*;
-use crate::filesystem::Transfer;
-use crate::listing::Trash;
-use drift_core::v1::{DirectoryEntry, ItemKind, TrashItems};
+use super::Explorer;
+use crate::{
+    feedback::{Notice, action_message},
+    filesystem::Transfer,
+    listing::{self, ScanId, SnapshotId, Trash},
+    localization::text,
+};
+use drift_core::v1::{
+    DirectoryEntry, DirectoryError, DirectoryEvent, ItemKind, TrashItems, directory_event::Update,
+};
+use gpui_kit::{Context, Window};
 
 impl Explorer {
     pub(super) fn load_trash(&mut self, id: u64, request_id: ScanId, cx: &mut Context<Self>) {
-        let listing = self.listings.get_mut(&id).unwrap();
+        let listing = self.tabs.listing_mut(id).unwrap();
         let listing::ListingSource::Trash(trash) = &mut listing.source else {
             return;
         };
@@ -19,7 +26,7 @@ impl Explorer {
             let result = request.await;
             let _ = this.update(cx, |this, cx| {
                 let update = match &result {
-                    Ok(snapshot) => Update::Completed(this.snapshot(snapshot.entries.len())),
+                    Ok(snapshot) => Update::Completed(this.tabs.snapshot(snapshot.entries.len())),
                     Err(_) => Update::Failed(DirectoryError::Io.into()),
                 };
                 let event = DirectoryEvent {
@@ -28,10 +35,10 @@ impl Explorer {
                     update: Some(update),
                 };
                 // Use the same request ownership and cancellation as a folder scan.
-                if this.reduce(Action::Directory(event)).is_none() {
+                if !this.tabs.accept_directory(event) {
                     return;
                 }
-                let listing = this.listings.get_mut(&id).unwrap();
+                let listing = this.tabs.listing_mut(id).unwrap();
                 listing.scan = None;
                 let mut trash = Trash::default();
                 match result {
@@ -69,9 +76,9 @@ impl Explorer {
 
     pub(super) fn trash_changed(&mut self, cx: &mut Context<Self>) {
         let open: Vec<_> = self
-            .listings
-            .iter()
-            .filter_map(|(&id, listing)| listing.trash().is_some().then_some(id))
+            .tabs
+            .entries()
+            .filter_map(|(id, listing)| listing.trash().is_some().then_some(id))
             .collect();
         for id in open {
             self.reload_tab(id, cx);

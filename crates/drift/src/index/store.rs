@@ -14,6 +14,8 @@ use std::{
 
 #[derive(Default)]
 pub(super) struct Store {
+    // Enabled only for a persistent scope after its first checkpoint.
+    pub dirty: Option<HashSet<Id>>,
     pub entries: HashMap<Id, IndexedEntry>,
     pub folders: HashMap<Id, Folder>,
     // A directory entry is distinct from the object whose metadata it names.
@@ -175,6 +177,9 @@ impl Store {
     fn forget(&mut self, id: Id) {
         let mut removed = vec![id];
         while let Some(id) = removed.pop() {
+            if let Some(dirty) = &mut self.dirty {
+                dirty.insert(id);
+            }
             let entry = self.entries.remove(&id).unwrap();
             if let Some(folder) = self.folders.remove(&id) {
                 removed.extend(folder.members());
@@ -199,6 +204,11 @@ impl Store {
                     && old.parent_id == row.parent_id
                     && old.name == row.name
                 {
+                    if *old != *row
+                        && let Some(dirty) = &mut self.dirty
+                    {
+                        dirty.insert(row.id);
+                    }
                     std::mem::swap(old, row);
                     return false;
                 }
@@ -236,6 +246,9 @@ impl Store {
         }
         for mut row in batch.upserts {
             let id = row.id;
+            if let Some(dirty) = &mut self.dirty {
+                dirty.insert(id);
+            }
             let parent = row.parent_id;
             if traversable(&row) {
                 let change = delta.entry(parent).or_default();
@@ -277,6 +290,9 @@ impl Store {
                         if alias.logical_bytes != row.logical_bytes
                             || alias.modified_unix_ms != row.modified_unix_ms
                         {
+                            if let Some(dirty) = &mut self.dirty {
+                                dirty.insert(other);
+                            }
                             let change = &mut delta.entry(alias.parent_id).or_default().direct;
                             change.file(alias, -1);
                             alias.logical_bytes = row.logical_bytes;
@@ -293,6 +309,9 @@ impl Store {
             let folder = self.folders.get_mut(&report.folder_id).unwrap();
             let reasons = report.coverage.unwrap().omissions;
             if folder.report != reasons {
+                if let Some(dirty) = &mut self.dirty {
+                    dirty.insert(report.folder_id);
+                }
                 let change = &mut delta.entry(report.folder_id).or_default().direct;
                 for &reason in &folder.report {
                     change.reason(reason, -1);

@@ -172,7 +172,7 @@ pub fn number(ascii: &str, grouping: bool) -> String {
     String::from_utf16_lossy(&buffer[..len as usize - 1])
 }
 
-pub fn percent(value: u32) -> String {
+pub fn percent(value: impl std::fmt::Display) -> String {
     let value = number(&value.to_string(), false);
     let symbol = &NUMBERS.percent;
     match NUMBERS.positive_percent {

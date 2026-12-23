@@ -49,6 +49,7 @@ fn open(
     let window = cx.open_window(size(px(960.), px(540.)), |w, cx| {
         let host = Host {
             analyze: Box::new(|_| panic!("unexpected folder analysis")),
+            analysis_files: Box::new(|_| panic!("unexpected analysis detail read")),
             size_cache: None,
             watches: None,
             icons: None,
@@ -179,7 +180,7 @@ fn demo_finds_real_rows_and_keeps_a_parent_tab_for_another_branch(cx: &mut TestA
     let dir = tempfile::tempdir().unwrap();
     let (handle, shell) = open(cx, &dir.path().join("shortcuts.pb"), &[HOME, HOME]);
     let live = cx.update(|cx| shell.read(cx).live.clone());
-    let original = cx.update(|cx| live.read(cx).session.clone());
+    let original = cx.update(|cx| live.read(cx).tabs.state().clone());
     let projects = r"C:\Users\guest\Projects";
     let copy = cx
         .update_window(handle.into(), |_, w, cx| {
@@ -202,7 +203,7 @@ fn demo_finds_real_rows_and_keeps_a_parent_tab_for_another_branch(cx: &mut TestA
             shell.update(cx, |s, _| s.animation = None);
             live.update(cx, |v, _| {
                 drop(v.host.shortcuts.take());
-                drop(v.tab_memory.take());
+                v.tabs.disable_save();
                 v.settings = Default::default();
             });
             shell.read(cx).copy.clone().unwrap()
@@ -220,10 +221,10 @@ fn demo_finds_real_rows_and_keeps_a_parent_tab_for_another_branch(cx: &mut TestA
             .update_window(handle.into(), |_, w, cx| {
                 let running = step(&shell, w, cx);
                 let view = copy.read(cx);
-                let active = view.session.active_tab_id;
+                let active = view.tabs.active_id();
                 let path = view.path();
                 assert!(w.try_find("import-source").is_none());
-                if view.session.tabs.len() > 2 {
+                if view.tabs.ordered().len() > 2 {
                     if route.last() != Some(&path) {
                         route.push(path.clone());
                     }
@@ -231,7 +232,7 @@ fn demo_finds_real_rows_and_keeps_a_parent_tab_for_another_branch(cx: &mut TestA
                         parent = Some(active);
                     }
                     if path == Path::new(projects) && view.tree.shortcut_count() < 4 {
-                        assert_eq!(view.session.tabs.len(), 4);
+                        assert_eq!(view.tabs.ordered().len(), 4);
                         assert_ne!(Some(active), parent);
                     }
                     if view.tree.shortcut_count() == 3 && path == Path::new(HOME) {
@@ -245,7 +246,7 @@ fn demo_finds_real_rows_and_keeps_a_parent_tab_for_another_branch(cx: &mut TestA
                         selected.push(path.clone());
                     }
                     if let Some(at) = view.pointer {
-                        if view.shortcut_drag.is_some()
+                        if view.drag.shortcut().is_some()
                             && view.tree.shortcut_count() == origins.len()
                         {
                             let hit = match origins.len() {
@@ -283,8 +284,8 @@ fn demo_finds_real_rows_and_keeps_a_parent_tab_for_another_branch(cx: &mut TestA
     assert!(closed && switched);
     cx.update(|cx| {
         assert!(shell.read(cx).player.is_none());
-        assert_eq!(copy.read(cx).session.tabs.len(), 2);
-        assert_eq!(live.read(cx).session, original);
+        assert_eq!(copy.read(cx).tabs.ordered().len(), 2);
+        assert_eq!(live.read(cx).tabs.state(), &original);
         assert_eq!(live.read(cx).tree.snapshot(), copy.read(cx).tree.snapshot());
     });
 }
@@ -331,9 +332,9 @@ fn clicks_hurry_only_briefly_and_cannot_activate_underlying_controls(cx: &mut Te
             saw_gap |= w.try_find("shortcut-gap").is_some();
         }
         assert!(saw_gap && shell.read(cx).player.is_none());
-        assert!(live.read(cx).pointer.is_none() && live.read(cx).shortcut_drag.is_none());
+        assert!(live.read(cx).pointer.is_none() && live.read(cx).drag.shortcut().is_none());
         assert_eq!(live.read(cx).path(), Path::new(HOME));
-        assert_eq!(live.read(cx).session.tabs.len(), 1);
+        assert_eq!(live.read(cx).tabs.ordered().len(), 1);
         w.hover("place-1", cx);
         assert!(w.within("toggle-1").find("place-arrow").visible());
         w.click("place-1", cx);
@@ -361,7 +362,7 @@ fn only_the_first_drag_starts_above_the_available_shortcut_slots(cx: &mut TestAp
                 break;
             }
             let live = shell.read(cx).visible().read(cx);
-            let Some(gap) = live.shortcut_drag.as_ref().and_then(|drag| drag.gap) else {
+            let Some(gap) = live.drag.shortcut().and_then(|drag| drag.gap) else {
                 previous = None;
                 continue;
             };
@@ -470,7 +471,7 @@ fn first_import_commits_before_the_demo_and_speeds_up_without_input(cx: &mut Tes
             .collect(),
     };
     let live = cx.update(|cx| shell.read(cx).live.clone());
-    let original = cx.update(|cx| live.read(cx).session.clone());
+    let original = cx.update(|cx| live.read(cx).tabs.state().clone());
     let copy = cx
         .update_window(handle.into(), |_, w, cx| {
             show_picker(&shell, true, paths, w, cx);
@@ -485,7 +486,7 @@ fn first_import_commits_before_the_demo_and_speeds_up_without_input(cx: &mut Tes
             assert_eq!(live.read(cx).tree.snapshot(), expected);
             live.update(cx, |v, _| {
                 drop(v.host.shortcuts.take());
-                drop(v.tab_memory.take());
+                v.tabs.disable_save();
                 assert_eq!(v.settings.profile.favorites_import_accepted, Some(true));
                 v.settings = Default::default();
             });
@@ -504,7 +505,7 @@ fn first_import_commits_before_the_demo_and_speeds_up_without_input(cx: &mut Tes
                 let offset = view.tree.layout.scroll.offset().y;
                 assert!(offset <= last_offset, "tree scrolled back during import");
                 last_offset = offset;
-                let gap = view.shortcut_drag.as_ref().and_then(|drag| drag.gap);
+                let gap = view.drag.shortcut().and_then(|drag| drag.gap);
                 if let Some(gap) = gap
                     && view.tree.shortcut_count() >= 2
                 {
@@ -547,7 +548,7 @@ fn first_import_commits_before_the_demo_and_speeds_up_without_input(cx: &mut Tes
         assert!(times[0] > times[1] - times[0]);
         assert!(times[1] - times[0] > times[2] - times[1]);
         assert!(shell.read(cx).player.is_none());
-        assert_eq!(live.read(cx).session, original);
+        assert_eq!(live.read(cx).tabs.state(), &original);
     });
     assert_eq!(Store::new(file).load().unwrap(), expected);
 }
@@ -758,7 +759,7 @@ fn upgrade_offers_only_missing_folders_once_and_preserves_the_workspace(cx: &mut
     let (handle, shell) = open(cx, &file, &[HOME, WORK]);
     cx.update_window(handle.into(), |_, w, cx| {
         let live = shell.read(cx).live.clone();
-        let before = live.read(cx).session.clone();
+        let before = live.read(cx).tabs.state().clone();
         shell.update(cx, |s, cx| {
             s.choose(startup(&mut vec![], Some(&file)).unwrap(), w, cx);
             s.loaded(Ok(vec![r"D:\A".into(), r"D:\B".into()]), w, cx);
@@ -769,7 +770,7 @@ fn upgrade_offers_only_missing_folders_once_and_preserves_the_workspace(cx: &mut
         assert!(w.find(("favorite", 0_usize)).visible());
         assert!(w.try_find(("favorite", 1_usize)).is_none());
         w.press("escape", cx);
-        assert_eq!(live.read(cx).session, before);
+        assert_eq!(live.read(cx).tabs.state(), &before);
         assert_eq!(live.read(cx).tree.snapshot(), saved);
         live.update(cx, |v, _| {
             v.settings = Default::default();
@@ -798,7 +799,7 @@ fn upgrade_import_appends_to_existing_shortcuts_and_remembers_acceptance(cx: &mu
     let (handle, shell) = open(cx, &file, &[HOME, WORK]);
     cx.update_window(handle.into(), |_, w, cx| {
         let live = shell.read(cx).live.clone();
-        let before = live.read(cx).session.clone();
+        let before = live.read(cx).tabs.state().clone();
         shell.update(cx, |s, cx| {
             s.choose(Entry::Upgrade, w, cx);
             s.loaded(Ok(vec![r"D:\A".into(), r"D:\B".into()]), w, cx);
@@ -809,7 +810,7 @@ fn upgrade_import_appends_to_existing_shortcuts_and_remembers_acceptance(cx: &mu
         w.render_frame(cx);
         w.press("escape", cx);
         saved.folders.push(platform::encode(r"D:\B".as_ref()));
-        assert_eq!(live.read(cx).session, before);
+        assert_eq!(live.read(cx).tabs.state(), &before);
         assert_eq!(live.read(cx).tree.snapshot(), saved);
         live.update(cx, |v, _| {
             v.settings = Default::default();
@@ -878,7 +879,7 @@ fn native_profile_demo_uses_drive_user_tab_and_downloads_row(cx: &mut TestAppCon
         .update_window(handle.into(), |_, w, cx| {
             live.update(cx, |view, _| {
                 drop(view.host.shortcuts.take());
-                drop(view.tab_memory.take());
+                view.tabs.disable_save();
                 view.settings = Default::default();
                 // Drain each real directory scan before passing its batches to
                 // the deterministic test scheduler.
@@ -916,11 +917,11 @@ fn native_profile_demo_uses_drive_user_tab_and_downloads_row(cx: &mut TestAppCon
                 if visited.last() != Some(&path) {
                     visited.push(path);
                 }
-                if view.shortcut_drag.is_some() && pickups.len() == view.tree.shortcut_count() {
+                if view.drag.shortcut().is_some() && pickups.len() == view.tree.shortcut_count() {
                     let at = view.pointer.unwrap();
                     if pickups.is_empty() {
                         assert!(
-                            w.find(("tab", view.session.active_tab_id))
+                            w.find(("tab", view.tabs.active_id()))
                                 .bounds()
                                 .contains(&at)
                         );

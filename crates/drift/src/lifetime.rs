@@ -87,7 +87,9 @@ pub(crate) fn run(
     // Tear down shell registration while the platform's STA is still alive.
     cx.on_app_quit(|cx| {
         cx.remove_global::<Session>();
-        std::future::ready(())
+        // GPUI drops windows before polling quit futures and bounds the total
+        // shutdown time. Only then are the last cache batches ready to drain.
+        async { crate::storage::cache_writes(None).await }
     })
     .detach();
     let ready = set_resident(quick, cx);

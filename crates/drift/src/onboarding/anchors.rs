@@ -41,7 +41,7 @@ fn row(handle: &UniformListScrollHandle, ix: usize, reveal: bool) -> Option<Boun
 }
 
 pub(super) fn tab(view: &Explorer, id: u64) -> Option<Position> {
-    let index = view.session.tabs.iter().position(|tab| tab.id == id)?;
+    let index = view.tabs.ordered().iter().position(|tab| tab.id == id)?;
     Some(row(&view.tab_scroll, index, true)?.center())
 }
 
@@ -87,7 +87,7 @@ pub(super) fn folder(view: &Explorer, path: &Path, reveal: bool) -> Option<Posit
 }
 
 pub(super) fn loading(view: &Explorer) -> bool {
-    view.session
+    view.tabs
         .active_tab()
         .is_some_and(|t| matches!(t.directory_load(), Some(Load::Pending(_))))
 }

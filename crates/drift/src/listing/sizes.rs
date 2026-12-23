@@ -40,6 +40,22 @@ impl From<&IndexCoverage> for SizeStatus {
 }
 
 impl SizeStatus {
+    pub fn amount(self, bytes: u64) -> Option<u64> {
+        (bytes > 0 || self.confirmed()).then_some(bytes)
+    }
+
+    pub fn label(self, bytes: u64, locale: super::Locale) -> gpui_kit::SharedString {
+        match self.amount(bytes) {
+            None => "—".into(),
+            Some(bytes) if self.confirmed() => super::size_label(bytes, locale),
+            Some(bytes) => format!("≈{}", super::size_label(bytes, locale)).into(),
+        }
+    }
+
+    pub fn access_denied(self) -> bool {
+        self.denied
+    }
+
     pub fn confirmed(self) -> bool {
         !self.unread && self.freshness == Freshness::Current
     }
@@ -61,7 +77,7 @@ impl SizeStatus {
 
 impl MeasuredSize {
     pub fn amount(self) -> Option<u64> {
-        (self.bytes > 0 || self.status.confirmed()).then_some(self.bytes)
+        self.status.amount(self.bytes)
     }
 
     // The disk snapshot can arrive after a new scan or another window's save.

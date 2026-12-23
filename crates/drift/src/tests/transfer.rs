@@ -41,12 +41,9 @@ fn custom_drag_area_separates_pickup_from_range_selection_but_keeps_row_clicks(
     cx.update_window(app.window.into(), |_, w, cx| {
         w.render_frame(cx);
         w.click("settings", cx);
-        w.click("drift://settings/interaction", cx);
+        w.click("drift://settings/files", cx);
         w.render_frame(cx);
-        assert_eq!(
-            w.find("drift://settings/interaction").selected(),
-            Some(true)
-        );
+        assert_eq!(w.find("drift://settings/files").selected(), Some(true));
         assert!(w.try_find("drag-extra-width").is_none());
         w.click("drag-custom", cx);
         w.render_frame(cx);
@@ -96,7 +93,7 @@ fn custom_drag_area_separates_pickup_from_range_selection_but_keeps_row_clicks(
         w.drag(point(pickup.right() - px(3.), outside.y), target, cx);
         assert_eq!(complete_drop(&app, Effect::Move).items.len(), 2);
         w.click("settings", cx);
-        w.click("drift://settings/interaction", cx);
+        w.click("drift://settings/files", cx);
         w.click("drag-columns", cx);
         w.press("escape", cx);
         w.render_frame(cx);
@@ -159,8 +156,21 @@ fn nearby_omissions_expand_together_without_redirecting_drag(cx: &mut TestAppCon
             w.pointer_move(inside, None, cx);
             w.render_frame(cx);
             assert!(w.try_find(("expanded-file-name", 6_u64)).is_none());
-            for ordinal in [7_u64, 8] {
-                assert!(w.find(("expanded-file-name", ordinal)).visible());
+            // Both names extend over value cells. Check the overlay itself,
+            // not the full-width selection or the background underneath it.
+            for (ordinal, fill) in [(7_u64, cx.theme().background), (8, cx.theme().selection)] {
+                let expanded = w.find(("expanded-file-name", ordinal));
+                assert!(expanded.visible());
+                let bounds = expanded.bounds();
+                let scale = w.scale_factor();
+                assert!(
+                    w.painted_quads().iter().any(|q| {
+                        q.bounds.left() == bounds.left().scale(scale)
+                            && q.bounds.contains(&bounds.center().scale(scale))
+                            && q.background.as_solid() == Some(fill)
+                    }),
+                    "expanded name {ordinal} in {mode:?}"
+                );
             }
             assert_eq!(w.find(("entry", 9_u64)).bounds(), row);
             assert_eq!(app.view.read(cx).active().selection.single(), Some(8));
@@ -378,7 +388,7 @@ fn folder_drop_ignores_self_current_tab_blank_space_and_escape(cx: &mut TestAppC
         w.render_frame(cx);
         let from = w.find(("entry-name", 1_u64)).bounds().center();
         let tab = w.find(("tab", 1_u64)).bounds().center();
-        let active = app.view.read(cx).session.active_tab_id;
+        let active = app.view.read(cx).tabs.active_id();
         for to in [
             w.find(("entry", 1_u64)).bounds().center(),
             w.find(("tab", active)).bounds().center(),
@@ -394,7 +404,7 @@ fn folder_drop_ignores_self_current_tab_blank_space_and_escape(cx: &mut TestAppC
         // Link gestures must also cancel a pending switch to an otherwise valid tab.
         w.pointer_move(tab, Some(MouseButton::Left), cx);
         w.render_frame(cx);
-        assert!(app.view.read(cx).hover_tab.is_some());
+        assert!(app.view.read(cx).drag.hovered_tab().is_some());
         w.dispatch_event(
             MouseMoveEvent {
                 position: tab,
@@ -408,7 +418,7 @@ fn folder_drop_ignores_self_current_tab_blank_space_and_escape(cx: &mut TestAppC
             cx,
         );
         w.render_frame(cx);
-        assert!(app.view.read(cx).hover_tab.is_none());
+        assert!(app.view.read(cx).drag.hovered_tab().is_none());
         assert_eq!(
             cx.active_drag_cursor_style(),
             Some(CursorStyle::OperationNotAllowed)
@@ -491,10 +501,10 @@ fn new_folder_edits_the_name_returned_by_the_worker(cx: &mut TestAppContext) {
         w.render_frame(cx);
         let v = app.view.read(cx);
         assert_eq!(v.active().selection.single(), Some(7));
-        assert_eq!(v.rename.as_ref().unwrap().path, path);
+        assert_eq!(v.rename.edit().unwrap().path, path);
         assert!(v.active().filter().is_none());
         w.press("escape", cx);
-        assert!(app.view.read(cx).rename.is_none());
+        assert!(app.view.read(cx).rename.edit().is_none());
         assert!(app.transfers.is_empty());
     })
     .unwrap();
@@ -502,6 +512,13 @@ fn new_folder_edits_the_name_returned_by_the_worker(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn holding_a_tab_then_dropping_into_its_child_uses_the_original_file(cx: &mut TestAppContext) {
+    use gpui_kit::WindowAppearance;
+    for mode in [WindowAppearance::Light, WindowAppearance::Dark] {
+        drop_into_child(cx, mode);
+    }
+}
+
+fn drop_into_child(cx: &mut TestAppContext, mode: gpui_kit::WindowAppearance) {
     let app = open(cx, &[r"C:\other", LOCAL]);
     scan(
         &app,
@@ -513,6 +530,8 @@ fn holding_a_tab_then_dropping_into_its_child_uses_the_original_file(cx: &mut Te
     scan(&app, vec![entry(2, "source.txt")]);
     cx.run_until_parked();
     cx.update_window(app.window.into(), |_, w, cx| {
+        crate::theme::apply(mode, None, cx);
+        w.refresh();
         w.render_frame(cx);
         let from = w.find(("entry-name", 2_u64)).bounds().center();
         w.hover(("tab", 1_u64), cx);
@@ -679,7 +698,7 @@ fn dragging_at_the_file_list_edge_scrolls_until_cancelled(cx: &mut TestAppContex
 
 #[gpui_kit::test]
 fn interrupted_move_rechecks_captured_folders_without_replaying(cx: &mut TestAppContext) {
-    use crate::explorer::Notice;
+    use crate::feedback::Notice;
     let destination = r"D:\other";
     let app = open(cx, &[destination, LOCAL]);
     scan(&app, vec![]);
@@ -710,7 +729,7 @@ fn interrupted_move_rechecks_captured_folders_without_replaying(cx: &mut TestApp
         let view = app.view.read(cx);
         assert_eq!(view.path(), PathBuf::from(destination));
         assert!(matches!(
-            view.notice,
+            view.feedback.notice(),
             Some(Notice::Error(text::TRANSFER_INTERRUPTED))
         ));
         assert!(!view.file_work_pending());

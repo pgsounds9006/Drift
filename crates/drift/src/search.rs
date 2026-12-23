@@ -1,8 +1,6 @@
 //! Global searches have their own index order and native paths. An offset
 //! identifies a page, never a file to open after an index change.
-mod recent;
-use crate::listing::{ListingOrigin, SnapshotId};
-pub(crate) use recent::Recent;
+use crate::listing::{Listing, ListingOrigin, SnapshotId};
 use std::{
     cell::RefCell,
     collections::{BTreeMap, HashMap, HashSet},
@@ -217,9 +215,62 @@ impl Default for Search {
     }
 }
 
-impl crate::listing::Listing {
+impl Listing {
     pub(crate) fn context_revision(&self) -> u64 {
         self.search().map_or(self.revision, |s| s.revision)
+    }
+
+    fn begin_search(&mut self, snapshot: SnapshotId, reason: SearchStart) {
+        let sort_selection = match reason {
+            SearchStart::Sort(_) => {
+                SortSelection::capture(self.source.search_mut().unwrap(), &self.selection)
+            }
+            _ => None,
+        };
+        self.begin_snapshot(snapshot);
+        self.scroll = Default::default();
+        let revision = self.context_revision();
+        *self.source.search_mut().unwrap() = Search {
+            revision,
+            select_first: matches!(reason, SearchStart::Input(_)),
+            sort_selection,
+            ..Default::default()
+        };
+    }
+
+    // Only the first accepted page or a terminal error changes the session's
+    // load state. Subsequent pages can still change the listing selection.
+    fn accept_search_page(
+        &mut self,
+        request: &SearchRequest,
+        reply: Result<SearchResult, SearchError>,
+    ) -> Option<Result<(), SearchError>> {
+        let page = request.offset as usize / PAGE;
+        let search = self.source.search_mut()?;
+        search.loading.remove(&page);
+        let first_page = search.total.is_none();
+        let result = reply.and_then(|result| search.accept(page, request.check_page(&result)?));
+        let invalidated = match result {
+            Ok(invalidated) => invalidated,
+            Err(error) => {
+                let terminal = search.fail_page(page, error)?;
+                self.clear_selection();
+                return Some(Err(terminal));
+            }
+        };
+        if invalidated {
+            // Never run a command on a surviving subset of the selection.
+            self.clear_selection();
+        } else if first_page && search.select_first && search.total != Some(0) {
+            self.select(0, false, false);
+        } else if let Some(selection) = search.sorted_selection(request.query_id) {
+            self.commit_selection(selection);
+        } else if let Some(first) = search.pending_selection
+            && first / PAGE == page
+        {
+            search.resolve_from(&self.selection, first);
+        }
+        first_page.then_some(Ok(()))
     }
 }
 
@@ -252,7 +303,8 @@ impl Search {
         self.failed_pages.clear();
     }
 
-    fn fail(&mut self, page: usize, error: SearchError) -> bool {
+    // A retryable page failure leaves the query and its other pages usable.
+    fn fail_page(&mut self, page: usize, error: SearchError) -> Option<SearchError> {
         self.sort_selection = None;
         if self.total.is_some()
             && matches!(
@@ -261,15 +313,13 @@ impl Search {
             )
         {
             self.failed_pages.insert(page);
-            return false;
+            return None;
         }
-        self.revision += 1;
         self.total = None;
         self.pages.clear();
         self.loading.clear();
-        self.selected.clear();
         self.failed_pages.clear();
-        true
+        Some(error)
     }
 
     fn selected_hits(&self) -> Option<impl Iterator<Item = &Hit>> {
@@ -322,15 +372,19 @@ impl Search {
     // and never execute an action with a partially resolved selection.
     pub(crate) fn resolve_selection(&mut self, selection: &EntrySelection) {
         self.sort_selection = None;
-        self.revision += 1;
-        self.selected
-            .retain(|&index, _| selection.contains(index as u64));
+        if selection.ordinals.is_empty() {
+            self.selected.clear();
+        } else {
+            self.selected
+                .retain(|&index, _| selection.contains(index as u64));
+        }
         self.resolve_from(selection, 0);
     }
 
     // Ordinals are sorted. When a page arrives, skip the already resolved
     // prefix instead of rescanning the entire selection for every page.
     fn resolve_from(&mut self, selection: &EntrySelection, first: usize) {
+        self.revision += 1;
         self.pending_selection = None;
         let start = selection.ordinals.partition_point(|&id| id < first as u64);
         for &ordinal in &selection.ordinals[start..] {
@@ -412,11 +466,6 @@ impl Search {
         {
             self.sort_selection = None;
         }
-        if stale {
-            // Executing on the remaining subset could silently change the user's command.
-            self.revision += 1;
-            self.selected.clear();
-        }
         self.pages.put(page, hits);
         if self.total.is_none() {
             self.revision += 1;
@@ -436,28 +485,28 @@ impl Explorer {
         if let Some(provider) = &self.host.search {
             provider.queue.borrow_mut().take();
         }
-        if matches!(self.notice, Some(crate::explorer::Notice::SearchHint)) {
-            self.notice = None;
+        if matches!(
+            self.feedback.notice(),
+            Some(crate::feedback::Notice::SearchHint)
+        ) {
+            self.feedback.dismiss();
         }
         cx.notify();
     }
 
     pub fn focus_query(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let id = self.session.active_tab_id;
-        let global = self.active().is_query_tab();
-        let recent = self.is_recent();
-        let view = self.listings.get_mut(&id).unwrap();
+        let id = self.tabs.active_id();
+        let view = self.active();
         if view.field.is_none() {
+            let global = view.is_query_tab();
+            let recent = view.is_history();
+            let (tab, view) = self.tabs.pair_mut(id).unwrap();
             let placeholder = if recent {
                 self.locale.text(text::HISTORY_FILTER)
             } else {
                 query_placeholder(self.locale, global)
             };
-            let restored = self
-                .session
-                .active_tab()
-                .and_then(|t| t.search())
-                .map(|s| s.query.clone());
+            let restored = tab.search().map(|s| s.query.clone());
             let input = cx.new(|cx| {
                 let mut field = InputState::new(window, cx).placeholder(placeholder);
                 if let Some(text) = &restored {
@@ -471,13 +520,12 @@ impl Explorer {
             let mut previous = input.read(cx).text().clone();
             let subscription = cx.observe(&input, move |this, input, cx| {
                 let text = input.read(cx).text();
-                if this.session.active_tab_id != id || text == &previous {
+                if this.tabs.active_id() != id || text == &previous {
                     return;
                 }
                 previous = text.clone();
                 let text = text.to_string();
-                this.pressed = None;
-                this.area = None;
+                this.gesture.cancel();
                 this.menu_session = None;
                 if recent {
                     this.filter_recents(id, text, cx);
@@ -485,7 +533,7 @@ impl Explorer {
                     this.start_search_in(id, SearchStart::Input(text), cx);
                     this.remember_tabs(cx);
                 } else {
-                    this.listings.get_mut(&id).unwrap().filter_by(text, id, cx);
+                    this.tabs.listing_mut(id).unwrap().filter_by(text, id, cx);
                 }
                 cx.notify();
             });
@@ -503,7 +551,9 @@ impl Explorer {
                 view.begin_filter();
             }
         }
-        self.listings[&id]
+        self.tabs
+            .listing(id)
+            .unwrap()
             .field
             .as_ref()
             .unwrap()
@@ -516,7 +566,7 @@ impl Explorer {
     }
 
     pub fn dismiss_query(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let id = self.session.active_tab_id;
+        let id = self.tabs.active_id();
         if self.is_recent()
             && let Some(field) = &self.active().field
             && field.input.read(cx).text().len() > 0
@@ -528,12 +578,12 @@ impl Explorer {
             return;
         }
         if self.active().is_query_tab() {
-            if self.session.tabs.len() == 1 {
+            if self.tabs.ordered().len() == 1 {
                 self.new_tab(window, cx);
             }
             self.dispatch(Action::CloseTab(id), window, cx);
         } else {
-            self.listings.get_mut(&id).unwrap().end_filter();
+            self.tabs.listing_mut(id).unwrap().end_filter();
             self.focus.focus(window, cx);
             cx.notify();
         }
@@ -541,7 +591,7 @@ impl Explorer {
 
     pub fn refresh_search(&mut self, origin: ListingOrigin, cx: &mut Context<Self>) {
         let id = origin.tab();
-        if let Some(view) = self.listings.get(&id)
+        if let Some(view) = self.tabs.listing(id)
             && view.displayed == origin.snapshot()
             && view.search().is_some()
         {
@@ -551,7 +601,7 @@ impl Explorer {
     }
 
     pub(crate) fn start_search_in(&mut self, id: u64, reason: SearchStart, cx: &mut Context<Self>) {
-        let Some(previous) = self.session.tab(id).and_then(|t| t.search()) else {
+        let Some(previous) = self.tabs.state().tab(id).and_then(|t| t.search()) else {
             return;
         };
         let (query, order, descending) = match &reason {
@@ -566,33 +616,19 @@ impl Explorer {
             ),
         };
         let empty = query.is_empty();
-        if self
-            .reduce(Action::StartSearch(StartSearch {
-                tab_id: id,
-                query,
-                order,
-                descending,
-            }))
-            .is_none()
-        {
+        let active = self.tabs.active_id() == id;
+        let Some((snapshot, view)) = self.tabs.start_search(StartSearch {
+            tab_id: id,
+            query,
+            order,
+            descending,
+        }) else {
             return;
+        };
+        view.begin_search(snapshot, reason);
+        if active {
+            self.retire_listing_inputs();
         }
-        let view = self.listings.get_mut(&id).unwrap();
-        let sort_selection = match reason {
-            SearchStart::Sort(_) => {
-                SortSelection::capture(view.source.search_mut().unwrap(), &view.selection)
-            }
-            _ => None,
-        };
-        view.begin_snapshot(SnapshotId::Query(self.session.last_id));
-        view.scroll = Default::default();
-        let revision = view.context_revision();
-        *view.source.search_mut().unwrap() = Search {
-            revision,
-            select_first: matches!(reason, SearchStart::Input(_)),
-            sort_selection,
-            ..Default::default()
-        };
         if !empty {
             self.fetch_pages_in(id, 0..1, cx);
         }
@@ -600,15 +636,17 @@ impl Explorer {
     }
 
     pub fn fetch_pages(&mut self, range: Range<usize>, cx: &mut Context<Self>) {
-        self.fetch_pages_in(self.session.active_tab_id, range, cx);
+        self.fetch_pages_in(self.tabs.active_id(), range, cx);
     }
 
     fn fetch_pages_in(&mut self, id: u64, range: Range<usize>, cx: &mut Context<Self>) {
-        let view = self.listings.get_mut(&id).unwrap();
+        let Some((tab, view)) = self.tabs.pair_mut(id) else {
+            return;
+        };
         let Some(search) = view.source.search_mut() else {
             return;
         };
-        let Some(session) = self.session.tab(id).and_then(|t| t.search()) else {
+        let Some(session) = tab.search() else {
             return;
         };
         if range.is_empty() || session.error().is_some() || session.query.is_empty() {
@@ -665,53 +703,16 @@ impl Explorer {
                     None => Err(SearchError::Unavailable),
                 };
                 let _ = this.update(cx, |this, cx| {
-                    let Some(view) = this.listings.get_mut(&id) else {
+                    let origin = ListingOrigin::new(id, SnapshotId::Query(query_id));
+                    let Some(view) = this.tabs.at_mut(origin) else {
                         return;
                     };
-                    if view.displayed != SnapshotId::Query(query_id) {
-                        return;
-                    }
-                    let Some(search) = view.source.search_mut() else {
-                        return;
-                    };
-                    search.loading.remove(&page);
-                    let first_page = search.total.is_none();
-                    let initial = first_page && search.select_first;
-                    let result =
-                        reply.and_then(|result| search.accept(page, request.check_page(&result)?));
-                    match result {
-                        Err(error) => {
-                            if search.fail(page, error) {
-                                view.clear_selection();
-                                this.reduce(Action::SearchStatus(SearchStatus {
-                                    tab_id: id,
-                                    query_id,
-                                    error: Some(error.into()),
-                                }));
-                            }
-                        }
-                        Ok(true) => view.clear_selection(),
-                        Ok(false) if initial && search.total != Some(0) => {
-                            view.select(0, false, false)
-                        }
-                        Ok(false) if let Some(selection) = search.sorted_selection(query_id) => {
-                            view.commit_selection(selection)
-                        }
-                        Ok(false)
-                            if let Some(first) = search.pending_selection
-                                && first / PAGE == page =>
-                        {
-                            search.revision += 1;
-                            search.resolve_from(&view.selection, first)
-                        }
-                        Ok(false) => {}
-                    }
-                    if first_page && result.is_ok() {
-                        this.reduce(Action::SearchStatus(SearchStatus {
+                    if let Some(load) = view.accept_search_page(&request, reply) {
+                        this.tabs.search_status(SearchStatus {
                             tab_id: id,
                             query_id,
-                            error: None,
-                        }));
+                            error: load.err().map(Into::into),
+                        });
                     }
                     cx.notify();
                 });
@@ -723,7 +724,7 @@ impl Explorer {
     pub fn reveal_hit(&mut self, hit: Hit, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(parent) = platform::parent(&hit.path) {
             self.dispatch(Action::OpenTab(location(&parent)), window, cx);
-            let view = self.listings.get_mut(&self.session.active_tab_id).unwrap();
+            let view = self.tabs.active_mut();
             if view.scan.is_some() {
                 view.reveal = Some(hit);
             }
@@ -731,6 +732,31 @@ impl Explorer {
             self.open_item(hit.path, hit.directory, window, cx);
         }
     }
+}
+
+#[cfg(test)]
+fn query_listing() -> Listing {
+    let mut listing = Listing {
+        source: crate::listing::ListingSource::Search(Box::default()),
+        ..Default::default()
+    };
+    listing.begin_search(SnapshotId::Query(1), SearchStart::Input("reports".into()));
+    listing
+}
+
+#[cfg(test)]
+fn deliver_page(
+    listing: &mut Listing,
+    page: usize,
+    result: SearchPage,
+) -> Option<Result<(), SearchError>> {
+    let request = SearchRequest {
+        query_id: listing.displayed.sequence(),
+        offset: (page * PAGE) as u32,
+        limit: PAGE as u32,
+        ..Default::default()
+    };
+    listing.accept_search_page(&request, Ok(request.reply(Ok(result))))
 }
 
 #[test]
@@ -747,46 +773,44 @@ fn sort_waits_for_all_native_hits_and_a_new_selection_wins() {
             })
             .collect(),
     };
-    let mut old = Search::default();
-    let selection = EntrySelection {
-        ordinals: vec![0, PAGE as u64],
-        ..Default::default()
-    };
-    old.accept(0, &page(0, false)).unwrap();
-    old.accept(1, &page(1, false)).unwrap();
     for override_selection in [false, true] {
-        old.resolve_selection(&selection);
-        let mut sorted = Search {
-            sort_selection: SortSelection::capture(&mut old, &selection),
-            ..Default::default()
-        };
-        sorted.accept(0, &page(0, true)).unwrap();
-        assert!(sorted.sorted_selection(2).is_none() && sorted.selected_targets().is_none());
+        let mut listing = query_listing();
+        assert_eq!(deliver_page(&mut listing, 0, page(0, false)), Some(Ok(())));
+        assert_eq!(listing.selection.ordinals, [0]);
+        // Select a second result before its page arrives.
+        listing.select(PAGE as u64, false, true);
+        assert!(listing.search().unwrap().selected_targets().is_none());
+        assert_eq!(deliver_page(&mut listing, 1, page(1, false)), None);
+        assert_eq!(
+            listing.search().unwrap().selected_targets().unwrap().len(),
+            2
+        );
+
+        listing.begin_search(SnapshotId::Query(2), SearchStart::Sort(Order::Name));
+        assert_eq!(deliver_page(&mut listing, 0, page(0, true)), Some(Ok(())));
+        assert!(listing.selection.ordinals.is_empty());
+        assert!(listing.search().unwrap().selected_targets().is_none());
         if override_selection {
-            sorted.resolve_selection(&EntrySelection {
-                ordinals: vec![4],
-                ..Default::default()
-            });
+            listing.select(4, false, false);
         }
-        sorted.pages.clear();
-        sorted.accept(1, &page(1, true)).unwrap();
-        let rebound = sorted.sorted_selection(2);
-        if override_selection {
-            assert!(rebound.is_none());
-            assert_eq!(sorted.selected.keys().copied().collect::<Vec<_>>(), [4]);
+        listing.source.search_mut().unwrap().pages.clear();
+        assert_eq!(deliver_page(&mut listing, 1, page(1, true)), None);
+        let expected = if override_selection {
+            vec![4]
         } else {
-            assert_eq!(
-                rebound.unwrap().ordinals,
-                [(PAGE - 1) as u64, (2 * PAGE - 1) as u64]
-            );
-            assert_eq!(sorted.selected_targets().unwrap().len(), 2);
-        }
+            vec![(PAGE - 1) as u64, (2 * PAGE - 1) as u64]
+        };
+        assert_eq!(listing.selection.ordinals, expected);
+        assert_eq!(
+            listing.search().unwrap().selected_targets().unwrap().len(),
+            expected.len()
+        );
     }
 }
 
 #[test]
 fn reloaded_page_must_not_select_a_replacement_at_the_same_offset() {
-    let mut search = Search::default();
+    let mut listing = query_listing();
     let page = |name: &str, hidden: bool| SearchPage {
         total: 2,
         hits: [name, r"D:\kept"]
@@ -798,17 +822,26 @@ fn reloaded_page_must_not_select_a_replacement_at_the_same_offset() {
             })
             .into(),
     };
-    search.accept(0, &page(r"C:\old", false)).unwrap();
-    search.resolve_selection(&drift_core::v1::EntrySelection {
-        ordinals: vec![0, 1],
-        ..Default::default()
-    });
-    search.accept(0, &page(r"C:\old", true)).unwrap();
-    assert_eq!(search.selected_targets().unwrap().len(), 2);
-    search.accept(0, &page(r"D:\new", true)).unwrap();
-    assert!(search.selected_targets().is_none());
     assert_eq!(
-        search.accept(0, &page("relative", false)),
-        Err(SearchError::InvalidResult)
+        deliver_page(&mut listing, 0, page(r"C:\old", false)),
+        Some(Ok(()))
     );
+    listing.select(1, false, true);
+    assert_eq!(deliver_page(&mut listing, 0, page(r"C:\old", true)), None);
+    assert_eq!(listing.selection.ordinals, [0, 1]);
+    assert_eq!(
+        listing.search().unwrap().selected_targets().unwrap().len(),
+        2
+    );
+    assert_eq!(deliver_page(&mut listing, 0, page(r"D:\new", true)), None);
+    assert!(listing.selection.ordinals.is_empty());
+    assert!(listing.search().unwrap().selected_targets().is_none());
+
+    listing.select(1, false, false);
+    assert_eq!(
+        deliver_page(&mut listing, 0, page("relative", false)),
+        Some(Err(SearchError::InvalidResult))
+    );
+    assert!(listing.selection.ordinals.is_empty());
+    assert!(listing.search().unwrap().selected_targets().is_none());
 }

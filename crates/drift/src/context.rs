@@ -125,14 +125,14 @@ impl Explorer {
                 NoContextReason::Settings
             });
         }
-        self.session
+        self.tabs
             .active_tab()
             .ok_or(NoContextReason::UnsupportedView)
     }
 
     fn tab_context(&self, window_id: &str, tab: &Tab) -> Result<Snapshot, NoContextReason> {
         let unsupported = NoContextReason::UnsupportedView;
-        let listing = self.listings.get(&tab.id).ok_or(unsupported)?;
+        let listing = self.tabs.listing(tab.id).ok_or(unsupported)?;
         use crate::listing::ListingSource;
         let target = match &listing.source {
             ListingSource::History => {
@@ -201,7 +201,7 @@ impl Explorer {
                 tab: Some(TabRef {
                     window_id: window_id.into(),
                     tab_id: self
-                        .session
+                        .tabs
                         .active_tab()
                         .ok_or(NoContextReason::UnsupportedView)?
                         .id,
@@ -210,10 +210,10 @@ impl Explorer {
             }),
             Some(Query::Tabs(_)) => Outcome::Tabs(OpenTabsContext {
                 window_id: window_id.into(),
-                active_tab_id: self.session.active_tab_id,
+                active_tab_id: self.tabs.active_id(),
                 tabs: self
-                    .session
                     .tabs
+                    .ordered()
                     .iter()
                     .map(|tab| OpenTab {
                         tab_id: tab.id,
@@ -228,7 +228,7 @@ impl Explorer {
                         ContextError::WindowNotFound.into(),
                     )));
                 };
-                let Some(tab) = self.session.tabs.iter().find(|t| t.id == id.tab_id) else {
+                let Some(tab) = self.tabs.state().tab(id.tab_id) else {
                     return Ok(Capture::Ready(Outcome::Error(
                         ContextError::TabNotFound.into(),
                     )));
@@ -310,9 +310,7 @@ impl Explorer {
             show_size: !columns.hide_size,
             show_navigation_buttons: Some(prefs.show_navigation_buttons),
             drag_extra_width: prefs.drag_extra_width,
-            design: settings::design::SECTIONS
-                .iter()
-                .flat_map(|(_, specs)| *specs)
+            design: settings::design::options()
                 .map(|s| (s.key.to_owned(), s.value(&design)))
                 .collect(),
             bindings: self

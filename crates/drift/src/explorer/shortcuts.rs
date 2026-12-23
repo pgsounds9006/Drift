@@ -1,4 +1,31 @@
-use super::*;
+use super::Explorer;
+use crate::{feedback::Notice, localization::text, shortcuts::Store};
+use drift_core::v1::{
+    ActionError, Empty, Shortcut, ShortcutEdit, ShortcutOutcome, Shortcuts,
+    shortcut_edit::Operation,
+};
+use gpui_kit::Context;
+use std::path::Path;
+
+pub(super) fn load(store: Option<&mut Store>) -> Result<Shortcuts, Notice> {
+    let Some(store) = store else {
+        return Ok(Shortcuts::default());
+    };
+    store.load().map_err(|error| match error {
+        ActionError::InvalidData | ActionError::AccessDenied => storage_notice(error),
+        _ => Notice::Error(text::SHORTCUTS_READ_FAILED),
+    })
+}
+
+fn storage_notice(error: ActionError) -> Notice {
+    let message = match error {
+        ActionError::InvalidData => text::SHORTCUTS_INVALID_DATA,
+        ActionError::AccessDenied => text::SHORTCUTS_DENIED,
+        ActionError::Conflict => text::SHORTCUTS_CONFLICT,
+        _ => text::SHORTCUTS_SAVE_FAILED,
+    };
+    Notice::Error(message)
+}
 
 impl Explorer {
     pub fn put_shortcut(&mut self, path: &Path, gap: usize, cx: &mut Context<Self>) {

@@ -1,4 +1,213 @@
-use super::*;
+//! Only a submitted address or a clicked ancestor can request navigation.
+//! A draft owns its file probe, folder suggestions and Tab interception.
+use super::Explorer;
+use crate::{
+    feedback::Notice,
+    filesystem::{self, location},
+    listing::{self, Rows},
+    localization::{Message, text},
+};
+use drift_core::{
+    InternalUri,
+    v1::{DirectoryError, Empty, ListDirectory, Location, event::Action},
+};
+use gpui_kit::{
+    App, AppContext, ClickEvent, Context, Entity, Focusable, KeyDownEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, Pixels, Point, ScrollStrategy, Subscription, Task,
+    UniformListScrollHandle, Window,
+    component::input::{InputEvent, InputState},
+};
+use std::{
+    ops::Range,
+    path::{Path, PathBuf},
+};
+
+pub(crate) struct AddressBar {
+    input: Entity<InputState>,
+    _events: Subscription,
+    probe: Option<Task<()>>,
+    completion: Option<Completion>,
+    hover: Option<Range<usize>>,
+    pressed: bool,
+}
+
+enum Address {
+    Internal(InternalUri),
+    Current,
+    Folder(PathBuf),
+    Probe(PathBuf),
+}
+
+impl Address {
+    fn parse(text: &str, current: Option<&Path>, query: bool) -> Result<Self, Message> {
+        let entered = crate::platform::address_input(text);
+        if InternalUri::has_scheme(entered) {
+            return InternalUri::parse(entered)
+                .map(Self::Internal)
+                .ok_or(text::ADDRESS_INVALID);
+        }
+        if entered.is_empty() {
+            return Err(text::PATH_REQUIRED);
+        }
+        // An unchanged, lossy display label must never replace a native name.
+        if !query && current.is_some_and(|p| text == p.to_string_lossy()) {
+            return Ok(Self::Current);
+        }
+        let path = crate::platform::address_path(current, entered).ok_or(text::ADDRESS_INVALID)?;
+        if path.file_name().is_none()
+            || crate::platform::server(&path).is_some()
+            || entered.ends_with(['\\', '/'])
+        {
+            Ok(Self::Folder(path))
+        } else {
+            Ok(Self::Probe(path))
+        }
+    }
+}
+
+impl AddressBar {
+    pub(super) fn new(window: &mut Window, cx: &mut Context<Explorer>) -> Self {
+        let input = cx.new(|cx| InputState::new(window, cx));
+        let events = cx.subscribe_in(
+            &input,
+            window,
+            |this, input, event: &InputEvent, window, cx| match event {
+                InputEvent::PressEnter { .. } => {
+                    let text = input.read(cx).value();
+                    this.submit_address(&text, window, cx);
+                }
+                InputEvent::Focus => {
+                    this.address.hover = None;
+                    cx.notify();
+                }
+                InputEvent::Blur => {
+                    this.reset_address(window, cx);
+                    cx.notify();
+                }
+                InputEvent::Change => this.address.changed(window, cx),
+            },
+        );
+        Self {
+            input,
+            _events: events,
+            probe: None,
+            completion: None,
+            hover: None,
+            pressed: false,
+        }
+    }
+
+    pub(crate) fn input(&self) -> &Entity<InputState> {
+        &self.input
+    }
+
+    pub(crate) fn read<'a>(&self, cx: &'a App) -> &'a InputState {
+        self.input.read(cx)
+    }
+
+    pub(super) fn pending(&self) -> bool {
+        self.probe.is_some()
+    }
+
+    pub(crate) fn completion(&self) -> Option<&Completion> {
+        self.completion.as_ref()
+    }
+
+    pub(crate) fn dismiss(&mut self) {
+        self.completion = None;
+    }
+
+    fn cancel_draft(&mut self) {
+        self.probe = None;
+        self.dismiss();
+    }
+
+    fn submit(
+        &mut self,
+        text: &str,
+        current: Option<&Path>,
+        query: bool,
+    ) -> Result<Address, Message> {
+        self.cancel_draft();
+        Address::parse(text, current, query)
+    }
+
+    fn reset(&mut self, text: String, window: &mut Window, cx: &mut App) {
+        self.cancel_draft();
+        self.hover = None;
+        self.pressed = false;
+        self.input.update(cx, |input, cx| {
+            let end = text.len();
+            input.set_value(text, window, cx);
+            input.set_selected_range(end..end, cx);
+        });
+    }
+
+    pub(crate) fn edit(&self, window: &mut Window, cx: &mut App) {
+        self.input.update(cx, |input, cx| {
+            input.focus(window, cx);
+            input.select_all(window, cx);
+        });
+    }
+
+    pub(crate) fn hover(&self) -> Option<Range<usize>> {
+        self.hover.clone()
+    }
+
+    pub(crate) fn leave(&mut self) -> bool {
+        self.hover.take().is_some()
+    }
+
+    pub(crate) fn press(&mut self, event: &MouseDownEvent, window: &Window, cx: &App) {
+        let input = self.read(cx);
+        self.pressed = event.button == MouseButton::Left
+            && !event.modifiers.shift
+            && !input.focus_handle(cx).is_focused(window)
+            && input.selected_range().is_empty();
+    }
+
+    fn track(&mut self, range: Option<Range<usize>>, cx: &mut Context<Explorer>) {
+        if self.hover != range {
+            self.hover = range;
+            cx.notify();
+        }
+    }
+
+    fn click(&mut self, event: &ClickEvent, cx: &App) -> bool {
+        if !std::mem::take(&mut self.pressed) {
+            return false;
+        }
+        if let ClickEvent::Mouse(click) = event {
+            let delta = click.up.position - click.down.position;
+            if delta.x.abs() >= gpui_kit::px(3.) || delta.y.abs() >= gpui_kit::px(3.) {
+                return false;
+            }
+        }
+        self.read(cx).selected_range().is_empty()
+    }
+
+    fn probe(
+        &mut self,
+        path: PathBuf,
+        reply: async_channel::Receiver<bool>,
+        window: &Window,
+        cx: &mut Context<Explorer>,
+    ) {
+        self.probe = Some(cx.spawn_in(window, async move |this, cx| {
+            let file = reply.recv().await.unwrap_or(false);
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.address.probe = None;
+                if file {
+                    this.reset_address(window, cx);
+                    this.focus.focus(window, cx);
+                }
+                this.open_item(path, !file, window, cx);
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+}
 
 impl Explorer {
     pub(crate) fn tab_address(&self, id: u64) -> InternalUri {
@@ -12,7 +221,7 @@ impl Explorer {
         if let Some(page) = self.page {
             return Some(InternalUri::Page(page));
         }
-        let tab = self.session.active_tab()?;
+        let tab = self.tabs.active_tab()?;
         if tab.is_trash() {
             return Some(InternalUri::Trash);
         }
@@ -25,7 +234,7 @@ impl Explorer {
             InternalUri::History => self.dispatch(Action::OpenRecent(Empty {}), window, cx),
             InternalUri::Trash => self.dispatch(Action::Navigate(Location::trash()), window, cx),
             InternalUri::Tab(tab) => {
-                if tab.window_id == self.window_id && self.session.tab(tab.tab_id).is_some() {
+                if tab.window_id == self.window_id && self.tabs.state().tab(tab.tab_id).is_some() {
                     self.dispatch(Action::ActivateTab(tab.tab_id), window, cx);
                 } else {
                     self.notify(Notice::Error(text::TABS_UNAVAILABLE), cx);
@@ -35,65 +244,26 @@ impl Explorer {
     }
 
     pub fn submit_address(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.address_probe = None;
-        let entered = crate::platform::address_input(text);
-        if InternalUri::has_scheme(entered) {
-            if let Some(uri) = InternalUri::parse(entered) {
-                self.open_internal(uri, window, cx);
-            } else {
-                self.notify(Notice::Error(text::ADDRESS_INVALID), cx);
+        match self.address.submit(
+            text,
+            self.current_path().as_deref(),
+            self.active().is_query_tab(),
+        ) {
+            Err(error) => self.notify(Notice::Error(error), cx),
+            Ok(Address::Internal(uri)) => self.open_internal(uri, window, cx),
+            Ok(Address::Current) if self.page.is_some() => self.show_page(None, window, cx),
+            Ok(Address::Current) => self.dispatch(Action::Refresh(Empty {}), window, cx),
+            Ok(Address::Folder(path)) => {
+                self.dispatch(Action::Navigate(location(&path)), window, cx)
             }
-            return;
-        }
-        if entered.is_empty() {
-            self.notify(Notice::Error(text::PATH_REQUIRED), cx);
-            return;
-        }
-        let current = self.current_path();
-        // An unchanged, lossy display label must never replace a native name.
-        if !self.active().is_query_tab()
-            && current
-                .as_ref()
-                .is_some_and(|p| text == p.to_string_lossy())
-        {
-            if self.page.is_some() {
-                self.show_page(None, window, cx);
-            } else {
-                self.dispatch(Action::Refresh(Empty {}), window, cx);
+            Ok(Address::Probe(path)) => {
+                let reply = (self.host.address_file)(path.clone());
+                self.address.probe(path, reply, window, cx);
             }
-            return;
         }
-        let Some(path) = crate::platform::address_path(current.as_deref(), entered) else {
-            self.notify(Notice::Error(text::ADDRESS_INVALID), cx);
-            return;
-        };
-        if path.file_name().is_none()
-            || crate::platform::server(&path).is_some()
-            || entered.ends_with(['\\', '/'])
-        {
-            self.dispatch(Action::Navigate(location(&path)), window, cx);
-            return;
-        }
-        let probe = (self.host.address_file)(path.clone());
-        self.address_probe = Some(cx.spawn_in(window, async move |this, cx| {
-            let file = probe.recv().await.unwrap_or(false);
-            let _ = this.update_in(cx, |this, window, cx| {
-                this.address_probe = None;
-                if file {
-                    this.reset_address(window, cx);
-                    this.focus.focus(window, cx);
-                }
-                this.open_item(path, !file, window, cx);
-                cx.notify();
-            });
-        }));
-        cx.notify();
     }
 
     pub(super) fn reset_address(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.address_probe = None;
-        self.completion = None;
-        self.address_hover = None;
         let text = match self.internal_address() {
             Some(uri) => uri.to_string(),
             None => self
@@ -101,18 +271,7 @@ impl Explorer {
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or_default(),
         };
-        self.address.update(cx, |input, cx| {
-            let end = text.len();
-            input.set_value(text, window, cx);
-            input.set_selected_range(end..end, cx);
-        });
-    }
-
-    pub(crate) fn edit_address(&self, window: &mut Window, cx: &mut Context<Self>) {
-        self.address.update(cx, |input, cx| {
-            input.focus(window, cx);
-            input.select_all(window, cx);
-        });
+        self.address.reset(text, window, cx);
     }
 
     pub fn address_move(
@@ -132,10 +291,7 @@ impl Explorer {
         } else {
             None
         };
-        if hover != self.address_hover {
-            self.address_hover = hover;
-            cx.notify();
-        }
+        self.address.track(hover, cx);
     }
 
     pub fn address_click(
@@ -144,26 +300,17 @@ impl Explorer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !std::mem::take(&mut self.address_pressed) {
+        if !self.address.click(event, cx) {
             return;
-        }
-        if let ClickEvent::Mouse(click) = event {
-            let delta = click.up.position - click.down.position;
-            if delta.x.abs() >= gpui_kit::px(3.) || delta.y.abs() >= gpui_kit::px(3.) {
-                return;
-            }
         }
         let input = self.address.read(cx);
-        if !input.selected_range().is_empty() {
-            return;
-        }
         if self.page.is_none()
             && let Some(path) = self.current_path()
             && let Some((target, _)) = ancestor_at(&path, input, event.position())
         {
             self.dispatch(Action::Navigate(location(&target)), window, cx);
         } else {
-            self.edit_address(window, cx);
+            self.address.edit(window, cx);
         }
     }
 }
@@ -210,22 +357,113 @@ impl Completion {
     }
 }
 
+// A private scan has its own channel and cannot install a tab watch.
+const COMPLETION_REQUEST: u64 = 1;
+
+enum Candidates {
+    Ready(Rows),
+    Scan(Result<async_channel::Receiver<filesystem::Batch>, DirectoryError>),
+}
+
 impl Explorer {
     pub(super) fn complete_path(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let input = self.address.read(cx);
-        if !input.focus_handle(cx).is_focused(window) || input.is_composing() {
+        let current = self.current_path();
+        let active = self.tabs.active();
+        self.address.complete(
+            current.as_deref(),
+            |parent| {
+                if current.as_deref() == Some(parent)
+                    && active.pending.current()
+                    && matches!(
+                        self.tabs.active_tab().and_then(|t| t.directory_load()),
+                        Some(drift_core::v1::navigation_session::Load::Ready(_))
+                    )
+                {
+                    return Candidates::Ready(active.unfiltered_rows().clone());
+                }
+                Candidates::Scan((self.host.scan)(
+                    ListDirectory {
+                        request_id: COMPLETION_REQUEST,
+                        location: Some(location(parent)),
+                    },
+                    None,
+                ))
+            },
+            window,
+            cx,
+        )
+    }
+
+    pub(crate) fn choose_folder(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.address.insert(index, window, cx) {
+            self.complete_path(window, cx);
+        }
+    }
+}
+
+impl AddressBar {
+    fn complete(
+        &mut self,
+        current: Option<&Path>,
+        choices: impl FnOnce(&Path) -> Candidates,
+        window: &mut Window,
+        cx: &mut Context<Explorer>,
+    ) -> bool {
+        let Some((parent, mut menu)) = self.begin_completion(current, window, cx) else {
             return false;
+        };
+        match choices(&parent) {
+            Candidates::Ready(rows) => {
+                menu.rows = Some(rows);
+                menu.filter(self.input.read(cx));
+            }
+            Candidates::Scan(read) => {
+                menu.pending = Some(cx.spawn(async move |view, cx| {
+                    let result = cx
+                        .background_executor()
+                        .spawn(async move { listing::folders(read?, COMPLETION_REQUEST).await })
+                        .await;
+                    let _ = view.update(cx, |this, cx| {
+                        let Some(menu) = this.address.completion.as_mut() else {
+                            return;
+                        };
+                        menu.pending = None;
+                        menu.rows = result.ok();
+                        menu.filter(this.address.input.read(cx));
+                        cx.notify();
+                    });
+                }));
+            }
+        }
+        self.completion = Some(menu);
+        cx.notify();
+        true
+    }
+
+    fn begin_completion(
+        &self,
+        current: Option<&Path>,
+        window: &Window,
+        cx: &mut Context<Explorer>,
+    ) -> Option<(PathBuf, Completion)> {
+        let input = self.read(cx);
+        if !input.focus_handle(cx).is_focused(window) || input.is_composing() {
+            return None;
         }
         let draft = input.value();
-        let current = self.current_path();
-        let unchanged = current.as_ref().is_some_and(|p| p.to_str() == Some(&draft));
+        let unchanged = current.is_some_and(|p| p.to_str() == Some(&draft));
         let selection = input.selected_range();
         let whole = selection == (0..draft.len());
         if draft.is_empty()
             || InternalUri::has_scheme(&draft)
             || selection.is_empty() && selection.end != draft.len()
         {
-            return false;
+            return None;
         }
         let replacing = !selection.is_empty() && !whole;
         let root = crate::platform::address_drive(&draft).is_some()
@@ -246,13 +484,11 @@ impl Explorer {
         };
         let base = &draft[..end];
         if base == r"\\" {
-            return false;
+            return None;
         }
-        let Some(parent) = crate::platform::address_path(current.as_deref(), base) else {
-            return false;
-        };
+        let parent = crate::platform::address_path(current, base)?;
         if replacing || whole {
-            self.address.update(cx, |input, cx| {
+            self.input.update(cx, |input, cx| {
                 input.set_selected_range(start..draft.len(), cx)
             });
         }
@@ -268,7 +504,7 @@ impl Explorer {
                 if !input.focus_handle(cx).is_focused(window) || input.is_composing() {
                     return;
                 }
-                if let Some(menu) = &this.completion {
+                if let Some(menu) = &this.address.completion {
                     cx.stop_propagation();
                     if !menu.choices.is_empty() {
                         this.choose_folder(menu.selected, window, cx);
@@ -276,7 +512,7 @@ impl Explorer {
                 }
             });
         });
-        let mut menu = Completion {
+        let menu = Completion {
             _tab: tab,
             base: base.to_owned(),
             add_separator,
@@ -286,49 +522,15 @@ impl Explorer {
             scroll: UniformListScrollHandle::new(),
             pending: None,
         };
-        if current.as_ref() == Some(&parent)
-            && self.active().pending.current()
-            && matches!(
-                self.session.active_tab().and_then(|t| t.directory_load()),
-                Some(drift_core::v1::navigation_session::Load::Ready(_))
-            )
-        {
-            menu.rows = Some(self.active().unfiltered_rows().clone());
-            menu.filter(self.address.read(cx));
-        } else {
-            // A private scan has no tab effects and must not install a watch.
-            let request_id = 1;
-            let request = ListDirectory {
-                request_id,
-                location: Some(location(&parent)),
-            };
-            let read = (self.host.scan)(request, None);
-            menu.pending = Some(cx.spawn(async move |view, cx| {
-                let result = cx
-                    .background_executor()
-                    .spawn(async move { listing::folders(read?, request_id).await })
-                    .await;
-                let _ = view.update(cx, |this, cx| {
-                    let Some(menu) = this.completion.as_mut() else {
-                        return;
-                    };
-                    menu.pending = None;
-                    menu.rows = result.ok();
-                    menu.filter(this.address.read(cx));
-                    cx.notify();
-                });
-            }));
-        }
-        self.completion = Some(menu);
-        cx.notify();
-        true
+        Some((parent, menu))
     }
 
-    pub(super) fn filter_completion(&mut self, window: &Window, cx: &mut Context<Self>) {
+    fn changed(&mut self, window: &Window, cx: &mut Context<Explorer>) {
+        self.probe = None;
         let Some(menu) = self.completion.as_mut() else {
             return;
         };
-        let input = self.address.read(cx);
+        let input = self.input.read(cx);
         let value = input.value();
         if !input.focus_handle(cx).is_focused(window)
             || menu.prefix(&value, input.selected_range()).is_none()
@@ -340,20 +542,15 @@ impl Explorer {
         cx.notify();
     }
 
-    pub(crate) fn choose_folder(
-        &mut self,
-        index: usize,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn insert(&mut self, index: usize, window: &mut Window, cx: &mut Context<Explorer>) -> bool {
         let Some(menu) = self.completion.take() else {
-            return;
+            return false;
         };
         cx.notify();
         let Some(name) = menu.choices.get(index) else {
-            return;
+            return false;
         };
-        let inserted = self.address.update(cx, |input, cx| {
+        self.input.update(cx, |input, cx| {
             let draft = input.value();
             if input.is_composing() || menu.prefix(&draft, input.selected_range()).is_none() {
                 return false;
@@ -362,15 +559,18 @@ impl Explorer {
             input.set_selected_range(menu.base.len()..draft.len(), cx);
             input.replace(format!("{separator}{name}\\"), window, cx);
             true
-        });
-        if inserted {
-            self.complete_path(window, cx);
-        }
+        })
     }
 
-    pub(super) fn completion_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
+    pub(super) fn completion_key(
+        &mut self,
+        event: &KeyDownEvent,
+        cx: &mut Context<Explorer>,
+    ) -> bool {
         let stroke = &event.keystroke;
-        let menu = self.completion.as_mut().unwrap();
+        let Some(menu) = self.completion.as_mut() else {
+            return false;
+        };
         let key = stroke.key.as_str();
         if stroke.modifiers != Default::default() {
             return false;

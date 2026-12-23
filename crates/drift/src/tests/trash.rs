@@ -45,8 +45,8 @@ fn trash_tab_and_navigation_survive_restart_without_a_filesystem_path(cx: &mut T
             cx,
         );
         let view = app.view.read(cx);
-        assert_eq!(view.session.tabs.len(), 2);
-        assert!(view.session.active_tab().unwrap().is_trash());
+        assert_eq!(view.tabs.ordered().len(), 2);
+        assert!(view.tabs.active_tab().unwrap().is_trash());
         assert!(view.tree.snapshot().folders.is_empty());
         w.press("ctrl-1", cx);
         w.render_frame(cx);
@@ -57,7 +57,7 @@ fn trash_tab_and_navigation_survive_restart_without_a_filesystem_path(cx: &mut T
     .unwrap();
     cx.run_until_parked();
     cx.update(|cx| {
-        assert!(app.view.read(cx).session.active_tab().unwrap().is_trash());
+        assert!(app.view.read(cx).tabs.active_tab().unwrap().is_trash());
         app.view.update(cx, |v, _| v.flush_tabs());
     });
     let next = open_with_store(cx, &[] as &[&str], store());
@@ -72,13 +72,13 @@ fn trash_tab_and_navigation_survive_restart_without_a_filesystem_path(cx: &mut T
             next.view.update(cx, |v, cx| v.apply_appearance(w, cx));
             w.render_frame(cx);
             let v = next.view.read(cx);
-            assert_eq!(v.session.tabs.len(), 2);
-            assert!(v.session.tabs.iter().all(|tab| tab.is_trash()));
+            assert_eq!(v.tabs.ordered().len(), 2);
+            assert!(v.tabs.ordered().iter().all(|tab| tab.is_trash()));
             assert!(w.try_find("place-trash").is_some());
             assert!(w.try_find("toggle-trash").is_none());
             assert!(w.try_find("trash-restore").is_some());
             assert_eq!(
-                w.find(("tab", v.session.active_tab_id)).label(),
+                w.find(("tab", v.tabs.active_id())).label(),
                 Some(v.locale.text(text::TRASH_TITLE))
             );
         }
@@ -89,7 +89,7 @@ fn trash_tab_and_navigation_survive_restart_without_a_filesystem_path(cx: &mut T
         assert!(next.view.read(cx).is_recent());
         let history = next.view.read(cx).active();
         assert!(history.is_history() && history.trash().is_none() && history.search().is_none());
-        assert!(!next.view.read(cx).session.active_tab().unwrap().is_trash());
+        assert!(!next.view.read(cx).tabs.active_tab().unwrap().is_trash());
         w.press("ctrl-w", cx);
         w.press("ctrl-1", cx);
         w.press("alt-left", cx);
@@ -275,8 +275,8 @@ fn trash_row_and_shortcut_gap_are_distinct_folder_drop_targets(cx: &mut TestAppC
     assert!(app.transfers.is_empty());
     cx.update(|cx| {
         assert!(matches!(
-            app.view.read(cx).notice,
-            Some(crate::explorer::Notice::Error(text::TRASH_REFUSED))
+            app.view.read(cx).feedback.notice(),
+            Some(crate::feedback::Notice::Error(text::TRASH_REFUSED))
         ))
     });
 }
@@ -336,7 +336,7 @@ fn dropping_on_a_trash_tab_never_requests_permanent_deletion(cx: &mut TestAppCon
             ClickOptions::new().with_button(MouseButton::Middle),
             cx,
         );
-        let bin = app.view.read(cx).session.active_tab_id;
+        let bin = app.view.read(cx).tabs.active_id();
         w.press("ctrl-1", cx);
         w.render_frame(cx);
         let from = w.find(("entry-name", 0_u64)).bounds().center();
@@ -346,7 +346,7 @@ fn dropping_on_a_trash_tab_never_requests_permanent_deletion(cx: &mut TestAppCon
         w.render_frame(cx);
         w.pointer_move(position, Some(MouseButton::Left), cx);
         w.render_frame(cx);
-        assert!(app.view.read(cx).hover_tab.is_none());
+        assert!(app.view.read(cx).drag.hovered_tab().is_none());
         w.dispatch_event(
             MouseUpEvent {
                 position,
@@ -414,8 +414,8 @@ fn delete_and_menu_recycle_and_undo_only_the_confirmed_batch(cx: &mut TestAppCon
     assert!(!cx.has_pending_prompt());
     cx.update_window(app.window.into(), |_, w, cx| {
         assert!(matches!(
-            app.view.read(cx).notice,
-            Some(crate::explorer::Notice::Error(text::TRASH_REFUSED))
+            app.view.read(cx).feedback.notice(),
+            Some(crate::feedback::Notice::Error(text::TRASH_REFUSED))
         ));
         w.press("ctrl-z", cx);
         assert!(app.transfers.is_empty());
@@ -513,8 +513,8 @@ fn trash_is_a_location_with_history_and_its_own_selection(cx: &mut TestAppContex
         w.render_frame(cx);
         let view = app.view.read(cx);
         assert!(view.page.is_none());
-        assert_eq!(view.session.tabs.len(), 1);
-        assert!(view.session.active_tab().unwrap().is_trash());
+        assert_eq!(view.tabs.ordered().len(), 1);
+        assert!(view.tabs.active_tab().unwrap().is_trash());
         assert_eq!(view.address.read(cx).value().as_ref(), "drift://trash");
         assert!(view.current_path().is_none() && view.terminal_target().is_none());
         assert!(app.requests.is_empty());
@@ -560,7 +560,7 @@ fn trash_is_a_location_with_history_and_its_own_selection(cx: &mut TestAppContex
         assert_eq!(app.view.read(cx).path(), PathBuf::from(LOCAL));
         assert!(app.view.read(cx).active().trash().is_none());
         w.press("alt-right", cx);
-        assert!(app.view.read(cx).session.active_tab().unwrap().is_trash());
+        assert!(app.view.read(cx).tabs.active_tab().unwrap().is_trash());
     })
     .unwrap();
     cx.run_until_parked();
@@ -604,6 +604,16 @@ fn trash_columns_keep_ids_across_sort_menu_and_purge_confirmation(cx: &mut TestA
     cx.run_until_parked();
     cx.update_window(app.window.into(), |_, w, cx| {
         w.render_frame(cx);
+        let locale = app.view.read(cx).locale;
+        assert_eq!(
+            w.find("sort-location").label(),
+            Some(locale.text(text::COLUMN_ORIGINAL))
+        );
+        assert_eq!(
+            w.find("sort-time").label(),
+            Some(locale.text(text::COLUMN_REMOVED))
+        );
+        assert!(w.try_find("file-columns").is_none());
         for (header, value) in [
             ("item-heading", "file-name-cell"),
             ("sort-time", "event-time"),
@@ -651,6 +661,15 @@ fn trash_columns_keep_ids_across_sort_menu_and_purge_confirmation(cx: &mut TestA
         w.render_frame(cx);
         assert_eq!(app.view.read(cx).active().selection.ordinals, vec![1, 2]);
         assert!(w.find("popup-menu").visible());
+        let locale = app.view.read(cx).locale;
+        assert!(
+            w.find_by_label(locale.text(text::FILE_DELETE_PERMANENTLY))
+                .visible()
+        );
+        assert!(
+            w.try_find_by_label(locale.text(text::HISTORY_REMOVE))
+                .is_none()
+        );
         assert!(app.menus.is_empty());
         w.press("escape", cx);
     })
@@ -855,12 +874,8 @@ fn deletion_leaves_confirmation_to_the_shell_and_skips_editors_and_roots(cx: &mu
             cx,
         );
         // Selection can change while the Shell is confirming the original batch.
-        app.view.update(cx, |view, _| {
-            view.listings
-                .get_mut(&view.session.active_tab_id)
-                .unwrap()
-                .clear_selection()
-        });
+        app.view
+            .update(cx, |view, _| view.tabs.active_mut().clear_selection());
     })
     .unwrap();
     take_permanent_delete(cx)
