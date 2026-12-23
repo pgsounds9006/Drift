@@ -148,13 +148,15 @@ jobs:
       - name: Test Windows x64
         env:
           RUST_BACKTRACE: '1'
+          # Native desktop tests share Shell and clipboard state on the runner.
+          RUST_TEST_THREADS: '1'
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
-          # Use the runner's full path for Shell fixtures. Profile temp paths
-          # can use an 8.3 alias while Shell callbacks report the long name.
-          Write-Host "Test temp directory: $env:RUNNER_TEMP (profile temp used a short alias: $($env:TMP -match '~[0-9]'))"
-          $env:TMP = $env:RUNNER_TEMP
-          $env:TEMP = $env:RUNNER_TEMP
+          # Use the full profile temp path so Shell callbacks and fixtures
+          # agree even when the runner's TMP uses an 8.3 alias.
+          $env:TMP = Join-Path $env:LOCALAPPDATA 'Temp'
+          $env:TEMP = $env:TMP
+          New-Item -ItemType Directory -Force -Path $env:TMP | Out-Null
           if ($env:PRODUCT -ceq 'Drift') {
               cargo test --locked --workspace
           } else {
