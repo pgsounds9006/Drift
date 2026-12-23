@@ -1,7 +1,7 @@
 //! A scan may be in flight while the previous snapshot is still visible.
 //! The session and query provider allocate numbers independently. Keep the
 //! namespace until a request or selection crosses the protobuf boundary.
-use super::{Explorer, Listing};
+use super::Listing;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ScanId(pub u64);
@@ -34,26 +34,17 @@ pub(crate) struct ListingOrigin {
 }
 
 impl ListingOrigin {
+    pub(crate) fn new(tab: u64, snapshot: SnapshotId) -> Self {
+        Self {
+            tab: TabId(tab),
+            snapshot,
+        }
+    }
     pub(crate) fn tab(self) -> u64 {
         self.tab.0
     }
     pub(crate) fn snapshot(self) -> SnapshotId {
         self.snapshot
-    }
-}
-
-impl Explorer {
-    pub(crate) fn listing_at_mut(&mut self, origin: ListingOrigin) -> Option<&mut Listing> {
-        self.listings
-            .get_mut(&origin.tab())
-            .filter(|listing| listing.displayed == origin.snapshot())
-    }
-
-    pub(crate) fn listing_origin(&self) -> ListingOrigin {
-        ListingOrigin {
-            tab: TabId(self.session.active_tab_id),
-            snapshot: self.active().displayed,
-        }
     }
 }
 

@@ -1,5 +1,6 @@
 use super::*;
 mod appearance;
+mod index;
 mod keyboard;
 use gpui_kit::component::{
     Disableable, Selectable,
@@ -10,11 +11,12 @@ use gpui_kit::component::{
 };
 
 // Stable URI names and the visible settings navigation evolve independently.
-pub(super) const CATEGORIES: [InternalPage; 6] = [
+pub(super) const CATEGORIES: [InternalPage; 7] = [
     InternalPage::Settings,
-    InternalPage::Interaction,
+    InternalPage::Files,
+    InternalPage::Navigation,
+    InternalPage::Index,
     InternalPage::Appearance,
-    InternalPage::Tabs,
     InternalPage::Shortcuts,
     InternalPage::About,
 ];
@@ -30,9 +32,10 @@ pub(super) fn label(
     use gpui_kit::assets::IconName;
     let (label, icon) = match page {
         InternalPage::Settings => (text::SETTINGS_GENERAL, IconName::Settings2),
-        InternalPage::Interaction => (text::SETTINGS_INTERACTION, IconName::MousePointerClick),
+        InternalPage::Index => (text::SETTINGS_INDEX, IconName::Database),
+        InternalPage::Files => (text::SETTINGS_FILES, IconName::List),
         InternalPage::Appearance => (text::SETTINGS_APPEARANCE, IconName::Palette),
-        InternalPage::Tabs => (text::SETTINGS_TABS, IconName::PanelLeft),
+        InternalPage::Navigation => (text::SETTINGS_NAVIGATION, IconName::PanelLeft),
         InternalPage::Shortcuts => (text::SETTINGS_SHORTCUTS, IconName::BookOpen),
         InternalPage::OpenTabs => (text::TABS_OPEN, IconName::PanelLeft),
         InternalPage::About => (text::SETTINGS_ABOUT, IconName::Info),
@@ -40,7 +43,52 @@ pub(super) fn label(
     (locale.text(label), icon)
 }
 
-fn row(title: impl IntoElement, control: impl IntoElement, p: Palette) -> Div {
+// Most settings need only a label. Keep explanatory text and recording
+// feedback in the label column, outside the control's hit target.
+enum Note<'a> {
+    Hint(&'static str),
+    Error(&'static str),
+    Recording(String),
+    BindingProblem(&'a str),
+    Preview,
+}
+
+fn heading(title: &'static str) -> Div {
+    div()
+        .mt(GROUP_GAP)
+        .mb(INSET)
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(title)
+}
+
+fn row(title: impl Into<SharedString>, control: impl IntoElement, p: Palette) -> AnyElement {
+    annotated_row(title.into(), None, control, p)
+}
+
+fn annotated_row(
+    title: SharedString,
+    note: Option<Note<'_>>,
+    control: impl IntoElement,
+    p: Palette,
+) -> AnyElement {
+    let label = div().min_w(px(136.)).max_w_full().flex_grow(1.);
+    let lines = || div().flex().flex_col().gap(TIGHT_GAP).child(title.clone());
+    let label = match note {
+        None => label.child(title),
+        Some(Note::Preview) => label.child(div().text_color(p.dim).child(title)),
+        Some(Note::Hint(hint)) => {
+            label.child(lines().child(div().secondary_text().text_color(p.dim).child(hint)))
+        }
+        Some(Note::Error(error)) => {
+            label.child(lines().child(div().secondary_text().text_color(p.error).child(error)))
+        }
+        Some(Note::Recording(chord)) => {
+            label.child(lines().child(div().text_color(p.dim).child(chord)))
+        }
+        Some(Note::BindingProblem(problem)) => {
+            label.child(lines().child(keyboard::binding_problem(problem, p)))
+        }
+    };
     horizontal()
         .w_full()
         .flex_wrap()
@@ -49,25 +97,36 @@ fn row(title: impl IntoElement, control: impl IntoElement, p: Palette) -> Div {
         .gap(GROUP_GAP)
         .border_b_1()
         .border_color(p.line)
-        .child(
-            div()
-                .min_w(px(136.))
-                .max_w_full()
-                .flex_grow(1.)
-                .child(title),
-        )
+        .child(label)
         .child(control)
+        .into_any_element()
+}
+
+fn switch_row(
+    label: impl Into<SharedString>,
+    hint: Option<Result<&'static str, &'static str>>,
+    switch: Switch,
+    p: Palette,
+) -> AnyElement {
+    let label = label.into();
+    let switch = switch.accessibility_label(label.clone());
+    let note = hint.map(|hint| match hint {
+        Ok(hint) => Note::Hint(hint),
+        Err(error) => Note::Error(error),
+    });
+    annotated_row(label, note, switch, p)
 }
 
 fn slider_row(
     id: &'static str,
     label: &'static str,
+    hint: Option<&'static str>,
     state: &Entity<SliderState>,
     value: String,
     enabled: bool,
     p: Palette,
-) -> Div {
-    horizontal()
+) -> AnyElement {
+    let control = horizontal()
         .w(px(208.))
         .max_w_full()
         .gap(GROUP_GAP)
@@ -93,14 +152,40 @@ fn slider_row(
                 .text_right()
                 .text_color(p.dim)
                 .child(value),
-        )
+        );
+    annotated_row(label.into(), hint.map(Note::Hint), control, p)
 }
 
 impl Explorer {
+    // The displayed choice and the value sent to the handler share one entry.
+    fn choice_row<T: Copy + Eq + 'static, const N: usize>(
+        &self,
+        (id, title): (&'static str, Message),
+        current: T,
+        choices: [(T, &'static str, Message); N],
+        change: impl Fn(&mut Self, T, &mut Window, &mut Context<Self>) + 'static,
+        p: Palette,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let buttons = ButtonGroup::new(id)
+            .small()
+            .children(choices.map(|(value, id, label)| {
+                Button::new(id)
+                    .label(self.locale.text(label))
+                    .selected(current == value)
+            }))
+            .on_click(cx.listener(move |this, selected: &Vec<usize>, window, cx| {
+                if let Some(&(value, _, _)) = selected.first().and_then(|&i| choices.get(i)) {
+                    change(this, value, window, cx);
+                }
+            }));
+        row(self.locale.text(title), buttons, p)
+    }
+
     // Only read existing state here. A dormant tab starts loading on activation.
-    fn open_tabs_view(&self, content: Div, p: Palette, cx: &Context<Self>) -> Div {
+    fn open_tabs_view<P: ParentElement>(&self, content: P, p: Palette, cx: &Context<Self>) -> P {
         let copy_label = self.locale.text(text::TABS_COPY_ADDRESS);
-        content.children(self.session.tabs.iter().map(|tab| {
+        content.children(self.tabs.ordered().iter().map(|tab| {
             let id = tab.id;
             let title = tab
                 .location()
@@ -116,7 +201,8 @@ impl Explorer {
                 .w_full()
                 .gap(INSET)
                 .child(
-                    list_row(p, self.session.active_tab_id == id, false)
+                    RowFill::resolve(self.tabs.active_id() == id, false)
+                        .row(p)
                         .id(("open-tab", id))
                         .role(Role::Button)
                         .aria_label(label.clone())
@@ -182,55 +268,16 @@ impl Explorer {
                 },
             );
 
+        // Sections may append children, but cannot restyle or replace the
+        // page, its title or the settings warning.
         let content = match page {
             InternalPage::Settings => self.general_settings(content, p, cx),
-            InternalPage::Interaction => self.interaction_settings(content, p, cx),
+            InternalPage::Index => self.index_settings(content, p, cx),
+            InternalPage::Files => self.file_list_settings(content, p, cx),
             InternalPage::Appearance => self.appearance_settings(content, p, window, cx),
-            InternalPage::Tabs => self.tab_settings(content, p, cx),
+            InternalPage::Navigation => self.navigation_settings(content, p, cx),
             InternalPage::Shortcuts => self.keyboard_settings(content, p, window, cx),
-            InternalPage::About => content
-                .child(row(
-                    self.locale.text(text::SETTINGS_VERSION),
-                    env!("CARGO_PKG_VERSION"),
-                    p,
-                ))
-                .when_some(
-                    crate::settings::update::Updates::visible(cx),
-                    |body, updates| {
-                        use crate::settings::update::State;
-                        let (status, label) = match &updates.state {
-                            State::Idle => (String::new(), self.locale.text(text::UPDATE_CHECK)),
-                            State::Checking => {
-                                return body.child(row(
-                                    self.locale.text(text::UPDATE_TITLE),
-                                    self.locale.text(text::UPDATE_CHECKING),
-                                    p,
-                                ));
-                            }
-                            State::Ready(offer) => return self.update_details(body, offer, p, cx),
-                            State::Message(message) => (
-                                self.locale.text(*message).to_owned(),
-                                self.locale.text(text::UPDATE_RETRY),
-                            ),
-                        };
-                        body.child(row(
-                            self.locale.text(text::UPDATE_TITLE),
-                            horizontal().flex_wrap().gap(GROUP_GAP).child(status).child(
-                                Button::new("check-update").small().label(label).on_click(
-                                    cx.listener(|_, _, _, cx| {
-                                        crate::settings::update::Updates::check(cx)
-                                    }),
-                                ),
-                            ),
-                            p,
-                        ))
-                    },
-                )
-                .child(row(
-                    self.locale.text(text::SETTINGS_LICENSE),
-                    env!("CARGO_PKG_LICENSE"),
-                    p,
-                )),
+            InternalPage::About => self.about_settings(content, p, cx),
             InternalPage::OpenTabs => self.open_tabs_view(content, p, cx),
         };
         let pane = div().flex_1().min_w_0().h_full().child(content);
@@ -239,13 +286,65 @@ impl Explorer {
             .into_any_element()
     }
 
-    fn update_details(
+    fn about_settings<P: ParentElement + FluentBuilder>(
         &self,
-        mut body: Div,
+        content: P,
+        p: Palette,
+        cx: &Context<Self>,
+    ) -> P {
+        content
+            .child(row(
+                self.locale.text(text::SETTINGS_VERSION),
+                env!("CARGO_PKG_VERSION"),
+                p,
+            ))
+            .when_some(
+                crate::settings::update::Updates::visible(cx),
+                |body, updates| {
+                    use crate::settings::update::State;
+                    let (status, label) = match &updates.state {
+                        State::Idle => (String::new(), self.locale.text(text::UPDATE_CHECK)),
+                        State::Checking => {
+                            return body.child(row(
+                                self.locale.text(text::UPDATE_TITLE),
+                                self.locale.text(text::UPDATE_CHECKING),
+                                p,
+                            ));
+                        }
+                        State::Ready(offer) => return self.update_details(body, offer, p, cx),
+                        State::Message(message) => (
+                            self.locale.text(*message).to_owned(),
+                            self.locale.text(text::UPDATE_RETRY),
+                        ),
+                    };
+                    body.child(row(
+                        self.locale.text(text::UPDATE_TITLE),
+                        horizontal().flex_wrap().gap(GROUP_GAP).child(status).child(
+                            Button::new("check-update")
+                                .small()
+                                .label(label)
+                                .on_click(cx.listener(|_, _, _, cx| {
+                                    crate::settings::update::Updates::check(cx)
+                                })),
+                        ),
+                        p,
+                    ))
+                },
+            )
+            .child(row(
+                self.locale.text(text::SETTINGS_LICENSE),
+                env!("CARGO_PKG_LICENSE"),
+                p,
+            ))
+    }
+
+    fn update_details<P: ParentElement>(
+        &self,
+        mut body: P,
         offer: &drift_core::v1::UpdateManifest,
         p: Palette,
         cx: &Context<Self>,
-    ) -> Div {
+    ) -> P {
         let busy = self.file_work_pending();
         let title = format!("{}  →  {}", env!("CARGO_PKG_VERSION"), offer.version);
         body = body
@@ -306,107 +405,159 @@ impl Explorer {
         body
     }
 
-    fn interaction_settings(&self, content: Div, p: Palette, cx: &Context<Self>) -> Div {
-        let navigation = self.locale.text(text::SETTINGS_NAVIGATION_BUTTONS);
+    fn drag_settings<P: ParentElement + FluentBuilder>(
+        &self,
+        content: P,
+        p: Palette,
+        cx: &Context<Self>,
+    ) -> P {
         let custom = self.settings.values.drag_extra_width.is_some();
         let slider = self.settings.drag_slider();
         let width = slider.read(cx).value().end().round() as u32;
-        let mode = ButtonGroup::new("file-drag-area")
-            .small()
-            .child(
-                Button::new("drag-columns")
-                    .label(self.locale.text(text::SETTINGS_DRAG_COLUMNS))
-                    .selected(!custom),
-            )
-            .child(
-                Button::new("drag-custom")
-                    .label(self.locale.text(text::SETTINGS_DRAG_CUSTOM))
-                    .selected(custom),
-            )
-            .on_click(cx.listener(move |this, indices: &Vec<usize>, _, cx| {
-                if let Some(&index) = indices.first() {
+        content
+            .child(self.choice_row(
+                ("file-drag-area", text::SETTINGS_FILE_DRAG),
+                custom,
+                [
+                    (false, "drag-columns", text::SETTINGS_DRAG_COLUMNS),
+                    (true, "drag-custom", text::SETTINGS_DRAG_CUSTOM),
+                ],
+                move |this, custom, _, cx| {
                     this.change_settings(
-                        |prefs| prefs.drag_extra_width = (index == 1).then_some(width),
+                        |prefs| prefs.drag_extra_width = custom.then_some(width),
                         cx,
                     );
-                }
-            }));
-        content
-            .child(row(
-                navigation,
-                Switch::new("navigation-buttons")
-                    .checked(self.settings.values.show_navigation_buttons)
-                    .accessibility_label(navigation)
-                    .on_change(cx.listener(|this, &show: &bool, _, cx| {
-                        this.change_settings(|prefs| prefs.show_navigation_buttons = show, cx);
-                    })),
+                },
                 p,
+                cx,
             ))
-            .child(row(self.locale.text(text::SETTINGS_FILE_DRAG), mode, p))
             .when(custom, |content| {
-                let label = self.locale.text(text::SETTINGS_DRAG_EXTRA);
-                let description = div().flex().flex_col().gap(TIGHT_GAP).child(label).child(
-                    div()
-                        .secondary_text()
-                        .text_color(p.dim)
-                        .child(self.locale.text(text::SETTINGS_DRAG_HINT)),
-                );
-                content.child(row(
-                    description,
-                    slider_row(
-                        "drag-extra-width",
-                        label,
-                        slider,
-                        text::settings_pixels(self.locale, width.to_string()),
-                        true,
-                        p,
-                    ),
+                content.child(slider_row(
+                    "drag-extra-width",
+                    self.locale.text(text::SETTINGS_DRAG_EXTRA),
+                    Some(self.locale.text(text::SETTINGS_DRAG_HINT)),
+                    slider,
+                    text::settings_pixels(self.locale, width.to_string()),
+                    true,
                     p,
                 ))
             })
     }
 
-    fn general_settings(&self, content: Div, p: Palette, cx: &Context<Self>) -> Div {
-        let folders_first = self.settings.values.folders_first;
-        let order = ButtonGroup::new("folder-order")
-            .small()
-            .child(
-                Button::new("files-first")
-                    .label(self.locale.text(text::SETTINGS_FILES_FIRST))
-                    .selected(!folders_first),
-            )
-            .child(
-                Button::new("folders-first")
-                    .label(self.locale.text(text::SETTINGS_FOLDERS_FIRST))
-                    .selected(folders_first),
-            )
-            .on_click(cx.listener(|this, selected: &Vec<usize>, _, cx| {
-                if let Some(&index) = selected.first() {
-                    this.change_settings(|pref| pref.folders_first = index == 1, cx);
-                }
-            }));
-        let content = content.child(row(self.locale.text(text::SETTINGS_FOLDER_ORDER), order, p));
-        let hint_label = self.locale.text(text::SETTINGS_TREE_PATHS);
-        let general = content
-            .child(self.language_setting(p, cx))
-            .child(row(
-                hint_label,
-                Switch::new("tree-paths")
-                    .checked(!self.settings.values.hide_tree_paths)
-                    .accessibility_label(hint_label)
-                    .on_change(cx.listener(|this, &show: &bool, _, cx| {
-                        this.change_settings(|prefs| prefs.hide_tree_paths = !show, cx);
-                    })),
+    fn file_list_settings<P: ParentElement + FluentBuilder>(
+        &self,
+        content: P,
+        p: Palette,
+        cx: &Context<Self>,
+    ) -> P {
+        let content = content
+            .child(heading(self.locale.text(text::SETTINGS_FILE_COLUMNS)))
+            .child(self.choice_row(
+                ("folder-order", text::SETTINGS_FOLDER_ORDER),
+                self.settings.values.folders_first,
+                [
+                    (false, "files-first", text::SETTINGS_FILES_FIRST),
+                    (true, "folders-first", text::SETTINGS_FOLDERS_FIRST),
+                ],
+                |this, folders_first, _, cx| {
+                    this.change_settings(|pref| pref.folders_first = folders_first, cx);
+                },
                 p,
-            ))
-            .child(row(
-                self.locale.text(text::SETTINGS_FILE_COLUMNS),
-                self.column_settings(cx),
-                p,
-            ))
+                cx,
+            ));
+        let columns = self.settings.values.file_columns.unwrap_or_default();
+        let content = content
+            .children(
+                [
+                    (
+                        Column::Modified,
+                        "show-file-modified",
+                        text::SETTINGS_SHOW_MODIFIED,
+                        !columns.hide_modified,
+                    ),
+                    (
+                        Column::Size,
+                        "show-file-size",
+                        text::SETTINGS_SHOW_SIZE,
+                        !columns.hide_size,
+                    ),
+                ]
+                .map(|(column, id, label, visible)| {
+                    switch_row(
+                        self.locale.text(label),
+                        None,
+                        Switch::new(id).checked(visible).on_change(cx.listener(
+                            move |view, &show, _, cx| view.show_file_column(column, show, cx),
+                        )),
+                        p,
+                    )
+                }),
+            )
             .child(row(
                 self.locale.text(text::SETTINGS_FILE_NAME_EXTRA_WIDTH),
                 self.name_extra_width_setting(cx),
+                p,
+            ))
+            .when(self.active().is_directory(), |content| {
+                content.child(row(
+                    self.locale.text(text::SETTINGS_CURRENT_WIDTHS),
+                    Button::new("auto-file-columns")
+                        .small()
+                        .label(self.locale.text(text::COLUMN_AUTO_WIDTH))
+                        .on_click(cx.listener(|view, _, _, cx| view.auto_column_widths(cx))),
+                    p,
+                ))
+            })
+            .child(heading(self.locale.text(text::SETTINGS_DRAG_SELECTION)));
+        self.drag_settings(content, p, cx).child(annotated_row(
+            self.locale.text(text::SETTINGS_RESET_FILES).into(),
+            Some(Note::Hint(self.locale.text(text::SETTINGS_KEEP_WIDTHS))),
+            Button::new("reset-files")
+                .small()
+                .label(self.locale.text(text::SETTINGS_RESTORE_DEFAULTS))
+                .on_click(cx.listener(|view, _, _, cx| view.reset_file_list(cx))),
+            p,
+        ))
+    }
+
+    fn navigation_settings<P: ParentElement + FluentBuilder>(
+        &self,
+        content: P,
+        p: Palette,
+        cx: &Context<Self>,
+    ) -> P {
+        let content = content.child(heading(self.locale.text(text::SETTINGS_TABS)));
+        let content = self
+            .tab_settings(content, p, cx)
+            .child(switch_row(
+                self.locale.text(text::SETTINGS_HEADER_RULE),
+                None,
+                Switch::new("settings-header-rule")
+                    .checked(p.design.header_rule)
+                    .on_change(cx.listener(|this, &checked, _, cx| {
+                        this.set_design(design::HEADER_RULE, u32::from(checked), cx)
+                    })),
+                p,
+            ))
+            .child(heading(self.locale.text(text::SETTINGS_ADDRESS_LOCATIONS)))
+            .child(switch_row(
+                self.locale.text(text::SETTINGS_NAVIGATION_BUTTONS),
+                None,
+                Switch::new("navigation-buttons")
+                    .checked(self.settings.values.show_navigation_buttons)
+                    .on_change(cx.listener(|this, &show: &bool, _, cx| {
+                        this.change_settings(|prefs| prefs.show_navigation_buttons = show, cx);
+                    })),
+                p,
+            ))
+            .child(switch_row(
+                self.locale.text(text::SETTINGS_TREE_PATHS),
+                None,
+                Switch::new("tree-paths")
+                    .checked(!self.settings.values.hide_tree_paths)
+                    .on_change(cx.listener(|this, &show: &bool, _, cx| {
+                        this.change_settings(|prefs| prefs.hide_tree_paths = !show, cx);
+                    })),
                 p,
             ))
             .child(row(
@@ -419,7 +570,33 @@ impl Explorer {
                         this.notify(Notice::Message(text::SETTINGS_PANES_RESTORED), cx);
                     })),
                 p,
-            ));
+            ))
+            .child(heading(self.locale.text(text::SETTINGS_DRIVES)));
+        self.option_rows(content, p, cx).child(annotated_row(
+            self.locale.text(text::SETTINGS_RESET_NAVIGATION).into(),
+            Some(Note::Hint(self.locale.text(text::SETTINGS_KEEP_PANES))),
+            Button::new("reset-navigation")
+                .small()
+                .label(self.locale.text(text::SETTINGS_RESTORE_DEFAULTS))
+                .on_click(cx.listener(|view, _, window, cx| view.reset_navigation(window, cx))),
+            p,
+        ))
+    }
+
+    fn general_settings<P: ParentElement + FluentBuilder>(
+        &self,
+        content: P,
+        p: Palette,
+        cx: &Context<Self>,
+    ) -> P {
+        let general = content
+            .child(self.language_setting(p, cx))
+            .child(heading(self.locale.text(text::SETTINGS_WINDOWS_LAUNCH)))
+            .child(self.quick_setting(p, cx))
+            .when(!drift_launch::packaged(), |body| {
+                body.child(self.launch_setting(p, cx))
+            })
+            .child(heading(self.locale.text(text::SETTINGS_WINDOWS_EXPLORER)));
         #[cfg(feature = "onboarding")]
         let general = general.child(row(
             self.locale.text(text::FAVORITES_TITLE),
@@ -429,30 +606,19 @@ impl Explorer {
                 .on_click(cx.listener(|_, _, _, cx| cx.emit(crate::onboarding::Import))),
             p,
         ));
-        let title = self.locale.text(text::FAVORITES_PIN);
-        let general = general.child(row(
-            div().flex().flex_col().gap(TIGHT_GAP).child(title).child(
-                div()
-                    .secondary_text()
-                    .text_color(p.dim)
-                    .child(self.locale.text(text::FAVORITES_PIN_HINT)),
-            ),
+        general.child(switch_row(
+            self.locale.text(text::FAVORITES_PIN),
+            Some(Ok(self.locale.text(text::FAVORITES_PIN_HINT))),
             Switch::new("pin-in-explorer")
                 .checked(self.settings.values.pin_in_system_favorites)
-                .accessibility_label(title)
                 .on_change(cx.listener(|this, &checked, _, cx| {
                     this.change_settings(|pref| pref.pin_in_system_favorites = checked, cx);
                 })),
             p,
-        ));
-        general
-            .when(!drift_launch::packaged(), |body| {
-                body.child(self.launch_setting(p, cx))
-            })
-            .child(self.quick_setting(p, cx))
+        ))
     }
 
-    fn quick_setting(&self, p: Palette, cx: &Context<Self>) -> Div {
+    fn quick_setting(&self, p: Palette, cx: &Context<Self>) -> AnyElement {
         use drift_core::v1::RegistrationState as State;
         let settings = &self.settings;
         let state = settings.quick.state();
@@ -462,20 +628,18 @@ impl Explorer {
             State::Unavailable => self.locale.text(text::SETTINGS_INSTALLED_ONLY),
             State::Conflict => self.locale.text(text::QUICK_CONFLICT),
             State::RepairRequired => self.locale.text(text::QUICK_REPAIR),
+            State::On if settings.launch_requires_quick && settings.launch.state() == State::On => {
+                self.locale.text(text::QUICK_SHORTCUT_DEPENDENCY)
+            }
             State::On | State::Off => self.locale.text(text::QUICK_HINT),
         };
-        row(
-            div()
-                .flex()
-                .flex_col()
-                .gap(TIGHT_GAP)
-                .child(self.locale.text(text::QUICK_TITLE))
-                .child(
-                    div()
-                        .secondary_text()
-                        .text_color(if settings.quick_error { p.error } else { p.dim })
-                        .child(hint),
-                ),
+        switch_row(
+            self.locale.text(text::QUICK_TITLE),
+            Some(if settings.quick_error {
+                Err(hint)
+            } else {
+                Ok(hint)
+            }),
             Switch::new("quick-launch")
                 .checked(matches!(state, State::On | State::RepairRequired))
                 .disabled(
@@ -483,7 +647,6 @@ impl Explorer {
                         || settings.launch_busy
                         || matches!(state, State::Unavailable | State::Conflict),
                 )
-                .accessibility_label(self.locale.text(text::QUICK_TITLE))
                 .on_change(
                     cx.listener(|this, &enabled, _, cx| this.configure_quick(Some(enabled), cx)),
                 ),
@@ -491,7 +654,7 @@ impl Explorer {
         )
     }
 
-    fn launch_setting(&self, p: Palette, cx: &Context<Self>) -> Div {
+    fn launch_setting(&self, p: Palette, cx: &Context<Self>) -> AnyElement {
         use crate::platform::launch::ShortcutStatus;
         use drift_core::v1::RegistrationState as State;
         let settings = &self.settings;
@@ -521,31 +684,24 @@ impl Explorer {
         } else {
             text::launch_with_keys(self.locale, keys.as_str())
         };
-        row(
-            div()
-                .flex()
-                .flex_col()
-                .gap(TIGHT_GAP)
-                .child(label.clone())
-                .child(
-                    div()
-                        .secondary_text()
-                        .text_color(if settings.launch_error || failed {
-                            p.error
-                        } else {
-                            p.dim
-                        })
-                        .child(hint),
-                ),
+        switch_row(
+            label,
+            Some(if settings.launch_error || failed {
+                Err(hint)
+            } else {
+                Ok(hint)
+            }),
             Switch::new("launch-shortcut")
                 .checked(state == State::On)
                 .disabled(
                     settings.launch_busy
                         || settings.quick_busy
                         || settings.launch_error
+                        || (state == State::Off
+                            && settings.launch_requires_quick
+                            && settings.quick.state() != State::On)
                         || !matches!(state, State::Off | State::On),
                 )
-                .accessibility_label(label)
                 .on_change(
                     cx.listener(|this, &enabled, _, cx| this.configure_launch(Some(enabled), cx)),
                 ),
@@ -553,7 +709,7 @@ impl Explorer {
         )
     }
 
-    fn language_setting(&self, p: Palette, cx: &Context<Self>) -> Div {
+    fn language_setting(&self, p: Palette, cx: &Context<Self>) -> AnyElement {
         let locale = self.locale;
         let current = &self.settings.values.ui_language;
         let system = locale.text(text::LANGUAGE_SYSTEM);
@@ -588,7 +744,7 @@ impl Explorer {
         row(locale.text(text::SETTINGS_LANGUAGE), control, p)
     }
 
-    fn tab_settings(&self, content: Div, p: Palette, cx: &Context<Self>) -> Div {
+    fn tab_settings<P: ParentElement>(&self, content: P, p: Palette, cx: &Context<Self>) -> P {
         let values = &self.settings.values;
         content
             .child(row(
@@ -601,15 +757,32 @@ impl Explorer {
                     })),
                 p,
             ))
-            .child(row(
+            .child(switch_row(
                 self.locale.text(text::SETTINGS_CLOSE_BUTTONS),
+                None,
                 Switch::new("close-buttons")
                     .checked(values.always_show_close_buttons)
-                    .accessibility_label(self.locale.text(text::SETTINGS_CLOSE_BUTTONS))
                     .on_change(cx.listener(|this, &checked, _, cx| {
                         this.change_settings(|pref| pref.always_show_close_buttons = checked, cx);
                     })),
                 p,
             ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CATEGORIES, Locale, label};
+    use crate::icons::AppAssets;
+    use gpui_kit::AssetSource;
+
+    #[test]
+    fn settings_category_icons_are_in_the_application_bundle() {
+        let missing: Vec<_> = CATEGORIES
+            .iter()
+            .map(|&page| label(page, Locale::english()).1.path())
+            .filter(|path| !matches!(AppAssets.load(path), Ok(Some(_))))
+            .collect();
+        assert!(missing.is_empty(), "missing settings icons: {missing:?}");
     }
 }

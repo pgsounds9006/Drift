@@ -1,4 +1,6 @@
 use super::*;
+use crate::tree::{FolderTree, Insertion};
+use drift_core::v1::{MoveTab, ShortcutDrag};
 
 impl Render for DragPreview {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -77,45 +79,171 @@ impl DragPreview {
     }
 }
 
+// Unlike a row gesture, a drag can outlive a tab switch. Only one drop
+// preview can be visible, and its timers end with this drag.
+#[derive(Default)]
+pub(crate) struct DragSession {
+    shortcut: Option<ShortcutDrag>,
+    mark: Option<DropMark>,
+    edge_scroll: Option<Task<()>>,
+    hover_tab: Option<(u64, Task<()>)>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum DropMark {
+    Shortcut(Insertion),
+    Tab(MoveTab),
+}
+
+impl DragSession {
+    pub(crate) fn shortcut(&self) -> Option<&ShortcutDrag> {
+        self.shortcut.as_ref()
+    }
+
+    pub(super) fn insertion(&self) -> Option<Insertion> {
+        match self.mark {
+            Some(DropMark::Shortcut(slot)) => Some(slot),
+            _ => None,
+        }
+    }
+
+    pub(super) fn tab_drop(&self) -> Option<MoveTab> {
+        match self.mark {
+            Some(DropMark::Tab(placement)) => Some(placement),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn hovered_tab(&self) -> Option<u64> {
+        self.hover_tab.as_ref().map(|(id, _)| *id)
+    }
+
+    pub(super) fn hover(
+        &mut self,
+        target: Option<(u64, std::path::PathBuf)>,
+        start: impl FnOnce((u64, std::path::PathBuf)) -> Task<()>,
+    ) {
+        if target.as_ref().map(|(id, _)| *id) != self.hovered_tab() {
+            self.hover_tab = target.map(|target| (target.0, start(target)));
+        }
+    }
+
+    pub(super) fn end_hover(&mut self) {
+        self.hover_tab = None;
+    }
+
+    fn aim(
+        &mut self,
+        tree: Option<&FolderTree>,
+        at: Point<Pixels>,
+        files: bool,
+        movement: Option<MoveTab>,
+    ) -> bool {
+        let slot = tree.and_then(|tree| {
+            let mut slot = tree.aim(self.shortcut.as_mut()?, at)?;
+            // Keep Trash stationary when aiming for the last shortcut gap.
+            if files && slot.row == tree.trash_row() {
+                slot.height = px(0.);
+            }
+            Some(slot)
+        });
+        let next = movement
+            .map(DropMark::Tab)
+            .or_else(|| slot.map(DropMark::Shortcut));
+        let changed = self.mark != next;
+        self.mark = next;
+        changed
+    }
+
+    fn release(&mut self, tree: &FolderTree, at: Point<Pixels>) -> Option<ShortcutEdit> {
+        let mut drag = std::mem::take(self).shortcut?;
+        tree.aim(&mut drag, at);
+        drag.release()
+    }
+
+    fn scroll_edges(
+        &mut self,
+        source: DragSource,
+        window: &mut Window,
+        cx: &mut Context<Explorer>,
+    ) {
+        if self.edge_scroll.is_some() {
+            return;
+        }
+        // Keep scrolling when the pointer is held on an edge. Resolve the gap
+        // against the current tree, including children that finished loading.
+        self.edge_scroll = Some(cx.spawn_in(window, async move |view, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(35))
+                    .await;
+                let active = view.update_in(cx, |view, window, cx| {
+                    if !cx.has_active_drag() {
+                        view.clear_drag();
+                        cx.notify();
+                        return false;
+                    }
+                    let at = window.mouse_position();
+                    let tabs = view.tab_scroll.0.borrow().base_handle.clone();
+                    let files = view.active().scroll.0.borrow().base_handle.clone();
+                    let entries = matches!(source, DragSource::Entries(_));
+                    let file_list = entries && files.bounds().contains(&at);
+                    let tab_strip = tabs.bounds().contains(&at);
+                    let scroll = if file_list {
+                        files
+                    } else if tab_strip
+                        || !view.tab_has_tree()
+                        || (!entries && view.drag.shortcut().is_none())
+                    {
+                        tabs
+                    } else {
+                        view.tree.layout.scroll.base_handle().clone()
+                    };
+                    let viewport = scroll.bounds();
+                    if viewport.contains(&at) {
+                        let step = if at.y < viewport.top() + px(20.) {
+                            px(12.)
+                        } else if at.y > viewport.bottom() - px(20.) {
+                            -px(12.)
+                        } else {
+                            px(0.)
+                        };
+                        let old = scroll.offset();
+                        let y = (old.y + step).clamp(-scroll.max_offset().y, px(0.));
+                        if old.y != y {
+                            scroll.set_offset(point(old.x, y));
+                            cx.notify();
+                        }
+                        if !file_list && (!tab_strip || !entries) {
+                            view.preview_drag(&source, at, window, cx);
+                        }
+                    }
+                    true
+                });
+                if !matches!(active, Ok(true)) {
+                    break;
+                }
+            }
+        }));
+    }
+}
+
 impl Explorer {
     pub fn begin_shortcut(&mut self, source: Shortcut, cx: &mut Context<Self>) {
         self.clear_drag();
-        self.shortcut_drag = self.tree.pick(source);
+        self.drag.shortcut = self.tree.pick(source);
         cx.notify();
     }
 
     pub fn clear_drag(&mut self) {
-        self.shortcut_drag = None;
-        self.tab_drop = None;
-        self.insertion = None;
-        self.pressed = None;
-        self.edge_scroll = None;
-        self.hover_tab = None;
+        self.drag = DragSession::default();
+        self.gesture.cancel_press();
     }
 
     #[cfg(feature = "onboarding")]
     pub fn aim_shortcut(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) {
-        self.preview_shortcut(at, false, cx);
-    }
-
-    fn preview_shortcut(&mut self, at: Point<Pixels>, files: bool, cx: &mut Context<Self>) {
-        let mut mark = if self.tab_has_tree() {
-            self.shortcut_drag
-                .as_mut()
-                .and_then(|drag| self.tree.aim(drag, at))
-        } else {
-            None
-        };
-        // Keep the delete target stationary. Show just the line at its edge
-        // so that aiming for the final shortcut never slides Trash under a file.
-        if files
-            && let Some(slot) = &mut mark
-            && slot.row == self.tree.trash_row()
-        {
-            slot.height = px(0.);
-        }
-        if self.insertion != mark {
-            self.insertion = mark;
+        let tree = self.tab_has_tree().then_some(&self.tree);
+        if self.drag.aim(tree, at, false, None) {
             cx.notify();
         }
     }
@@ -125,14 +253,10 @@ impl Explorer {
         at: Point<Pixels>,
         cx: &mut Context<Self>,
     ) -> Option<ShortcutEdit> {
-        let mut drag = self.shortcut_drag.take()?;
-        self.insertion = None;
-        self.edge_scroll = None;
-        self.hover_tab = None;
-        self.pressed = None;
-        self.tree.aim(&mut drag, at);
+        let edit = self.drag.release(&self.tree, at);
+        self.gesture.cancel_press();
         cx.notify();
-        drag.release()
+        edit
     }
 
     pub(super) fn shortcut_source(
@@ -170,31 +294,30 @@ impl Explorer {
             && self.tab_has_tree()
             && self.tree.over_trash(at)
         {
-            if self.insertion.take().is_some() {
+            if self.drag.mark.take().is_some() {
                 cx.notify();
             }
             pickup.preview_trash(window, cx);
             return;
         }
-        self.preview_shortcut(at, matches!(source, DragSource::Entries(_)), cx);
         let movement = match source {
             DragSource::Tab(id) => self.tab_target(*id, at),
-            DragSource::Shortcut => None,
-            DragSource::Entries(pickup) => {
-                pickup.preview_shortcut(self.insertion.is_some());
-                None
-            }
+            _ => None,
         };
-        if self.tab_drop != movement {
-            self.tab_drop = movement;
+        let tree = self.tab_has_tree().then_some(&self.tree);
+        if self
+            .drag
+            .aim(tree, at, matches!(source, DragSource::Entries(_)), movement)
+        {
             cx.notify();
         }
-        let cursor = if movement.is_some() {
-            CursorStyle::ClosedHand
-        } else if self.insertion.is_some() {
-            CursorStyle::DragLink
-        } else {
-            CursorStyle::OperationNotAllowed
+        if let DragSource::Entries(pickup) = source {
+            pickup.preview_shortcut(self.drag.insertion().is_some());
+        }
+        let cursor = match self.drag.mark {
+            Some(DropMark::Tab(_)) => CursorStyle::ClosedHand,
+            Some(DropMark::Shortcut(_)) => CursorStyle::DragLink,
+            None => CursorStyle::OperationNotAllowed,
         };
         if cx.active_drag_cursor_style() != Some(cursor) {
             cx.set_active_drag_cursor_style(cursor, window);
@@ -218,64 +341,7 @@ impl Explorer {
         cx: &mut Context<Self>,
     ) {
         self.preview_drag(&source, at, window, cx);
-        if self.edge_scroll.is_some() {
-            return;
-        }
-        // Keep scrolling when the pointer is held on an edge. Resolve the gap
-        // against the current tree, including children that finished loading.
-        self.edge_scroll = Some(cx.spawn_in(window, async move |view, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(35))
-                    .await;
-                let active = view.update_in(cx, |view, window, cx| {
-                    if !cx.has_active_drag() {
-                        view.clear_drag();
-                        cx.notify();
-                        return false;
-                    }
-                    let at = window.mouse_position();
-                    let tabs = view.tab_scroll.0.borrow().base_handle.clone();
-                    let files = view.active().scroll.0.borrow().base_handle.clone();
-                    let entries = matches!(source, DragSource::Entries(_));
-                    let file_list = entries && files.bounds().contains(&at);
-                    let tab_strip = tabs.bounds().contains(&at);
-                    let scroll = if file_list {
-                        files
-                    } else if tab_strip
-                        || !view.tab_has_tree()
-                        || (!entries && view.shortcut_drag.is_none())
-                    {
-                        tabs
-                    } else {
-                        view.tree.layout.scroll.base_handle().clone()
-                    };
-                    let viewport = scroll.bounds();
-                    if viewport.contains(&at) {
-                        let step = if at.y < viewport.top() + px(20.) {
-                            px(12.)
-                        } else if at.y > viewport.bottom() - px(20.) {
-                            -px(12.)
-                        } else {
-                            px(0.)
-                        };
-                        let old = scroll.offset();
-                        let y = (old.y + step).clamp(-scroll.max_offset().y, px(0.));
-                        if old.y != y {
-                            scroll.set_offset(point(old.x, y));
-                            cx.notify();
-                        }
-                        if !file_list && (!tab_strip || !entries) {
-                            view.preview_drag(&source, at, window, cx);
-                        }
-                    }
-                    true
-                });
-                if !matches!(active, Ok(true)) {
-                    break;
-                }
-            }
-        }));
+        self.drag.scroll_edges(source, window, cx);
     }
 
     pub(super) fn drop_shortcut(

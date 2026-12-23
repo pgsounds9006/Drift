@@ -8,7 +8,6 @@ use std::{
     fs,
     path::{Path, PathBuf},
     sync::{Arc, mpsc},
-    thread,
     time::Duration,
 };
 
@@ -18,7 +17,7 @@ const MAX_BYTES: u64 = 64 * 1024 * 1024;
 
 pub(crate) struct SizeCache {
     path: PathBuf,
-    writer: Option<(mpsc::Sender<FolderSizes>, thread::JoinHandle<()>)>,
+    writer: Option<(mpsc::Sender<FolderSizes>, storage::CacheWorker)>,
 }
 
 impl SizeCache {
@@ -32,7 +31,11 @@ impl SizeCache {
 
     pub(crate) fn load(&self) -> impl Future<Output = FolderSizes> + Send + 'static + use<> {
         let path = self.path.clone();
-        async move { unpack(read(&path)) }
+        let previous = storage::cache_writes(Some(&path));
+        async move {
+            previous.await;
+            unpack(read(&path))
+        }
     }
 
     pub(crate) fn save(&mut self, sizes: &FolderSizes) {
@@ -40,11 +43,11 @@ impl SizeCache {
             return;
         }
         if self.writer.is_none() {
-            let path = self.path.clone();
             let (send, updates) = mpsc::channel();
-            let Ok(worker) = thread::Builder::new()
-                .name("drift-folder-sizes".into())
-                .spawn(move || write_batches(&path, updates))
+            let Ok(worker) =
+                storage::CacheWorker::spawn("drift-folder-sizes", &self.path, move |path| {
+                    write_batches(path, updates)
+                })
             else {
                 return;
             };
@@ -52,15 +55,6 @@ impl SizeCache {
         }
         if let Some((send, _)) = &self.writer {
             let _ = send.send(sizes.clone());
-        }
-    }
-}
-
-impl Drop for SizeCache {
-    fn drop(&mut self) {
-        if let Some((send, worker)) = self.writer.take() {
-            drop(send);
-            let _ = worker.join();
         }
     }
 }
@@ -170,15 +164,32 @@ fn analysis_cache_recovers_from_damage_and_preserves_other_writers() {
     };
     let mut a = SizeCache::new(path.clone());
     let mut b = SizeCache::new(path.clone());
+    // Model a different process holding the cache lock. Closing must return
+    // before it releases the file, but a fresh reader should see both batches.
+    let lock = fs::File::create(path.with_extension("lock")).unwrap();
+    lock.lock().unwrap();
+    let (release, gate) = mpsc::channel();
+    let blocker = std::thread::spawn(move || {
+        let result = gate.recv_timeout(Duration::from_secs(5));
+        drop(lock);
+        result.unwrap();
+    });
     a.save(&batch(2, 103, 30, Freshness::Current));
     b.save(&batch(3, 0, 20, Freshness::Current));
     drop(a);
     drop(b);
+    let mut reopen = Box::pin(SizeCache::new(path.clone()).load());
+    assert!(smol::block_on(smol::future::poll_once(&mut reopen)).is_none());
+    let other = SizeCache::new(dir.path().join("other.pb")).load();
+    assert!(smol::block_on(smol::future::poll_once(other)).is_some());
+    release.send(()).unwrap();
+    blocker.join().unwrap();
+    assert_eq!(smol::block_on(reopen).0[&[1; 32]].len(), 2);
     let mut late = SizeCache::new(path.clone());
     late.save(&batch(2, 8, 40, Freshness::Pending));
     late.save(&batch(3, 9, 10, Freshness::Current));
     drop(late);
-    let snapshot = unpack(read(&path));
+    let snapshot = smol::block_on(SizeCache::new(path).load());
     let values = &snapshot.0[&[1; 32]];
     assert_eq!(values[&[2; 32]].amount(), Some(103));
     assert_eq!(values[&[3; 32]].amount(), Some(0));

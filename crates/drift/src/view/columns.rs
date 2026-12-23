@@ -4,7 +4,6 @@ use gpui_kit::component::{
     Selectable,
     button::ButtonGroup,
     menu::{ContextMenuExt, PopupMenuItem},
-    switch::Switch,
 };
 use std::{cell::Cell, rc::Rc};
 
@@ -113,6 +112,19 @@ pub(crate) struct ColumnDrag {
     pub(super) next: Option<u32>,
 }
 
+impl ColumnDrag {
+    fn move_to(&mut self, x: Pixels, factor: f32) -> bool {
+        let delta = x - self.start_x;
+        if delta.abs() < px(1.) && self.next.is_none() {
+            return false;
+        }
+        let (min, max) = self.field.limits();
+        let width = (self.width + delta).clamp(min * factor, max * factor);
+        let next = (f32::from(width) / factor).round() as u32;
+        self.next.replace(next) != Some(next)
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum WidthPolicy {
     Folder,
@@ -176,7 +188,7 @@ impl Explorer {
         let factor = self.settings.scale();
         let mut prefs = self.settings.columns_for(&listing.folder_key);
         if let Some(drag) = self.column_drag
-            && drag.tab == self.session.active_tab_id
+            && drag.tab == self.tabs.active_id()
             && let Field::File(column) = drag.field
             && drag.next.is_some()
         {
@@ -204,19 +216,14 @@ impl Explorer {
 
     pub(super) fn column_handle(
         &self,
-        column: &item_list::ColumnSpec,
+        (field, id): (Field, &'static str),
+        width: Pixels,
         offset: Pixels,
         save: WidthPolicy,
         p: Palette,
         cx: &Context<Self>,
     ) -> AnyElement {
-        let item_list::ColumnSpec {
-            field,
-            width,
-            header: (id, _),
-            ..
-        } = *column;
-        let tab = self.session.active_tab_id;
+        let tab = self.tabs.active_id();
         div()
             .id(SharedString::from(format!("resize-{id}")))
             .absolute()
@@ -274,16 +281,7 @@ impl Explorer {
             cx.notify();
             return;
         }
-        let delta = event.position.x - drag.start_x;
-        if delta.abs() < px(1.) && drag.next.is_none() {
-            return;
-        }
-        let (min, max) = drag.field.limits();
-        let factor = self.settings.scale();
-        let width = (drag.width + delta).clamp(min * factor, max * factor);
-        let next = Some((f32::from(width) / factor).round() as u32);
-        if drag.next != next {
-            drag.next = next;
+        if drag.move_to(event.position.x, self.settings.scale()) {
             cx.notify();
         }
     }
@@ -296,7 +294,7 @@ impl Explorer {
     ) {
         if event.button == MouseButton::Left
             && let Some(drag) = self.column_drag.take()
-            && drag.tab == self.session.active_tab_id
+            && drag.tab == self.tabs.active_id()
             && let Some(width) = drag.next
         {
             self.save_width(drag.save, drag.field, Some(width), cx);
@@ -315,11 +313,7 @@ impl Explorer {
                 self.resize_columns(|columns| *width_setting(columns, column) = width, cx)
             }
             (WidthPolicy::Tab, _) => {
-                self.listings
-                    .get_mut(&self.session.active_tab_id)
-                    .unwrap()
-                    .details
-                    .set_width(field, width);
+                self.tabs.active_mut().details.set_width(field, width);
                 cx.notify();
             }
             _ => {}
@@ -327,7 +321,7 @@ impl Explorer {
     }
 
     fn resize_columns(&mut self, edit: impl FnOnce(&mut FileColumns), cx: &mut Context<Self>) {
-        let key = &self.listings[&self.session.active_tab_id].folder_key;
+        let key = &self.tabs.active().folder_key;
         if key.is_empty() {
             self.change_settings(|pref| edit(pref.file_columns.get_or_insert_default()), cx);
         } else {
@@ -338,7 +332,12 @@ impl Explorer {
         }
     }
 
-    fn show_file_column(&mut self, column: Column, show: bool, cx: &mut Context<Self>) {
+    pub(in crate::view) fn show_file_column(
+        &mut self,
+        column: Column,
+        show: bool,
+        cx: &mut Context<Self>,
+    ) {
         self.change_settings(
             |pref| {
                 let columns = pref.file_columns.get_or_insert_default();
@@ -352,7 +351,7 @@ impl Explorer {
         );
     }
 
-    fn auto_column_widths(&mut self, cx: &mut Context<Self>) {
+    pub(in crate::view) fn auto_column_widths(&mut self, cx: &mut Context<Self>) {
         self.active().column_metrics.set(None);
         self.resize_columns(
             |columns| {
@@ -364,11 +363,18 @@ impl Explorer {
         );
     }
 
-    pub(super) fn with_column_menu(&self, header: Div, cx: &Context<Self>) -> impl IntoElement {
+    pub(super) fn folder_header(
+        &self,
+        table: &item_list::ItemList<item_list::Directory>,
+        p: Palette,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
         let owner = cx.weak_entity();
         let locale = self.locale;
-        header
+        table
+            .header(self, p, cx)
             .id("file-columns")
+            .test_support()
             .context_menu(move |menu, window, cx| {
                 let Ok(prefs) = owner.update(cx, |view, _| {
                     view.settings.values.file_columns.unwrap_or_default()
@@ -404,45 +410,6 @@ impl Explorer {
                     ),
                 )
             })
-    }
-
-    pub(in crate::view) fn column_settings(&self, cx: &Context<Self>) -> Div {
-        let prefs = self.settings.values.file_columns.unwrap_or_default();
-        horizontal()
-            .flex_wrap()
-            .gap(GROUP_GAP)
-            .children(
-                [
-                    (
-                        Column::Modified,
-                        "show-file-modified",
-                        text::SETTINGS_SHOW_MODIFIED,
-                        !prefs.hide_modified,
-                    ),
-                    (
-                        Column::Size,
-                        "show-file-size",
-                        text::SETTINGS_SHOW_SIZE,
-                        !prefs.hide_size,
-                    ),
-                ]
-                .map(|(column, id, label, show)| {
-                    let label = self.locale.text(label);
-                    Switch::new(id)
-                        .label(label)
-                        .checked(show)
-                        .accessibility_label(label)
-                        .on_change(cx.listener(move |view, &show, _, cx| {
-                            view.show_file_column(column, show, cx)
-                        }))
-                }),
-            )
-            .child(
-                Button::new("auto-file-columns")
-                    .small()
-                    .label(self.locale.text(text::COLUMN_AUTO_WIDTH))
-                    .on_click(cx.listener(|view, _, _, cx| view.auto_column_widths(cx))),
-            )
     }
 
     pub(in crate::view) fn name_extra_width_setting(&self, cx: &Context<Self>) -> impl IntoElement {
@@ -536,7 +503,9 @@ struct NameBounds {
 
 pub(super) struct FileName {
     name: SharedString,
-    ordinal: u64,
+    pub(super) ordinal: u64,
+    ink: Hsla,
+    background: Hsla,
     text_width: Pixels,
     max_width: Pixels,
     at_end: bool,
@@ -545,18 +514,20 @@ pub(super) struct FileName {
 
 impl FileName {
     pub(super) fn new(
-        name: SharedString,
-        ordinal: u64,
+        item: &Row,
         max_width: Pixels,
-        at_end: bool,
+        fill: RowFill,
+        p: Palette,
         window: &Window,
     ) -> Self {
         Self {
-            text_width: label_width(window, name.clone(), BODY_SIZE).ceil(),
+            text_width: label_width(window, item.label.clone(), BODY_SIZE).ceil(),
             max_width: max_width.max(px(0.)),
-            at_end,
-            name,
-            ordinal,
+            at_end: p.name_end,
+            name: item.label.clone(),
+            ordinal: item.ordinal,
+            ink: p.ink,
+            background: fill.background(p),
             bounds: Rc::default(),
         }
     }
@@ -565,13 +536,8 @@ impl FileName {
         self.text_width.min(self.max_width)
     }
 
-    fn contents(
-        &self,
-        width: Pixels,
-        ink: Hsla,
-        fade_background: Option<Hsla>,
-        window: &Window,
-    ) -> Div {
+    fn contents(&self, width: Pixels, fade: bool, window: &Window) -> Div {
+        let fade_background = fade.then_some(self.background);
         let label = horizontal()
             .w(width)
             .h(BODY_LINE * zoom(window))
@@ -587,7 +553,7 @@ impl FileName {
         let available = width - label_width(window, dots.clone(), BODY_SIZE).ceil();
         let marker = div()
             .flex_shrink_0()
-            .text_color(ink.opacity(0.4))
+            .text_color(self.ink.opacity(0.4))
             .child(dots);
         // Only the original dots anchor the reveal, even if the wider preview
         // still needs an ellipsis of its own.
@@ -655,26 +621,21 @@ impl FileName {
         label.child(marker)
     }
 
-    pub(super) fn label(&self, ink: Hsla, fade_background: Option<Hsla>, window: &Window) -> Div {
+    pub(super) fn label(&self, window: &Window, cx: &App) -> Div {
         let bounds = self.bounds.clone();
         div()
             .on_children_prepainted(move |children, _, _| {
                 bounds.label.set(children.first().copied())
             })
             .child(
-                self.contents(self.visible_width(), ink, fade_background, window)
+                self.contents(self.visible_width(), !cx.has_active_drag(), window)
                     .id(("file-name-text", self.ordinal))
                     .aria_label(self.name.clone())
                     .test_support(),
             )
     }
 
-    pub(super) fn expanded(
-        self,
-        cell_width: Pixels,
-        background: Hsla,
-        ink: Hsla,
-    ) -> impl IntoElement {
+    pub(super) fn expanded(self, cell_width: Pixels) -> impl IntoElement {
         canvas(
             move |row, window, cx| {
                 if cx.has_active_drag() {
@@ -695,10 +656,10 @@ impl FileName {
                 let overlay = reveal(window.mouse_position()).then(|| {
                     let width = (mask.right() - label.left()).min(self.text_width + INSET);
                     let mut overlay = self
-                        .contents(width, ink, Some(background), window)
+                        .contents(width, true, window)
                         .id(("expanded-file-name", self.ordinal))
-                        .bg(background)
-                        .text_color(ink)
+                        .bg(self.background)
+                        .text_color(self.ink)
                         .test_support()
                         .into_any_element();
                     overlay.layout_as_root(size(width, label.size.height).into(), window, cx);

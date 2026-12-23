@@ -195,11 +195,7 @@ impl Row {
             {
                 return label.clone();
             }
-            let label = match value.amount() {
-                None => "—".into(),
-                Some(bytes) if value.status.confirmed() => size_label(bytes, locale),
-                Some(bytes) => format!("≈{}", size_label(bytes, locale)).into(),
-            };
+            let label = value.status.label(value.bytes, locale);
             display.measured = Some((value, label.clone()));
             label
         })
@@ -236,6 +232,29 @@ pub(crate) fn size_label(size: u64, locale: Locale) -> SharedString {
 }
 
 pub type Rows = Arc<Vec<Arc<Row>>>;
+
+fn cursor_index(
+    key: &str,
+    cursor: Option<usize>,
+    last: usize,
+    scroll: &UniformListScrollHandle,
+) -> usize {
+    let page = || {
+        let handle = scroll.0.borrow().base_handle.clone();
+        handle
+            .bottom_item()
+            .saturating_sub(handle.top_item())
+            .max(1)
+    };
+    match (key, cursor) {
+        ("end", _) => last,
+        ("up", Some(i)) => i.saturating_sub(1),
+        ("down", Some(i)) => (i + 1).min(last),
+        ("pageup", Some(i)) => i.saturating_sub(page()),
+        ("pagedown", Some(i)) => (i + page()).min(last),
+        _ => 0,
+    }
+}
 
 pub(crate) fn directory_range(rows: &Rows) -> std::ops::Range<usize> {
     if rows.first().is_some_and(|row| row.directory) {
@@ -505,7 +524,7 @@ impl Listing {
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                let Some(view) = this.listings.get_mut(&id) else {
+                let Some(view) = this.tabs.listing_mut(id) else {
                     return;
                 };
                 let Some(filter) = view.source.filter_mut() else {
@@ -567,21 +586,7 @@ impl Listing {
             return true;
         };
         let cursor = self.selection.cursor.and_then(|id| order.position(id));
-        let page = || {
-            let handle = self.scroll.0.borrow().base_handle.clone();
-            handle
-                .bottom_item()
-                .saturating_sub(handle.top_item())
-                .max(1)
-        };
-        let index = match (key, cursor) {
-            ("end", _) => last,
-            ("up", Some(i)) => i.saturating_sub(1),
-            ("down", Some(i)) => (i + 1).min(last),
-            ("pageup", Some(i)) => i.saturating_sub(page()),
-            ("pagedown", Some(i)) => (i + page()).min(last),
-            _ => 0,
-        };
+        let index = cursor_index(key, cursor, last, &self.scroll);
         self.select(order.ordinal(index), extend, false);
         self.scroll
             .scroll_to_item(index, gpui_kit::ScrollStrategy::Nearest);

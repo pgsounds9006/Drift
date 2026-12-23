@@ -3,7 +3,7 @@ use super::*;
 const COPY_SIZE: Pixels = px(24.);
 
 impl Explorer {
-    fn control(id: &'static str, title: &'static str, image: IconName) -> Button {
+    pub(super) fn control(id: &'static str, title: &'static str, image: IconName) -> Button {
         Button::new(id)
             .ghost()
             .icon(image)
@@ -17,7 +17,7 @@ impl Explorer {
         p: Palette,
         cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
-        let menu = self.completion.as_ref().unwrap();
+        let menu = self.address.completion().unwrap();
         let input = self.address.read(cx);
         let x = input
             .range_to_bounds(&input.selected_range())
@@ -34,7 +34,7 @@ impl Explorer {
             .border_color(p.line)
             .shadow_md()
             .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                this.completion = None;
+                this.address.dismiss();
                 cx.notify();
             }))
             .on_mouse_down(MouseButton::Left, |_, window, cx| {
@@ -55,14 +55,15 @@ impl Explorer {
                 "folder-options",
                 count,
                 cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
-                    let Some(menu) = &this.completion else {
+                    let Some(menu) = this.address.completion() else {
                         return vec![];
                     };
                     range
                         .filter_map(|i| {
                             let name = menu.choices.get(i)?.clone();
                             Some(
-                                list_row(p, menu.selected == i, false)
+                                RowFill::resolve(menu.selected == i, false)
+                                    .row(p)
                                     .id(("folder-option", i))
                                     .role(Role::MenuItem)
                                     .aria_label(name.clone())
@@ -98,73 +99,45 @@ impl Explorer {
         .with_priority(base::POPUP_PRIORITY)
     }
 
+    pub(super) fn title_field(
+        id: &'static str,
+        editing: bool,
+        p: Palette,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        input_bar(id, editing, p)
+            .occlude()
+            .capture_any_mouse_down(cx.listener(Self::mouse_history))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .relative()
+            .flex_1()
+    }
+
     fn title_input(&self, p: Palette, window: &Window, cx: &Context<Self>) -> AnyElement {
         let listing = self.active();
         let query = listing
             .field
             .as_ref()
             .filter(|_| self.page.is_none() && listing.is_query_tab());
-        let input = query.map_or(&self.address, |field| &field.input);
-        let editing = input.read(cx).focus_handle(cx).is_focused(window);
-        let id = if query.is_some() {
-            "query-bar"
-        } else {
-            "path-bar"
-        };
-        let bar = input_bar(id, editing, p)
-            .occlude()
-            .capture_any_mouse_down(cx.listener(Self::mouse_history))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .relative()
-            .flex_1();
         if let Some(field) = query {
-            return self.query_bar(bar, field, p, cx).into_any_element();
+            return self.query_bar(field, p, window, cx).into_any_element();
         }
+        let editing = self
+            .address
+            .input()
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window);
+        let bar = Self::title_field("path-bar", editing, p, cx);
 
         // Keep the canonical URI in the editor. A changing scan or a new
         // measurement must never replace a draft while the user is typing.
         if !editing
             && self.page.is_none()
             && let Some(a) = listing.analysis()
-            && let Some(session) = self.session.active_tab().and_then(|tab| tab.analysis())
+            && let Some(session) = self.tabs.active_tab().and_then(|tab| tab.analysis())
         {
-            let title = self.analysis_title(session);
-            let status = a.address_status(self.locale);
-            return bar
-                .group("path-actions")
-                .items_center()
-                .child(
-                    horizontal()
-                        .id("path")
-                        .aria_label(format!("{title} · {status}"))
-                        .flex_1()
-                        .min_w_0()
-                        .h_full()
-                        .gap(GROUP_GAP)
-                        .cursor_text()
-                        .child(div().min_w_0().truncate().child(title))
-                        .child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .text_color(p.dim)
-                                .secondary_text()
-                                .child(status),
-                        )
-                        .on_click(cx.listener(|this, _, window, cx| this.edit_address(window, cx)))
-                        .test_support(),
-                )
-                .child(
-                    div()
-                        .size(COPY_SIZE)
-                        .when(!matches!(self.notice, Some(Notice::Copied)), |el| {
-                            el.invisible()
-                                .group_hover("path-actions", |el| el.visible())
-                        })
-                        .child(self.copy_control(cx)),
-                )
-                .test_support()
-                .into_any_element();
+            return self.analysis_address(a, session, bar, p, window, cx);
         }
 
         let address = div()
@@ -177,20 +150,16 @@ impl Explorer {
             .overflow_hidden()
             .on_mouse_move(cx.listener(Self::address_move))
             .on_hover(cx.listener(|this, over: &bool, _, cx| {
-                if !over && this.address_hover.take().is_some() {
+                if !over && this.address.leave() {
                     cx.notify();
                 }
             }))
             .capture_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, window, cx| {
-                let input = this.address.read(cx);
-                this.address_pressed = event.button == MouseButton::Left
-                    && !event.modifiers.shift
-                    && !input.focus_handle(cx).is_focused(window)
-                    && input.selected_range().is_empty();
+                this.address.press(event, window, cx);
             }))
             .on_click(cx.listener(Self::address_click))
-            .when_some(self.address_hover.clone(), |el, range| {
-                let input = self.address.clone();
+            .when_some(self.address.hover(), |el, range| {
+                let input = self.address.input().clone();
                 el.child(
                     canvas(
                         |_, _, _| (),
@@ -207,41 +176,39 @@ impl Explorer {
                     .size_full(),
                 )
             })
-            .child(bar_input(&self.address).id("path").aria_label(
+            .child(bar_input(self.address.input()).id("path").aria_label(
                 if self.internal_address().is_some() {
                     self.locale.text(text::ADDRESS_LABEL)
                 } else {
                     self.locale.text(text::PATH_LABEL)
                 },
             ))
-            .when_some(
-                self.address_hover.clone().filter(|_| !editing),
-                |el, range| {
-                    let input = self.address.clone();
-                    el.child(
-                        canvas(
-                            move |_, window, cx| {
-                                input.read(cx).range_to_bounds(&range).map(|bounds| {
-                                    window.insert_hitbox(bounds, HitboxBehavior::Normal)
-                                })
-                            },
-                            |_, region, window, _| {
-                                if let Some(hitbox) = region {
-                                    window.set_cursor_style(CursorStyle::PointingHand, &hitbox)
-                                }
-                            },
-                        )
-                        .absolute()
-                        .size_full(),
+            .when_some(self.address.hover().filter(|_| !editing), |el, range| {
+                let input = self.address.input().clone();
+                el.child(
+                    canvas(
+                        move |_, window, cx| {
+                            input
+                                .read(cx)
+                                .range_to_bounds(&range)
+                                .map(|bounds| window.insert_hitbox(bounds, HitboxBehavior::Normal))
+                        },
+                        |_, region, window, _| {
+                            if let Some(hitbox) = region {
+                                window.set_cursor_style(CursorStyle::PointingHand, &hitbox)
+                            }
+                        },
                     )
-                },
-            );
+                    .absolute()
+                    .size_full(),
+                )
+            });
         bar.group("path-actions")
             .child(address)
             // Keep the input width and scroll offset stable across hover and edit.
             .child(div().w(COPY_SIZE).flex_shrink_0())
             .when(!editing, |bar| {
-                bar.child(self.path_copy(design::INPUT_PADDING.pixels(&p.design), cx))
+                bar.child(self.path_copy(p.design.input_padding, cx))
             })
             .test_support()
             .into_any_element()
@@ -281,36 +248,14 @@ impl Explorer {
             .when(
                 self.settings.values.show_navigation_buttons && self.page.is_none(),
                 |bar| {
-                    let tab = self.session.active_tab().unwrap();
-                    let nav = tab.navigation();
-                    let mut group = horizontal()
+                    let group = horizontal()
                         .flex_shrink_0()
                         .occlude()
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
-                    for (id, action, icon, enabled) in [
-                        (
-                            "history-back",
-                            Control::Back,
-                            IconName::ArrowLeft,
-                            nav.is_some_and(|n| n.cursor > 0),
-                        ),
-                        (
-                            "history-forward",
-                            Control::Forward,
-                            IconName::ArrowRight,
-                            nav.is_some_and(|n| n.cursor as usize + 1 < n.history.len()),
-                        ),
-                    ] {
-                        group = group.child(keys::toolbar_button(
-                            id,
-                            action,
-                            icon,
-                            self,
-                            None,
-                            (!enabled).then_some(""),
-                            cx,
-                        ));
-                    }
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .children(
+                            [keys::Tool::Back, keys::Tool::Forward]
+                                .map(|tool| self.toolbar_button(tool, None, cx)),
+                        );
                     bar.child(group)
                 },
             )
@@ -361,8 +306,8 @@ impl Explorer {
             .child(controls)
     }
 
-    fn copy_control(&self, cx: &Context<Self>) -> Button {
-        let copied = matches!(self.notice, Some(Notice::Copied));
+    pub(super) fn copy_control(&self, cx: &Context<Self>) -> Button {
+        let copied = matches!(self.feedback.notice(), Some(Notice::Copied));
         Self::control(
             "copy",
             if self.internal_address().is_some() {
@@ -391,10 +336,25 @@ impl Explorer {
         }))
     }
 
+    pub(super) fn copy_slot(&self, cx: &Context<Self>) -> Stateful<Div> {
+        let copied = matches!(self.feedback.notice(), Some(Notice::Copied));
+        div()
+            .size(COPY_SIZE)
+            .flex_shrink_0()
+            .when(!copied, |el| {
+                el.invisible()
+                    .group_hover("path-actions", |el| el.visible())
+            })
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .id("copy-slot")
+            .cursor_default()
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .child(self.copy_control(cx))
+    }
+
     fn path_copy(&self, padding: Pixels, cx: &Context<Self>) -> impl IntoElement + use<> {
-        let input = self.address.clone();
-        let copied = matches!(self.notice, Some(Notice::Copied));
-        let button = self.copy_control(cx);
+        let input = self.address.input().clone();
+        let button = self.copy_slot(cx);
         // Lay out after the input so a location change or resize uses the
         // current frame's glyph positions, including horizontal scrolling.
         canvas(
@@ -409,19 +369,7 @@ impl Explorer {
                     .w(right - bounds.left())
                     .h(bounds.size.height)
                     .justify_end()
-                    .child(
-                        div()
-                            .size(COPY_SIZE)
-                            .when(!copied, |el| {
-                                el.invisible()
-                                    .group_hover("path-actions", |el| el.visible())
-                            })
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .id("copy-slot")
-                            .cursor_default()
-                            .on_click(|_, _, cx| cx.stop_propagation())
-                            .child(button),
-                    )
+                    .child(button)
                     .into_any_element();
                 overlay.layout_as_root(bounds.size.into(), window, cx);
                 overlay.prepaint_at(bounds.origin, window, cx);

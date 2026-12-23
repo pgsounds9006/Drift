@@ -36,15 +36,13 @@ const POLICIES: &str = r"Software\Microsoft\Windows\CurrentVersion\Policies";
 const EXPLORER: &str = r"Software\Microsoft\Windows\CurrentVersion\Policies\Explorer";
 
 pub(super) fn local(path: &Path) -> bool {
-    let Some(Component::Prefix(prefix)) = path.components().next() else {
-        return false;
-    };
-    let (Prefix::Disk(drive) | Prefix::VerbatimDisk(drive)) = prefix.kind() else {
-        return false;
-    };
-    let root = windows::core::HSTRING::from(format!("{}:\\", char::from(drive)));
+    path.is_absolute() && letter(path).is_some_and(fixed)
+}
+
+fn fixed(drive: u8) -> bool {
+    let root = [drive as u16, b':' as u16, b'\\' as u16, 0];
     // SAFETY: the root stays terminated and live for the duration of this call.
-    path.is_absolute() && unsafe { GetDriveTypeW(&root) } == DRIVE_FIXED
+    unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) == DRIVE_FIXED }
 }
 
 // Read both policy scopes without relying on the shell's process cache. A
@@ -94,17 +92,62 @@ struct DriveWatch {
 // A drive can be a disconnected mapping even before its type is known.
 // Isolate each letter without querying the volume. UNC servers and shares
 // share a bounded pool, including verbatim paths and bare server names.
-pub(crate) fn directory_slots(path: &Path) -> &'static Semaphore {
-    const LIMIT: usize = crate::filesystem::DIRECTORY_LIMIT;
-    static DRIVES: [Semaphore; 26] = [const { Semaphore::new(LIMIT) }; 26];
-    static OTHER: Semaphore = Semaphore::new(LIMIT);
+fn letter(path: &Path) -> Option<u8> {
     if let Some(Component::Prefix(prefix)) = path.components().next()
         && let Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) = prefix.kind()
         && letter.is_ascii_alphabetic()
     {
-        &DRIVES[(letter.to_ascii_uppercase() - b'A') as usize]
+        Some(letter.to_ascii_uppercase())
     } else {
-        &OTHER
+        None
+    }
+}
+
+fn drive_index(letter: Option<u8>) -> usize {
+    letter.map_or(26, |letter| (letter - b'A') as usize)
+}
+
+pub(crate) fn directory_slots(path: &Path) -> &'static Semaphore {
+    const LIMIT: usize = crate::filesystem::DIRECTORY_LIMIT;
+    static DRIVES: [Semaphore; 27] = [const { Semaphore::new(LIMIT) }; 27];
+    &DRIVES[drive_index(letter(path))]
+}
+
+// Classifying a mapped drive can itself block. Never probe from the UI or
+// occupy the fixed-drive analysis slot while the type is still unknown.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AnalysisDrive(Option<u8>);
+
+pub(crate) struct AnalysisLimits {
+    pub slot: Semaphore,
+    pub readers: usize,
+}
+
+impl AnalysisDrive {
+    pub(crate) fn of(path: Option<&Path>) -> Self {
+        Self(path.and_then(letter))
+    }
+
+    pub(crate) fn slot(self) -> &'static Semaphore {
+        static DRIVES: [Semaphore; 27] = [const { Semaphore::new(1) }; 27];
+        &DRIVES[drive_index(self.0)]
+    }
+
+    // Worker only. The same classification controls admission and fan-out.
+    pub(crate) fn limits(self) -> &'static AnalysisLimits {
+        static FIXED: AnalysisLimits = AnalysisLimits {
+            slot: Semaphore::new(1),
+            readers: 6,
+        };
+        static OTHER: AnalysisLimits = AnalysisLimits {
+            slot: Semaphore::new(1),
+            readers: 2,
+        };
+        if self.0.is_some_and(fixed) {
+            &FIXED
+        } else {
+            &OTHER
+        }
     }
 }
 

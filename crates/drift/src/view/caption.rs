@@ -5,7 +5,41 @@ pub(crate) enum Caption {
     TreeRoot,
 }
 
-pub(super) fn path_hint(parent: &Path) -> Div {
+enum Detail<'a> {
+    Text(&'a str),
+    Path(std::path::PathBuf),
+    Drive {
+        label: &'a str,
+        space: Option<crate::places::DriveSpace>,
+        locale: Locale,
+    },
+}
+
+pub(super) fn file(
+    name: &columns::FileName,
+    path: Option<&Path>,
+    p: Palette,
+    window: &Window,
+    cx: &App,
+) -> Div {
+    let label = name.label(window, cx);
+    let Some(path) = path else {
+        return label;
+    };
+    let hint = crate::platform::parent(path)
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .map(|parent| {
+            let path: SharedString = parent.to_string_lossy().into_owned().into();
+            path_hint(&parent)
+                .min_w_0()
+                .id(("entry-location", name.ordinal))
+                .aria_label(path.clone())
+                .tooltip(move |w, cx| Tooltip::new(path.clone()).build(w, cx))
+        });
+    stack(label, hint, p)
+}
+
+fn path_hint(parent: &Path) -> Div {
     // Let text layout elide the middle while retaining the drive or share.
     let (root, tail) = crate::platform::split_root(parent);
     horizontal()
@@ -59,28 +93,19 @@ impl Caption {
         }
 
         if matches!(self, Self::TreeRoot) && view.settings.values.hide_tree_paths {
-            return self.lines(name, None, None, p);
+            return self.lines(name, None, p);
         }
         if matches!(self, Self::TreeRoot)
             && let Some(host) = crate::platform::named_server(path)
         {
-            let hint = view
-                .tree
-                .server_hint(host)
-                .map(|ips| (ips.to_owned(), div().truncate().child(ips.to_owned())));
-            return self.lines(name, hint, None, p);
+            let hint = view.tree.server_hint(host).map(Detail::Text);
+            return self.lines(name, hint, p);
         }
-        let hint = crate::platform::parent(path).map(|parent| {
-            let content = path_hint(&parent);
-            (parent.to_string_lossy().into_owned(), content)
-        });
-        self.lines(name, hint, None, p)
+        self.lines(name, crate::platform::parent(path).map(Detail::Path), p)
     }
 
-    pub(super) fn search(self, title: String, has_query: bool, locale: Locale, p: Palette) -> Div {
-        let label = locale.text(text::SEARCH_GLOBAL);
-        let hint = has_query.then(|| (label.to_owned(), div().truncate().child(label)));
-        self.lines(title, hint, None, p)
+    pub(super) fn named(self, title: String, subtitle: Option<&'static str>, p: Palette) -> Div {
+        self.lines(title, subtitle.map(Detail::Text), p)
     }
 
     pub(super) fn drive(
@@ -91,29 +116,55 @@ impl Caption {
         locale: Locale,
         p: Palette,
     ) -> Div {
-        let hint = design::VOLUME_LABEL
-            .enabled(&p.design)
-            .then(|| (label.to_owned(), div().truncate().child(label.to_owned())));
-        let space = space
-            .filter(|_| matches!(self, Self::TreeRoot) && design::DRIVE_SPACE.enabled(&p.design))
-            .map(|space| capacity::render(space, locale, p));
         let name = match self {
             Self::TreeRoot => name.trim_end_matches(['\\', '/']).to_owned(),
             Self::Tab(_) => name,
         };
-        self.lines(name, hint, space, p)
+        self.lines(
+            name,
+            Some(Detail::Drive {
+                label,
+                space,
+                locale,
+            }),
+            p,
+        )
     }
 
-    fn lines(
-        self,
-        name: String,
-        hint: Option<(String, Div)>,
-        space: Option<AnyElement>,
-        p: Palette,
-    ) -> Div {
+    fn lines(self, name: String, detail: Option<Detail<'_>>, p: Palette) -> Div {
         let (title_id, hint_id): (ElementId, ElementId) = match self {
             Self::Tab(id) => (("tab-title", id).into(), ("tab-parent", id).into()),
             Self::TreeRoot => ("place-title".into(), "place-parent".into()),
+        };
+        let text = |label: &str| {
+            let label = SharedString::from(label.to_owned());
+            div()
+                .truncate()
+                .id(hint_id.clone())
+                .aria_label(label.clone())
+                .child(label)
+        };
+        let (hint, space) = match detail {
+            None => (None, None),
+            Some(Detail::Text(label)) => (Some(text(label)), None),
+            Some(Detail::Path(parent)) => (
+                Some(
+                    path_hint(&parent)
+                        .id(hint_id)
+                        .aria_label(parent.to_string_lossy().into_owned()),
+                ),
+                None,
+            ),
+            Some(Detail::Drive {
+                label,
+                space,
+                locale,
+            }) => (
+                p.design.volume_label.then(|| text(label)),
+                space
+                    .filter(|_| matches!(self, Self::TreeRoot) && p.design.drive_space)
+                    .map(|space| capacity::render(space, locale, p)),
+            ),
         };
         let title = name_label(p.name_end)
             .id(title_id)
@@ -134,12 +185,11 @@ impl Caption {
                 .into_any_element(),
             None => title.w_full().into_any_element(),
         };
-        let hint = hint.map(|(label, line)| line.id(hint_id).aria_label(label));
         stack(first, hint, p)
     }
 }
 
-pub(super) fn stack(first: impl IntoElement, hint: Option<Stateful<Div>>, p: Palette) -> Div {
+fn stack(first: impl IntoElement, hint: Option<Stateful<Div>>, p: Palette) -> Div {
     div()
         .flex()
         .flex_col()
@@ -152,7 +202,7 @@ pub(super) fn stack(first: impl IntoElement, hint: Option<Stateful<Div>>, p: Pal
                 line.w_full()
                     .caption_hint(&p.design)
                     .font_weight(FontWeight::NORMAL)
-                    .text_color(p.dim.opacity(design::HINT_OPACITY.fraction(&p.design)))
+                    .text_color(p.dim.opacity(p.design.hint_opacity))
                     .test_support(),
             )
         })

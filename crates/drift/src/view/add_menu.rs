@@ -64,15 +64,7 @@ impl Explorer {
                             cx.notify();
                         }
                     }))
-                    .child(keys::toolbar_button(
-                        "new",
-                        Control::NewTab,
-                        IconName::Plus,
-                        self,
-                        show_keys.then_some(p),
-                        None,
-                        cx,
-                    )),
+                    .child(self.toolbar_button(keys::Tool::NewTab, show_keys.then_some(p), cx)),
             )
     }
 

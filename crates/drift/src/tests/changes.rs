@@ -24,7 +24,7 @@ fn apply(app: &Fixture, cx: &mut TestAppContext, events: Vec<Change>) {
 
 #[gpui_kit::test]
 fn created_folder_stays_editable_when_its_watch_event_arrives_late(cx: &mut TestAppContext) {
-    for replaced in [false, true] {
+    for (replaced, clear_selection) in [(false, false), (true, false), (true, true)] {
         let app = open(cx, &[LOCAL]);
         scan(&app, vec![]);
         cx.run_until_parked();
@@ -53,9 +53,16 @@ fn created_folder_stays_editable_when_its_watch_event_arrives_late(cx: &mut Test
         assert!(app.requests.is_empty(), "no enumeration before editing");
         cx.update_window(app.window.into(), |_, w, cx| {
             w.render_frame(cx);
-            let edit = app.view.read(cx).rename.as_ref().unwrap();
+            let edit = app.view.read(cx).rename.edit().unwrap();
             assert_eq!(edit.input.read(cx).selected_range(), 0..name.len());
             w.input("보고", cx);
+            if clear_selection {
+                // The editor still owns the original row when the selection changes
+                // before a watcher delivers its replacement.
+                app.view
+                    .update(cx, |view, _| view.tabs.active_mut().clear_selection());
+                assert!(app.view.read(cx).rename.edit().is_some());
+            }
         })
         .unwrap();
         folder.ordinal = 0;
@@ -66,7 +73,9 @@ fn created_folder_stays_editable_when_its_watch_event_arrives_late(cx: &mut Test
         if replaced {
             cx.update(|cx| {
                 let view = app.view.read(cx);
-                assert!(view.rename.is_none() && view.active().selection.ordinals.is_empty());
+                assert!(
+                    view.rename.edit().is_none() && view.active().selection.ordinals.is_empty()
+                );
                 assert!(app.transfers.is_empty());
             });
             continue;
@@ -74,7 +83,7 @@ fn created_folder_stays_editable_when_its_watch_event_arrives_late(cx: &mut Test
         cx.update_window(app.window.into(), |_, w, cx| {
             w.render_frame(cx);
             assert!(
-                app.view.read(cx).rename.is_some(),
+                app.view.read(cx).rename.edit().is_some(),
                 "late notification dismissed the editor"
             );
             w.input("서", cx);
@@ -105,7 +114,7 @@ fn f2_rename_keeps_the_extension_and_follows_the_new_row(cx: &mut TestAppContext
         w.click(("entry-name", 1_u64), cx);
         w.press("f2", cx);
         w.render_frame(cx);
-        let edit = app.view.read(cx).rename.as_ref().unwrap();
+        let edit = app.view.read(cx).rename.edit().unwrap();
         assert_eq!(edit.input.read(cx).selected_range(), 0.."한글.초안".len());
         w.input("새이름", cx);
         w.press("enter", cx);
@@ -160,20 +169,20 @@ fn rename_ignores_multiple_targets_and_respects_escape_and_extension_cancel(
         w.render_frame(cx);
         w.press("ctrl-a", cx);
         w.press("f2", cx);
-        assert!(app.view.read(cx).rename.is_none());
+        assert!(app.view.read(cx).rename.edit().is_none());
         w.click(("entry-name", 1_u64), cx);
         w.press("f2", cx);
         w.render_frame(cx);
         w.press("delete", cx);
         w.press("escape", cx);
-        assert!(app.view.read(cx).rename.is_none());
+        assert!(app.view.read(cx).rename.edit().is_none());
         assert!(app.transfers.is_empty());
         w.press("f2", cx);
         w.render_frame(cx);
         w.press("ctrl-a", cx);
         w.input("unsafe/name", cx);
         w.press("enter", cx);
-        assert!(app.view.read(cx).rename.is_some());
+        assert!(app.view.read(cx).rename.edit().is_some());
         w.press("ctrl-a", cx);
         w.input("b.md", cx);
         w.press("enter", cx);
@@ -218,7 +227,7 @@ fn rename_from_context_menu_and_tree_selects_a_whole_folder_name(cx: &mut TestAp
             cx,
         );
         w.render_frame(cx);
-        let edit = app.view.read(cx).rename.as_ref().unwrap();
+        let edit = app.view.read(cx).rename.edit().unwrap();
         assert_eq!(edit.input.read(cx).selected_range(), 0.."설계.v1".len());
         w.press("escape", cx);
         w.click("toggle-1", cx);
@@ -243,8 +252,11 @@ fn rename_from_context_menu_and_tree_selects_a_whole_folder_name(cx: &mut TestAp
         w.render_frame(cx);
         w.press("f2", cx);
         w.render_frame(cx);
-        let edit = app.view.read(cx).rename.as_ref().unwrap();
-        assert_eq!(edit.tree_item.as_ref(), Some(&id));
+        let edit = app.view.read(cx).rename.edit().unwrap();
+        assert_eq!(
+            app.view.read(cx).rename.tree_input(&child, &id),
+            Some(&edit.input)
+        );
         assert_eq!(edit.input.read(cx).selected_range(), 0.."설계.v1".len());
         w.input("설계.v2", cx);
         w.press("enter", cx);
@@ -323,7 +335,7 @@ fn a_new_row_can_move_under_a_held_pointer_without_taking_the_click(cx: &mut Tes
         assert_eq!(view.active().rows[0].label.as_ref(), "[공지] 한글.txt");
         assert_eq!(view.active().selection.single(), Some(7));
         assert_eq!(
-            view.session
+            view.tabs
                 .active_tab()
                 .unwrap()
                 .snapshot()

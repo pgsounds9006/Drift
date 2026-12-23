@@ -43,6 +43,20 @@ fn starts_with(label: &str, prefix: &str) -> bool {
 }
 
 impl TypeAhead {
+    pub(crate) fn interrupt(&mut self, stroke: &gpui_kit::Keystroke) {
+        let modifiers = stroke.modifiers;
+        if modifiers.control
+            || modifiers.alt
+            || modifiers.platform
+            || matches!(
+                stroke.key.as_str(),
+                "escape" | "enter" | "up" | "down" | "left" | "right" | "tab"
+            )
+        {
+            *self = Default::default();
+        }
+    }
+
     pub(crate) fn is_composing(&self) -> bool {
         !self.marked.is_empty()
     }
@@ -154,9 +168,9 @@ impl Explorer {
 
     fn find_name(&mut self, text: &str, composing: bool, window: &Window, cx: &mut Context<Self>) {
         if self.menu_session.is_some()
-            || self.area.is_some()
+            || self.gesture.selecting()
             || self.pointer.is_some()
-            || self.pressed.is_some()
+            || self.gesture.pressed()
             || cx.has_active_drag()
         {
             return;
@@ -175,7 +189,7 @@ impl Explorer {
             self.tree.select(index, cx);
         } else if self.focus.is_focused(window) {
             self.type_ahead.begin(now, None);
-            let listing = self.listings.get_mut(&self.session.active_tab_id).unwrap();
+            let listing = self.tabs.active_mut();
             // An incoming batch can shift the last match. Keep the fast path
             // when the same entry still occupies the cached position.
             if let Some(index) = self.type_ahead.last_match

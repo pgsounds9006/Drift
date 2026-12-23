@@ -22,57 +22,59 @@ pub(super) fn visit_time(locale: Locale, started_at: i64) -> String {
 
 const DOWNLOAD: &str = "https://www.voidtools.com/downloads/";
 
-pub(super) fn tip(
-    locale: Locale,
-    state: SearchAvailability,
-    hint: &'static str,
-    shortcut: String,
-) -> Tooltip {
-    Tooltip::element(move |_, cx| {
-        let dim = cx.theme().muted_foreground;
-        div()
-            .id("search-hint")
-            .occlude()
-            .aria_label(hint)
-            .flex()
-            .flex_col()
-            .w(px(246.))
-            .py(PANE_INSET)
-            .gap(INSET)
-            .secondary_text()
-            .child(
-                horizontal()
-                    .justify_between()
-                    .gap(GROUP_GAP)
-                    .child(
-                        div()
-                            .min_w_0()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(locale.text(text::SEARCH_GLOBAL)),
-                    )
-                    .child(div().text_color(dim).child(shortcut.clone())),
-            )
-            .child(div().text_color(dim).child(hint))
-            .when(state == SearchAvailability::NotDetected, |el| {
-                el.child(
-                    horizontal()
-                        .id("everything-download")
-                        .role(Role::Link)
-                        .aria_label(locale.text(text::SEARCH_DOWNLOAD))
-                        .cursor_pointer()
-                        .hover(|style| style.underline())
-                        .on_click(|_, _, cx| cx.open_url(DOWNLOAD))
-                        .gap(INSET)
-                        .child(div().min_w_0().child(locale.text(text::SEARCH_DOWNLOAD)))
-                        .child("↗")
-                        .test_support(),
-                )
-            })
-            .test_support()
-    })
-}
-
 impl Explorer {
+    pub(super) fn search_tip(&self) -> Option<impl Fn() -> Tooltip + use<>> {
+        let hint = self.search_hint()?;
+        let locale = self.locale;
+        let download = self.search_availability == SearchAvailability::NotDetected;
+        let shortcut = self.settings.keyboard.chord(Control::Search);
+        Some(move || {
+            let shortcut = shortcut.clone();
+            Tooltip::element(move |_, cx| {
+                let dim = cx.theme().muted_foreground;
+                div()
+                    .id("search-hint")
+                    .occlude()
+                    .aria_label(hint)
+                    .flex()
+                    .flex_col()
+                    .w(px(246.))
+                    .py(PANE_INSET)
+                    .gap(INSET)
+                    .secondary_text()
+                    .child(
+                        horizontal()
+                            .justify_between()
+                            .gap(GROUP_GAP)
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(locale.text(text::SEARCH_GLOBAL)),
+                            )
+                            .child(div().text_color(dim).child(shortcut.clone())),
+                    )
+                    .child(div().text_color(dim).child(hint))
+                    .when(download, |el| {
+                        el.child(
+                            horizontal()
+                                .id("everything-download")
+                                .role(Role::Link)
+                                .aria_label(locale.text(text::SEARCH_DOWNLOAD))
+                                .cursor_pointer()
+                                .hover(|style| style.underline())
+                                .on_click(|_, _, cx| cx.open_url(DOWNLOAD))
+                                .gap(INSET)
+                                .child(div().min_w_0().child(locale.text(text::SEARCH_DOWNLOAD)))
+                                .child("↗")
+                                .test_support(),
+                        )
+                    })
+                    .test_support()
+            })
+        })
+    }
+
     pub(super) fn search_hint(&self) -> Option<&'static str> {
         match self.search_availability {
             SearchAvailability::Ready => None,
@@ -90,45 +92,43 @@ impl Explorer {
         p: Palette,
         cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
-        let locale = self.locale;
         let slot = div()
             .id(("search-trigger", self.search_availability as usize))
             .occlude()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
-        let hint = self.search_hint();
-        let button = keys::toolbar_button(
-            "new-search",
-            Control::Search,
-            IconName::Search,
-            self,
-            show_keys.then_some(p),
-            hint,
-            cx,
-        );
-        let Some(hint) = hint else {
+        let button = self.toolbar_button(keys::Tool::Search, show_keys.then_some(p), cx);
+        let Some(tip) = self.search_tip() else {
             return slot.child(button);
         };
-        let state = self.search_availability;
-        let shortcut = self.settings.keyboard.chord(Control::Search);
         // Explain a disabled search immediately. Keep the normal hover grace
         // period so the pointer can travel from the button to the download link.
-        slot.when(!matches!(self.notice, Some(Notice::SearchHint)), |el| {
-            el.tooltip_show_delay(Duration::ZERO)
-                .hoverable_tooltip(move |window, cx| {
-                    tip(locale, state, hint, shortcut.clone()).build(window, cx)
-                })
-        })
+        slot.when(
+            !matches!(self.feedback.notice(), Some(Notice::SearchHint)),
+            |el| {
+                el.tooltip_show_delay(Duration::ZERO)
+                    .hoverable_tooltip(move |window, cx| tip().build(window, cx))
+            },
+        )
         .child(button)
     }
 
     pub(super) fn query_bar(
         &self,
-        bar: Stateful<Div>,
         field: &QueryField,
         p: Palette,
+        window: &Window,
         cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
         let global = self.active().is_query_tab();
+        let editing = field.input.read(cx).focus_handle(cx).is_focused(window);
+        let bar = if global {
+            Self::title_field("query-bar", editing, p, cx)
+        } else {
+            input_bar("query-bar", editing, p)
+                .flex_shrink_0()
+                .my(INSET)
+                .mr(PANE_INSET)
+        };
         let label = if self.is_recent() {
             self.locale.text(text::HISTORY_FILTER)
         } else if global {
@@ -150,9 +150,9 @@ impl Explorer {
                 bar.child(
                     div()
                         .id("history-clear-slot")
-                        .when(self.recent.confirm_clear, |slot| {
+                        .when(self.recent.confirming_clear(), |slot| {
                             slot.on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                                this.recent.confirm_clear = false;
+                                this.recent.cancel_clear();
                                 cx.notify();
                             }))
                         })
@@ -161,13 +161,13 @@ impl Explorer {
                                 .ghost()
                                 .xsmall()
                                 .icon(gpui_kit::assets::IconName::ListX)
-                                .accessibility_label(if self.recent.confirm_clear {
+                                .accessibility_label(if self.recent.confirming_clear() {
                                     self.locale.text(text::HISTORY_CONFIRM)
                                 } else {
                                     title
                                 })
                                 .tooltip(title)
-                                .when(self.recent.confirm_clear, |button| {
+                                .when(self.recent.confirming_clear(), |button| {
                                     button.label(self.locale.text(text::HISTORY_CONFIRM))
                                 })
                                 .on_click(cx.listener(|this, _, _, cx| this.clear_recents(cx))),
@@ -195,7 +195,7 @@ impl Explorer {
     pub(super) fn results(&self, search: &Search, p: Palette, cx: &Context<Self>) -> Div {
         use gpui_kit::assets::IconName;
         let body = div().relative().flex_1().min_h_0().overflow_hidden();
-        let session = self.session.active_tab().unwrap().search().unwrap();
+        let session = self.tabs.active_tab().unwrap().search().unwrap();
         let error = session.error();
         let message = match error {
             _ if self.host.search.is_none() => self.locale.text(text::SEARCH_DISABLED),

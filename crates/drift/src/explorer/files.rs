@@ -1,0 +1,278 @@
+//! Window-scoped file operations. A worker consumes the request. Keep just
+//! enough evidence to interpret its receipt without reading the new selection.
+mod history;
+use super::clipboard::Clipboard;
+use crate::{
+    feedback::{Notice, action_message},
+    filesystem::{Transfer, TransferReply},
+    localization::{Message, text},
+    platform,
+};
+use drift_core::v1::{
+    ActionError, ActionResult, FolderCreation, ItemTarget, RenameItem, TransferResult, TrashItems,
+    delete_items::Mode, drop_items::Effect, transfer_result::Receipt,
+};
+pub(super) use history::Direction;
+use history::FileHistory;
+use std::{collections::HashSet, path::Path};
+
+#[derive(Default)]
+pub(super) struct FileOperations {
+    pub(super) clipboard: Clipboard,
+    history: FileHistory,
+    in_flight: usize,
+    deleting: bool,
+}
+
+pub(super) struct Pending {
+    change: Change,
+    replay: Option<Direction>,
+    destinations: HashSet<Vec<u8>>,
+    sources: HashSet<Vec<u8>>,
+}
+
+// The same classification binds undo evidence, feedback and refresh policy.
+enum Change {
+    Copy,
+    Internal(Effect),
+    Return,
+    Rename(RenameItem),
+    Paste,
+    Create,
+    Delete(Mode, usize),
+    Restore(TrashItems),
+    Purge,
+}
+
+impl From<&Transfer> for Change {
+    fn from(request: &Transfer) -> Self {
+        match request {
+            Transfer::Delete(batch) => Self::Delete(batch.mode(), batch.items.len()),
+            Transfer::Restore(ids) => Self::Restore(ids.clone()),
+            Transfer::Purge(_) => Self::Purge,
+            Transfer::CreateFolder(_) => Self::Create,
+            Transfer::Rename(edit) => Self::Rename(edit.clone()),
+            Transfer::ReturnItems(_) => Self::Return,
+            Transfer::PasteInto(_) => Self::Paste,
+            Transfer::InternalDrop(drop) => Self::Internal(drop.effect()),
+            Transfer::Drop(_) => Self::Copy,
+        }
+    }
+}
+
+pub(super) struct Completion {
+    pub notice: Notice,
+    pub deletion: Option<bool>,
+    pub renamed: Option<RenameItem>,
+    pub trash_changed: bool,
+    pub refresh: Option<Refresh>,
+}
+
+pub(super) struct Refresh {
+    pub folders: HashSet<Vec<u8>>,
+    pub uncertain: bool,
+    pub search: bool,
+    pub created: Option<FolderCreation>,
+}
+
+impl FileOperations {
+    pub(super) fn transferring(&self) -> bool {
+        self.in_flight > 0
+    }
+
+    pub(super) fn pending(&self) -> bool {
+        self.transferring() || self.clipboard.pending()
+    }
+
+    pub(super) fn deleting(&self) -> bool {
+        self.deleting
+    }
+
+    pub(super) fn replay(&mut self, direction: Direction) -> Result<Transfer, Message> {
+        if self.pending() {
+            return Err(text::FILE_OPERATION_BUSY);
+        }
+        self.history.request(direction)
+    }
+
+    pub(super) fn start(
+        &mut self,
+        request: Transfer,
+        replay: Option<Direction>,
+        submit: &dyn Fn(Transfer) -> Result<TransferReply, ActionError>,
+    ) -> Result<(Pending, TransferReply), ActionError> {
+        let destination = match &request {
+            Transfer::PasteInto(paste) => paste.destination.as_ref(),
+            Transfer::Drop(drop) => drop.destination.as_ref(),
+            Transfer::InternalDrop(drop) => drop.destination.as_ref(),
+            Transfer::CreateFolder(folder) => folder.destination.as_ref(),
+            _ => None,
+        };
+        let mut destinations = HashSet::new();
+        if let Some(path) = destination.and_then(platform::decode) {
+            destinations.insert(platform::path_key(Path::new(&path)));
+        }
+        let sources: &[ItemTarget] = match &request {
+            Transfer::InternalDrop(drop) if drop.effect() == Effect::Move => &drop.items,
+            Transfer::Delete(delete) => &delete.items,
+            Transfer::Rename(rename) => rename.item.as_slice(),
+            _ => &[],
+        };
+        let pending = Pending {
+            change: Change::from(&request),
+            replay,
+            destinations,
+            sources: sources
+                .iter()
+                .filter_map(platform::mutable_path)
+                .filter_map(|path| path.parent().map(platform::path_key))
+                .collect(),
+        };
+        let reply = submit(request)?;
+        self.deleting |= matches!(pending.change, Change::Delete(..));
+        self.in_flight += 1;
+        Ok((pending, reply))
+    }
+
+    pub(super) fn finish(&mut self, pending: Pending, mut reply: TransferResult) -> Completion {
+        let Pending {
+            change,
+            replay,
+            destinations: mut folders,
+            sources,
+        } = pending;
+        self.in_flight -= 1;
+        let result = reply.result.unwrap_or_default();
+        let completed = result == ActionResult::completed();
+        let deletion = matches!(change, Change::Delete(..)).then_some(completed);
+        if deletion.is_some() {
+            self.deleting = false;
+        }
+        let uncertain = matches!(
+            result.failure(),
+            Some(ActionError::Interrupted | ActionError::Partial)
+        );
+        let moving = !reply.source_folders.is_empty() || (uncertain && !sources.is_empty());
+        let notice = match replay {
+            Some(direction) if completed => Notice::Message(direction.done()),
+            _ => change.notice(result, reply.receipt.as_ref(), moving),
+        };
+        let trash_changed = result != ActionResult::cancelled()
+            && (change.recycling().is_some()
+                || matches!(change, Change::Restore(_) | Change::Purge));
+
+        // Even a cancelled batch may have moved some items. Only rejections
+        // known to precede execution can skip the refresh.
+        let refresh = if matches!(
+            result.failure(),
+            Some(
+                ActionError::Conflict
+                    | ActionError::Disabled
+                    | ActionError::InvalidData
+                    | ActionError::InvalidInput
+            )
+        ) {
+            None
+        } else {
+            if uncertain {
+                folders.extend(sources);
+            }
+            for parent in &reply.source_folders {
+                if let Some(path) = platform::decode(parent) {
+                    folders.insert(platform::path_key(Path::new(&path)));
+                }
+            }
+            let created = match (&change, &reply.receipt) {
+                (Change::Create, Some(Receipt::Creation(created)))
+                    if completed && created.valid() =>
+                {
+                    Some(created.clone())
+                }
+                _ => None,
+            };
+            let search = matches!(
+                change,
+                Change::Delete(..) | Change::Return | Change::Rename(_)
+            ) || (moving
+                && matches!(change, Change::Internal(_) | Change::Restore(_)));
+            Some(Refresh {
+                folders,
+                uncertain,
+                search,
+                created,
+            })
+        };
+        self.history.finish(replay, &mut reply, &change);
+        let renamed = match change {
+            Change::Rename(edit) if completed => Some(edit),
+            _ => None,
+        };
+        Completion {
+            notice,
+            deletion,
+            renamed,
+            trash_changed,
+            refresh,
+        }
+    }
+}
+
+impl Change {
+    fn recycling(&self) -> Option<usize> {
+        match self {
+            Self::Delete(mode, count) if *mode != Mode::Permanent => Some(*count),
+            _ => None,
+        }
+    }
+
+    fn notice(&self, result: ActionResult, receipt: Option<&Receipt>, moving: bool) -> Notice {
+        use ActionError as Error;
+        use Change::*;
+        let recycled = match receipt {
+            Some(Receipt::Recycled(items)) => items.ids.len(),
+            _ => 0,
+        };
+        if let Some(error) = result.failure() {
+            return match (error, self) {
+                (Error::TrashUnavailable, _) if self.recycling().is_some() => {
+                    Notice::Error(text::TRASH_REFUSED)
+                }
+                (Error::Partial, _) if self.recycling().is_some() && recycled != 0 => {
+                    Notice::Error(text::TRASH_DELETE_PARTIAL)
+                }
+                (Error::Partial, Restore(_)) => Notice::Error(text::TRASH_RESTORE_PARTIAL),
+                (Error::NotFound, Restore(_) | Purge) => Notice::Error(text::TRASH_NOT_FOUND),
+                (Error::Conflict, Restore(_)) => Notice::Error(text::TRASH_CONFLICT),
+                (Error::Conflict, Return) => Notice::Error(text::FILE_HISTORY_CONFLICT),
+                (Error::Conflict, Rename(_)) => Notice::Message(text::RENAME_CONFLICT),
+                (Error::Conflict, Delete(..)) => Notice::Error(text::DELETE_CONFLICT),
+                (Error::AccessDenied, Rename(_)) => Notice::Message(text::RENAME_DENIED),
+                (Error::Conflict, Internal(_)) => Notice::Error(text::DROP_CONFLICT),
+                (Error::Conflict, _) => Notice::Message(text::PASTE_CLIPBOARD_CHANGED),
+                (Error::Disabled, _) => Notice::Message(text::PASTE_EMPTY),
+                (Error::Partial, _) => Notice::Error(text::TRANSFER_PARTIAL),
+                (Error::Skipped, _) => Notice::Message(text::TRANSFER_SKIPPED),
+                (Error::Interrupted, _) => Notice::Error(text::TRANSFER_INTERRUPTED),
+                _ => Notice::Error(action_message(error)),
+            };
+        }
+        if result == ActionResult::cancelled() {
+            return Notice::Message(match self {
+                Return => text::MOVE_CANCELLED,
+                Purge | Delete(..) | Restore(_) => text::DELETE_CANCELLED,
+                Rename(_) => text::RENAME_CANCELLED,
+                _ if moving => text::MOVE_CANCELLED,
+                _ => text::COPY_CANCELLED,
+            });
+        }
+        Notice::Message(match self {
+            Restore(_) => text::TRASH_RESTORED,
+            Delete(..) if self.recycling() == Some(recycled) => text::TRASH_RECYCLED,
+            Purge | Delete(..) => text::DELETE_DONE,
+            Rename(_) => text::RENAME_DONE,
+            Create => text::FOLDER_CREATED,
+            _ if moving => text::MOVE_DONE,
+            _ => text::COPY_OPERATION_DONE,
+        })
+    }
+}

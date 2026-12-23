@@ -1,5 +1,108 @@
 use super::*;
 
+enum RowHint {
+    None,
+    Shortcut(String),
+    #[cfg(feature = "onboarding")]
+    Pointer {
+        target: Rc<Cell<Option<gpui_kit::Bounds<Pixels>>>>,
+        hovered: Rc<Cell<bool>>,
+    },
+}
+
+// The demonstration measures the same label as a live command but binds no shell action.
+#[cfg(feature = "onboarding")]
+pub(crate) fn removal_demo(
+    locale: Locale,
+    target: Rc<Cell<Option<gpui_kit::Bounds<Pixels>>>>,
+    hovered: Rc<Cell<bool>>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Entity<PopupMenu> {
+    PopupMenu::build(window, cx, |menu, window, cx| {
+        let mut menu = popup(window, cx, menu);
+        for (name, command) in local_actions(MenuKind::Folder, Some(true), false, false) {
+            let hint = if matches!(command, Command::Unpin) {
+                RowHint::Pointer {
+                    target: target.clone(),
+                    hovered: hovered.clone(),
+                }
+            } else {
+                RowHint::None
+            };
+            menu = menu.item(command_row(
+                locale.text(name).into(),
+                true,
+                false,
+                RowIcon::local(command, MenuKind::Folder),
+                None,
+                hint,
+            ));
+        }
+        menu
+    })
+}
+
+fn command_row(
+    label: String,
+    enabled: bool,
+    checked: bool,
+    icon: RowIcon,
+    wrap: Option<Wrap>,
+    hint: RowHint,
+) -> PopupMenuItem {
+    let name = label.clone();
+    PopupMenuItem::element(move |window, _cx| {
+        let height = wrap.map_or(ROW_HEIGHT * zoom(window), |w| w.height);
+        let row = div()
+            .flex()
+            .items_center()
+            .flex_1()
+            .min_w(px(0.))
+            .min_h(height)
+            // Match the kit's submenu icon-to-label gap.
+            .gap_x_1()
+            .cursor(if enabled {
+                CursorStyle::Arrow
+            } else {
+                CursorStyle::OperationNotAllowed
+            })
+            .child(icon.render(enabled))
+            .child(
+                layout::label()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .when_some(wrap, |el, w| el.max_w(w.limit))
+                    .child(name.clone()),
+            );
+        match &hint {
+            RowHint::None => row,
+            RowHint::Shortcut(key) => {
+                row.child(div().secondary_text().opacity(0.65).child(key.clone()))
+            }
+            #[cfg(feature = "onboarding")]
+            RowHint::Pointer { target, hovered } => {
+                use gpui_kit::component::ActiveTheme;
+                let target = target.clone();
+                row.when(hovered.get(), |row| {
+                    row.rounded(_cx.theme().radius)
+                        .bg(_cx.theme().accent)
+                        .text_color(_cx.theme().accent_foreground)
+                })
+                .on_children_prepainted(move |children, _, _| {
+                    target.set(children.last().copied());
+                })
+            }
+        }
+    })
+    // The kit's normal slot accepts single-color SVGs only. Use the row's
+    // own fixed slot for both full-color artwork and themed symbols.
+    .icon(Icon::empty().hidden().invisible())
+    .accessibility_label(label)
+    .checked(checked)
+    .disabled(!enabled)
+}
+
 impl Selection {
     fn row(
         &self,
@@ -11,15 +114,11 @@ impl Selection {
         wrap: Option<Wrap>,
     ) -> PopupMenuItem {
         let selection = self.clone();
-        let shortcut = self.shortcut(command);
-        command_row(label, enabled, checked, icon, wrap, move |row, _| {
-            if let Some(shortcut) = &shortcut {
-                row.child(div().secondary_text().opacity(0.65).child(shortcut.clone()))
-            } else {
-                row
-            }
-        })
-        .on_click(move |_, window, cx| selection.run(command, window, cx))
+        let hint = self
+            .shortcut(command)
+            .map_or(RowHint::None, RowHint::Shortcut);
+        command_row(label, enabled, checked, icon, wrap, hint)
+            .on_click(move |_, window, cx| selection.run(command, window, cx))
     }
 
     fn shortcut(&self, command: Command) -> Option<String> {
@@ -161,7 +260,7 @@ impl Selection {
                                         false,
                                         RowIcon::Empty,
                                         wrap,
-                                        |row, _| row,
+                                        RowHint::None,
                                     ));
                                 }
                                 let Some(page) = page else {
@@ -293,7 +392,7 @@ impl Contents {
                 false,
                 RowIcon::Empty,
                 size.wrap(window, label),
-                |row, _| row,
+                RowHint::None,
             ))
         } else {
             menu

@@ -13,18 +13,27 @@ type Paths = Vec<(PathBuf, bool)>;
 #[derive(Clone, Default)]
 pub(super) struct Pickup(OnceCell<Rc<Batch>>);
 
-// Ordinary tree folders reserve internal drags for pinning.
-#[derive(Clone, Copy, PartialEq)]
-pub(super) enum FileDrops {
-    ExternalOnly,
-    All,
+// A drop site determines both the accepted gesture and the outline to paint.
+#[derive(Clone, Copy)]
+pub(super) enum DropSite<'a> {
+    ListFolder(&'a Path),
+    TreeFolder(&'a Path),
+    Tab(&'a Tab),
+    TrashRow,
 }
 
-impl FileDrops {
-    pub(super) fn for_tab(tab: &Tab) -> Self {
-        match tab.directory_load() {
-            Some(Load::Ready(_) | Load::Dormant(_)) => Self::All,
-            _ => Self::ExternalOnly,
+fn accepts_pickup(tab: &Tab) -> bool {
+    matches!(
+        tab.directory_load(),
+        Some(Load::Ready(_) | Load::Dormant(_))
+    )
+}
+
+impl DropSite<'_> {
+    fn surface(self, p: Palette) -> Div {
+        match self {
+            Self::Tab(_) => tabs::tab_feedback(p),
+            Self::ListFolder(_) | Self::TreeFolder(_) | Self::TrashRow => list_surface(p),
         }
     }
 }
@@ -183,7 +192,7 @@ impl Explorer {
                         }
                         let sources = platform::DropSources::new(&items);
                         let _ = pickup.0.set(Rc::new(Batch {
-                            origin: view.listing_origin(),
+                            origin: view.tabs.origin(),
                             items,
                             sources,
                             hover: hover.clone(),
@@ -217,8 +226,8 @@ impl Explorer {
 
     fn file_tab_at(&self, at: Point<Pixels>) -> Option<(u64, PathBuf)> {
         let (row, _) = self.tab_at(at)?;
-        let tab = self.session.tabs.get(row)?;
-        if tab.id == self.session.active_tab_id || FileDrops::for_tab(tab) != FileDrops::All {
+        let tab = self.tabs.ordered().get(row)?;
+        if tab.id == self.tabs.active_id() || !accepts_pickup(tab) {
             return None;
         }
         Some((tab.id, path(tab.location()?)?))
@@ -235,71 +244,56 @@ impl Explorer {
         let tab = self.file_tab_at(at).filter(|(_, folder)| {
             effect(event.drag(cx).target(folder), event.event.modifiers).is_some()
         });
-        if tab.as_ref().map(|(id, _)| *id) != self.hover_tab.as_ref().map(|(id, _)| *id) {
-            self.hover_tab = tab.map(|target| {
-                let id = target.0;
-                (
-                    id,
-                    cx.spawn_in(window, async move |view, cx| {
-                        cx.background_executor()
-                            .timer(Duration::from_millis(550))
-                            .await;
-                        let _ = view.update_in(cx, |this, w, cx| {
-                            if cx.has_active_drag()
-                                && this.page.is_none()
-                                && accepts_transfer(w.modifiers())
-                                && this.file_tab_at(w.mouse_position()).as_ref() == Some(&target)
-                            {
-                                this.dispatch(Intent::ActivateTab(id), w, cx);
-                            }
-                            this.hover_tab = None;
-                        });
-                    }),
-                )
-            });
-        }
+        self.drag.hover(tab, |target| {
+            cx.spawn_in(window, async move |view, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(550))
+                    .await;
+                let _ = view.update_in(cx, |this, w, cx| {
+                    if cx.has_active_drag()
+                        && this.page.is_none()
+                        && accepts_transfer(w.modifiers())
+                        && this.file_tab_at(w.mouse_position()).as_ref() == Some(&target)
+                    {
+                        this.dispatch(Intent::ActivateTab(target.0), w, cx);
+                    }
+                    this.drag.end_hover();
+                });
+            })
+        });
     }
 
     // The entire row receives drops. Only its existing surface is painted, behind
     // the caption and buttons, even when the pointer is in the gap between rows.
     pub(super) fn file_target<T: InteractiveElement + ParentElement + FluentBuilder>(
         element: T,
-        destination: &Path,
-        drops: FileDrops,
-        surface: fn(Palette) -> Div,
+        site: DropSite<'_>,
         p: Palette,
         cx: &Context<Self>,
     ) -> T {
-        if !destination.is_absolute() || platform::server(destination).is_some() {
-            return element;
-        }
-        let folder = Rc::new(destination.to_owned());
-        let element = Self::external_target(element, folder.clone(), cx);
-        Self::entry_target(
-            element,
-            (drops == FileDrops::All).then_some(Destination::Folder(folder)),
-            surface,
-            p,
-            cx,
-        )
-    }
-
-    pub(super) fn trash_target(
-        row: Div,
-        surface: fn(Palette) -> Div,
-        p: Palette,
-        cx: &Context<Self>,
-    ) -> Div {
-        Self::entry_target(row, Some(Destination::Trash), surface, p, cx)
-    }
-
-    fn entry_target<T: InteractiveElement + ParentElement + FluentBuilder>(
-        element: T,
-        destination: Option<Destination>,
-        surface: fn(Palette) -> Div,
-        p: Palette,
-        cx: &Context<Self>,
-    ) -> T {
+        // Internal drags over ordinary tree folders are for pinning.
+        let folder = match site {
+            DropSite::ListFolder(path) => Some((path.to_owned(), true)),
+            DropSite::TreeFolder(path) => Some((path.to_owned(), false)),
+            DropSite::Tab(tab) if tab.is_trash() => None,
+            DropSite::Tab(tab) => {
+                let Some(folder) = tab.location().and_then(path) else {
+                    return element;
+                };
+                Some((folder, accepts_pickup(tab)))
+            }
+            DropSite::TrashRow => None,
+        };
+        let (element, destination) = if let Some((path, internal)) = folder {
+            if !path.is_absolute() || platform::server(&path).is_some() {
+                return element;
+            }
+            let folder = Rc::new(path);
+            let element = Self::external_target(element, folder.clone(), cx);
+            (element, internal.then_some(Destination::Folder(folder)))
+        } else {
+            (element, Some(Destination::Trash))
+        };
         let element = element.when(cx.has_active_drag(), |row| {
             row.child(
                 div()
@@ -318,7 +312,7 @@ impl Explorer {
                             }
                         })
                     })
-                    .child(surface(p).bg(p.states.drop_target)),
+                    .child(site.surface(p).bg(p.states.drop_target)),
             )
         });
         let Some(destination) = destination else {
@@ -362,13 +356,7 @@ impl Explorer {
     }
 
     fn folder_payload(&self) -> Option<Paths> {
-        let path = self
-            .shortcut_drag
-            .as_ref()?
-            .source
-            .as_ref()?
-            .folder
-            .as_ref()?;
+        let path = self.drag.shortcut()?.source.as_ref()?.folder.as_ref()?;
         Some(vec![(crate::platform::decode(path)?.into(), true)])
     }
 
@@ -393,9 +381,7 @@ impl Explorer {
         // Keep the background weaker than the specific destination.
         Self::external_target(element, Rc::new(destination.to_owned()), cx)
             .drag_over::<ExternalPaths>(move |style, _, _, _| {
-                style
-                    .rounded(design::ROW_RADIUS.pixels(&p.design))
-                    .bg(p.states.drop_area)
+                style.rounded(p.design.row_radius).bg(p.states.drop_area)
             })
     }
 

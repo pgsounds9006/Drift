@@ -7,8 +7,8 @@ use std::{
 
 use async_channel::{Receiver, Sender};
 use drift_core::v1::{
-    DirectoryChange, DirectoryChangeBatch, DirectoryPatch, ListDirectory, SnapshotRef,
-    WatchDirectory, event::Action, navigation_session::Load,
+    DirectoryChange, DirectoryChangeBatch, DirectoryPatch, ListDirectory, WatchDirectory,
+    navigation_session::Load,
 };
 use gpui_kit::{App, Context, Task};
 
@@ -112,7 +112,7 @@ impl Explorer {
         let Some(watches) = &self.host.watches else {
             return;
         };
-        let mut live: HashSet<_> = self.session.tabs.iter().filter_map(folder_key).collect();
+        let mut live: HashSet<_> = self.tabs.ordered().iter().filter_map(folder_key).collect();
         live.extend(self.tree.expanded_paths(cx).map(platform::path_key));
         watches
             .streams
@@ -144,31 +144,30 @@ impl Explorer {
             return;
         }
         self.tree.directory_changed(&key, changes, &self.host, cx);
-        let active = self.session.active_tab_id;
-        for tab in &self.session.tabs {
-            if folder_key(tab).as_ref() != Some(&key) {
-                continue;
-            }
-            let pending = &mut self.listings.get_mut(&tab.id).unwrap().pending;
-            // Bound the backlog during a slow initial scan or continuous writes.
-            match changes {
-                Some(delta) if active == tab.id && pending.changes.len() + delta.len() <= 1024 => {
-                    if !pending.dirty {
-                        pending.changes.extend_from_slice(delta);
+        let active = self.tabs.active_id();
+        self.tabs.for_matching(
+            |tab| folder_key(tab).as_ref() == Some(&key),
+            |id, listing| {
+                let pending = &mut listing.pending;
+                // Bound the backlog during a slow initial scan or continuous writes.
+                match changes {
+                    Some(delta) if active == id && pending.changes.len() + delta.len() <= 1024 => {
+                        if !pending.dirty {
+                            pending.changes.extend_from_slice(delta);
+                        }
                     }
+                    _ => pending.invalidate(),
                 }
-                _ => pending.invalidate(),
-            }
-        }
+            },
+        );
         self.flush_directory(cx);
     }
 
     pub(crate) fn flush_directory(&mut self, cx: &mut Context<Self>) {
-        let Some(tab) = self.session.active_tab() else {
+        let id = self.tabs.active_id();
+        let Some((tab, view)) = self.tabs.pair_mut(id) else {
             return;
         };
-        let id = tab.id;
-        let view = self.listings.get_mut(&id).unwrap();
         if matches!(tab.directory_load(), Some(Load::Pending(_))) || view.pending.work.is_some() {
             return;
         }
@@ -199,8 +198,8 @@ impl Explorer {
             // directory if either changed while the worker was running.
             while let Some(result) = &merged {
                 let Ok(Some((new_order, new_query))) = this.read_with(cx, |this, _| {
-                    this.listings
-                        .get(&id)
+                    this.tabs
+                        .listing(id)
                         .map(|v| (v.directory_order(), v.filter_query()))
                 }) else {
                     return;
@@ -219,7 +218,7 @@ impl Explorer {
                         .await;
             }
             let _ = this.update(cx, |this, cx| {
-                let Some(view) = this.listings.get_mut(&id) else {
+                let Some(view) = this.tabs.listing_mut(id) else {
                     return;
                 };
                 view.pending.work = None;
@@ -241,49 +240,24 @@ impl Explorer {
         merged: listing::Merged,
         cx: &mut Context<Self>,
     ) {
-        self.next_snapshot += 1;
         let patch = DirectoryPatch {
             tab_id: id,
             base_snapshot_id: base,
-            snapshot: Some(SnapshotRef {
-                id: self.next_snapshot,
-                entry_count: merged.rows.len() as u64,
-            }),
+            snapshot: Some(self.tabs.snapshot(merged.rows.len())),
         };
-        if self.reduce(Action::PatchDirectory(patch)).is_none() {
+        let active = self.tabs.active_id() == id;
+        let Some(view) = self.tabs.patch(patch) else {
             return;
-        }
-        let view = self.listings.get_mut(&id).unwrap();
+        };
         view.sorting = None;
         let removed = &merged.removed;
-        if !removed.is_empty() && self.session.active_tab_id == id {
-            // A new entry can reuse the old name before the editor commits.
-            if self
-                .rename
-                .as_ref()
-                .is_some_and(|edit| edit.tree_item.is_none())
-                && view
-                    .selection
-                    .single()
-                    .is_some_and(|n| removed.contains(&n))
-            {
-                self.rename = None;
-            }
-            if let Some(area) = &mut self.area {
-                area.forget(removed);
-            }
-            if self
-                .pressed
-                .and_then(|p| p.ordinal)
-                .is_some_and(|n| removed.contains(&n))
-            {
-                self.pressed = None;
-            }
+        if !removed.is_empty() && active {
+            self.rename.retire_rows(|n| removed.contains(&n));
+            self.gesture.forget(removed);
             if self
                 .menu_session
                 .as_ref()
-                .and_then(|s| s.row_targets.as_ref())
-                .is_some_and(|items| items.iter().any(|n| removed.contains(n)))
+                .is_some_and(|menu| menu.targets_row(|n| removed.contains(&n)))
             {
                 self.menu_session = None;
             }

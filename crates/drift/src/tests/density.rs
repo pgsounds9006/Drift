@@ -37,7 +37,7 @@ fn compact_captions_reserve_both_lines_for_descenders(cx: &mut TestAppContext) {
             assert!(input.top() >= frame.top() && input.bottom() <= frame.bottom());
             assert!((text.center().y - frame.center().y).abs() * scale <= px(1.));
 
-            let tab = view.session.active_tab_id;
+            let tab = view.tabs.active_id();
             let row = w.find(("tab", tab)).bounds();
             let title = w.find(("tab-title", tab)).bounds();
             let hint = w.find(("tab-parent", tab)).bounds();
@@ -90,14 +90,14 @@ fn only_tabs_fill_on_hover_while_lists_reveal_actions(cx: &mut TestAppContext) {
     cx.run_until_parked();
     cx.update_window(app.window.into(), |_, w, cx| {
         w.render_frame(cx);
-        let first = app.view.read(cx).session.active_tab_id;
+        let first = app.view.read(cx).tabs.active_id();
         assert_no_hover_fill(w, cx, ("entry", 1_u64));
         assert_eq!(w.find(("entry", 1_u64)).selected(), Some(false));
         assert_no_hover_fill(w, cx, "place-1");
         assert!(w.find("place-arrow").visible());
         w.click("new", cx);
         w.render_frame(cx);
-        let active = app.view.read(cx).session.active_tab_id;
+        let active = app.view.read(cx).tabs.active_id();
         assert_no_hover_fill(w, cx, ("tab", active));
         let row = w.find(("tab", first)).bounds();
         w.hover(("tab", first), cx);
@@ -113,7 +113,7 @@ fn only_tabs_fill_on_hover_while_lists_reveal_actions(cx: &mut TestAppContext) {
         }));
         assert_eq!(w.find(("tab", first)).bounds(), row);
         assert!(w.find(("close", first)).visible());
-        assert_ne!(app.view.read(cx).session.active_tab_id, first);
+        assert_ne!(app.view.read(cx).tabs.active_id(), first);
     })
     .unwrap();
 }
@@ -140,7 +140,7 @@ fn selection_gap_is_painted_inside_the_hit_target(cx: &mut TestAppContext) {
         assert_eq!(w.find(("entry", 1_u64)).selected(), Some(true));
         w.press("ctrl-a", cx);
         w.render_frame(cx);
-        let tab = app.view.read(cx).session.active_tab_id;
+        let tab = app.view.read(cx).tabs.active_id();
         let quads = w.painted_quads();
         for (row, color) in [
             (first, cx.theme().selection),
@@ -175,7 +175,7 @@ fn active_tab_joins_the_workspace_above_and_below_the_row(cx: &mut TestAppContex
             for key in ["ctrl-1", "ctrl-2"] {
                 w.press(key, cx);
                 w.render_frame(cx);
-                let active = app.view.read(cx).session.active_tab_id;
+                let active = app.view.read(cx).tabs.active_id();
                 let tab = w.find(("tab", active)).bounds().scale(scale);
                 let tabs = w.find("tabs").bounds().scale(scale);
                 let outline = cx.theme().foreground.opacity(0.15);
@@ -286,7 +286,7 @@ fn fractional_tab_pitch_never_shifts_the_join_as_the_list_scrolls(cx: &mut TestA
             for key in ["ctrl-1", "ctrl-3", "ctrl-8", "ctrl-3"] {
                 w.press(key, cx);
                 w.render_frame(cx);
-                let id = app.view.read(cx).session.active_tab_id;
+                let id = app.view.read(cx).tabs.active_id();
                 let tab = w.find(("tab", id)).bounds().scale(scale);
                 let quads = w.painted_quads();
                 let surface = quads
@@ -352,7 +352,7 @@ fn tab_states_stay_distinct_over_tinted_surfaces(cx: &mut TestAppContext) {
         w.render_frame(cx);
         w.press("ctrl-p", cx);
         w.render_frame(cx);
-        let search = app.view.read(cx).session.active_tab_id;
+        let search = app.view.read(cx).tabs.active_id();
         assert!(app.view.read(cx).active().search().is_some());
         for mode in [WindowAppearance::Light, WindowAppearance::Dark] {
             cx.set_global(SystemAppearance {
@@ -384,7 +384,7 @@ fn tab_states_stay_distinct_over_tinted_surfaces(cx: &mut TestAppContext) {
             let pressed = sample(w);
             w.pointer_up(at, MouseButton::Left, cx);
             w.render_frame(cx);
-            assert_eq!(app.view.read(cx).session.active_tab_id, search);
+            assert_eq!(app.view.read(cx).tabs.active_id(), search);
             assert_ne!(idle[0], idle[1]);
             // A fixed grey used to differ by as little as one step on a tinted tab.
             let sign = if mode == WindowAppearance::Dark {

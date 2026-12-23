@@ -1,7 +1,9 @@
 //! An explicitly owned local scope. The caller runs collection and refresh on
 //! a worker. Neither reading a page nor dropping a query starts filesystem work.
 pub(crate) mod analysis;
+mod checkpoint;
 mod collect;
+pub(crate) mod manager;
 mod query;
 mod store;
 #[cfg(test)]
@@ -21,6 +23,10 @@ use std::{
     collections::HashSet,
     ffi::OsStr,
     path::{Component, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
     time::SystemTime,
 };
 
@@ -39,7 +45,24 @@ fn absolute(value: &PathValue) -> Option<PathBuf> {
     (path.is_absolute() && !path.components().any(|p| p == Component::ParentDir)).then_some(path)
 }
 
+#[derive(Default)]
+pub(super) struct Progress {
+    pub cancelled: AtomicBool,
+    pub seen: AtomicUsize,
+}
+
+impl Progress {
+    fn check(&self) -> Result<(), DirectoryError> {
+        if self.cancelled.load(Ordering::Relaxed) {
+            Err(DirectoryError::Io)
+        } else {
+            Ok(())
+        }
+    }
+}
+
 pub struct LocalIndex {
+    progress: Option<Arc<Progress>>,
     request: CollectIndex,
     root: PathBuf,
     excluded: HashSet<Vec<u8>>,
@@ -57,6 +80,12 @@ impl LocalIndex {
     /// Register before enumeration so a change during the walk cannot certify
     /// an incomplete total. ONCE drops the subscription after the initial pass.
     pub fn collect(request: CollectIndex) -> Result<Self, DirectoryError> {
+        let mut index = Self::open(request)?;
+        index.scan()?;
+        Ok(index)
+    }
+
+    fn open(request: CollectIndex) -> Result<Self, DirectoryError> {
         let invalid = DirectoryError::UnsupportedLocation;
         if request.scope_id.is_empty() || request.mode() == Mode::Unspecified {
             return Err(invalid);
@@ -74,6 +103,7 @@ impl LocalIndex {
         platform::index::check_root(&root)?;
         let changes = Some(Changes::start(&root, &excluded)?);
         let mut index = Self {
+            progress: None,
             revision: IndexRevision {
                 scope_id: request.scope_id.clone(),
                 generation: 0,
@@ -90,17 +120,23 @@ impl LocalIndex {
             query: None,
         };
         index.store.folders.insert(0, store::Folder::default());
-        index.reconcile(HashSet::from([index.root.clone()]))?;
+        Ok(index)
+    }
+
+    // A watcher cannot cover time spent offline. Revisit verified children
+    // from the root down before publishing a restored generation.
+    fn scan(&mut self) -> Result<(), DirectoryError> {
+        self.walk(HashSet::from([self.root.clone()]), true)?;
         // Drain changes already received during traversal. Never spin waiting
         // for a quiet filesystem. Later notifications leave the view pending.
-        if index.refresh()?.coverage.unwrap().freshness() == Freshness::Recheck {
+        if self.refresh()?.coverage.unwrap().freshness() == Freshness::Recheck {
             return Err(DirectoryError::Io);
         }
-        index.publish(Update::ScanFinished(Empty {}));
-        if index.request.mode() == Mode::Once {
-            index.changes = None;
+        self.publish(Update::ScanFinished(Empty {}));
+        if self.request.mode() == Mode::Once {
+            self.changes = None;
         }
-        Ok(index)
+        Ok(())
     }
 
     fn publish(&mut self, update: Update) {

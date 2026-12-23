@@ -74,7 +74,7 @@ fn language_picker_preserves_live_tabs_and_persists_the_choice(cx: &mut TestAppC
             w.input("notes", cx);
             let view = app.view.read(cx);
             (
-                view.session.clone(),
+                view.tabs.state().clone(),
                 view.active().field.as_ref().unwrap().input.clone(),
             )
         })
@@ -108,7 +108,7 @@ fn language_picker_preserves_live_tabs_and_persists_the_choice(cx: &mut TestAppC
     cx.update_window(app.window.into(), |_, w, cx| {
         let view = app.view.read(cx);
         assert_eq!(view.locale, ko);
-        assert_eq!(view.session, session);
+        assert_eq!(view.tabs.state(), &session);
         assert_eq!(
             w.find("drift://settings").label(),
             Some(ko.text(text::SETTINGS_GENERAL))

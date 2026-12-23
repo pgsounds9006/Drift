@@ -245,7 +245,7 @@ impl Listing {
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                let Some(view) = this.listings.get_mut(&id) else {
+                let Some(view) = this.tabs.listing_mut(id) else {
                     return;
                 };
                 if !view.showing_current_scan()

@@ -1,17 +1,19 @@
-//! Session-bound requests. The tab owns cancellation and the listing owns
-//! interaction state. Only a complete set of roots can publish a result.
-use super::*;
+//! Route scan updates to the originating tab and share accepted measurements
+//! with directory listings and the disk cache.
+use super::Explorer;
 use crate::{
-    listing::analysis::{Analysis, Breakdown, reports},
+    feedback::Notice,
+    listing::{
+        self, Column,
+        analysis::{Analysis, Breakdown, Entry, Interruption, Metric, Node},
+    },
+    localization::text,
     platform,
 };
 use drift_core::v1::{
-    AnalysisResult, AnalysisTargets, AnalyzeFolders, DirectoryError, EndAnalysis, ItemKind,
-    ItemTarget, folder_analysis_event::Update,
+    AnalysisTargets, AnalyzeFolders, DirectoryError, ItemKind, ItemTarget, event::Action,
 };
-fn now_ms() -> i64 {
-    chrono::Utc::now().timestamp_millis()
-}
+use gpui_kit::{Context, Window};
 
 impl Explorer {
     pub(super) fn restore_folder_sizes(&self, cx: &mut Context<Self>) {
@@ -23,7 +25,7 @@ impl Explorer {
             let sizes = loading.await;
             let _ = view.update(cx, |this, cx| {
                 let mut sorted = Vec::new();
-                for (&id, list) in &this.listings {
+                for (id, list) in this.tabs.entries() {
                     if list.is_directory() && !sizes.for_parent(&list.folder_key).is_empty() {
                         list.column_metrics.set(None);
                         if list.sort.column == Column::Size {
@@ -64,71 +66,229 @@ impl Explorer {
     }
 
     pub(crate) fn analysis_mut(&mut self) -> Option<&mut Analysis> {
-        self.listings
-            .get_mut(&self.session.active_tab_id)?
-            .analysis_mut()
-    }
-
-    fn request_view(&mut self, tab: u64, request: u64) -> Option<&mut Analysis> {
-        if self.session.tab(tab)?.analysis()?.request_id != request {
-            return None;
-        }
-        self.listings.get_mut(&tab)?.analysis_mut()
+        self.tabs.listing_mut(self.tabs.active_id())?.analysis_mut()
     }
 
     pub(crate) fn stop_analysis(&mut self, cx: &mut Context<Self>) {
-        let tab = self.session.active_tab_id;
-        let Some(a) = self.analysis_mut().filter(|a| a.running()) else {
+        let Some(session) = self.tabs.active_tab().and_then(|t| t.analysis()) else {
             return;
         };
-        a.stopped = true;
-        let request = a.request_id;
-        self.end_analysis(tab, request, cx);
+        self.end_analysis(
+            self.tabs.active_id(),
+            session.request_id,
+            Err(Interruption::Stopped),
+            cx,
+        );
     }
 
-    fn end_analysis(&mut self, tab_id: u64, request_id: u64, cx: &mut Context<Self>) {
-        if self
-            .reduce(Action::EndAnalysis(EndAnalysis { tab_id, request_id }))
-            .is_none()
-        {
+    fn end_analysis(
+        &mut self,
+        tab_id: u64,
+        request_id: u64,
+        result: Result<Breakdown, Interruption>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(listing) = self.tabs.end_analysis(tab_id, request_id) else {
             return;
+        };
+        let replaced = result.is_ok();
+        let analysis = listing.analysis_mut().unwrap();
+        analysis.finish(result);
+        if replaced {
+            Self::order_analysis(tab_id, analysis, cx);
+            self.read_analysis_files(tab_id, cx);
         }
-        self.listings
-            .get_mut(&tab_id)
-            .unwrap()
-            .analysis_mut()
-            .unwrap()
-            .finish();
         cx.notify();
     }
 
-    // A resumed analysis has targets but no live request, result or permission
-    // to start traversing the source on activation.
-    pub(super) fn activate_analysis(&mut self, opened: bool, cx: &mut Context<Self>) {
-        let Some(session) = self.session.active_tab().and_then(|t| t.analysis()) else {
-            return;
-        };
-        if opened {
-            self.scan_analysis(false, cx);
-        } else if self
-            .active()
-            .analysis()
-            .is_some_and(|a| a.reports.is_empty())
+    fn order_analysis(tab: u64, analysis: &mut Analysis, cx: &mut Context<Self>) {
+        analysis.reorder(|order| {
+            cx.spawn(async move |view, cx| {
+                let rows = cx
+                    .background_executor()
+                    .spawn(async move { order.sorted() })
+                    .await;
+                let _ = view.update(cx, |this, cx| {
+                    if let Some(analysis) = this
+                        .tabs
+                        .listing_mut(tab)
+                        .and_then(listing::Listing::analysis_mut)
+                    {
+                        analysis.accept_order(rows);
+                        cx.notify();
+                    }
+                });
+            })
+        });
+    }
+
+    pub(crate) fn sort_analysis(&mut self, metric: Metric, cx: &mut Context<Self>) {
+        let tab = self.tabs.active_id();
+        if let Some(a) = self.analysis_mut()
+            && let Some(tree) = a.tree_mut()
         {
-            let items = reports(&session.folders);
-            self.analysis_mut().unwrap().reports = items;
+            tree.toggle_sort(metric);
+            a.tree_focus = false;
+            Self::order_analysis(tab, a, cx);
+            cx.notify();
         }
     }
 
-    fn begin_analysis(&mut self) -> Option<(u64, u64)> {
-        let id = self.session.active_tab_id;
-        self.reduce(Action::StartAnalysis(id))?;
-        let request = self.session.tab(id)?.analysis()?.request_id;
-        let a = self.analysis_mut()?;
-        a.request_id = request;
-        a.stopped = false;
-        a.error = None;
-        Some((id, request))
+    fn read_analysis_files(&mut self, tab: u64, cx: &mut Context<Self>) {
+        let Some(analysis) = self
+            .tabs
+            .listing_mut(tab)
+            .and_then(listing::Listing::analysis_mut)
+        else {
+            return;
+        };
+        let Some((request, scope, detail)) = analysis.file_request() else {
+            return;
+        };
+        let reply = (self.host.analysis_files)(detail);
+        analysis.read_files(cx.spawn(async move |view, cx| {
+            let files =
+                reply
+                    .recv()
+                    .await
+                    .unwrap_or(Err(crate::index::analysis::files::Failure::Read(
+                        DirectoryError::Io,
+                    )));
+            let _ = view.update(cx, |this, cx| {
+                if let Some(analysis) = this
+                    .tabs
+                    .listing_mut(tab)
+                    .and_then(listing::Listing::analysis_mut)
+                    && analysis.accept_files(request, scope, files)
+                {
+                    Self::order_analysis(tab, analysis, cx);
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    pub(crate) fn analysis_scope(
+        &mut self,
+        scope: Option<Node>,
+        from_tree: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(analysis) = self.analysis_mut() else {
+            return;
+        };
+        analysis.tree_focus = from_tree && !analysis.compact_tree;
+        analysis.compact_tree = false;
+        self.navigate_analysis(scope, !from_tree, cx);
+    }
+
+    fn navigate_analysis(&mut self, scope: Option<Node>, expand: bool, cx: &mut Context<Self>) {
+        let tab = self.tabs.active_id();
+        if let Some(analysis) = self.analysis_mut()
+            && analysis.navigate(scope, expand)
+        {
+            Self::order_analysis(tab, analysis, cx);
+            self.read_analysis_files(tab, cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn analysis_up(&mut self, cx: &mut Context<Self>) {
+        if let Some(tree) = self.active().analysis().and_then(Analysis::tree)
+            && tree.can_go_up()
+        {
+            self.analysis_scope(tree.scope.and_then(|id| tree.parent(id)), false, cx);
+        }
+    }
+
+    pub(super) fn analysis_cursor(&mut self, key: &str, cx: &mut Context<Self>) -> bool {
+        let Some(analysis) = self.analysis_mut() else {
+            return false;
+        };
+        if matches!(key, "up" | "down" | "home" | "end" | "pageup" | "pagedown")
+            || (analysis.tree_focus && matches!(key, "left" | "right"))
+        {
+            if let Some(folder) = analysis.move_cursor(key) {
+                self.navigate_analysis(Some(folder), false, cx);
+            }
+            cx.notify();
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn analysis_open(
+        &mut self,
+        entry: Entry,
+        reveal: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tree) = self.active().analysis().and_then(Analysis::tree) else {
+            return;
+        };
+        let path = match entry {
+            Entry::Folder(id) if !reveal => {
+                self.analysis_scope(Some(id), false, cx);
+                return;
+            }
+            Entry::Folder(id) => tree.path(id),
+            Entry::File(index) => {
+                let (Some(scope), Some(file)) = (tree.scope, tree.files.get(index)) else {
+                    return;
+                };
+                tree.path(scope).join(&file.name)
+            }
+            Entry::Direct => {
+                let Some(scope) = tree.scope else {
+                    return;
+                };
+                self.dispatch(
+                    Action::OpenTab(crate::filesystem::location(&tree.path(scope))),
+                    window,
+                    cx,
+                );
+                return;
+            }
+        };
+        if platform::parent(&path).is_none() {
+            self.dispatch(
+                Action::OpenTab(crate::filesystem::location(&path)),
+                window,
+                cx,
+            );
+        } else {
+            self.reveal_hit(
+                crate::search::Hit {
+                    path,
+                    directory: matches!(entry, Entry::Folder(_)),
+                },
+                window,
+                cx,
+            );
+        }
+    }
+
+    pub(super) fn analysis_enter(
+        &mut self,
+        reveal: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(entry) = self.analysis_mut().and_then(|a| a.activate(reveal)) {
+            self.analysis_open(entry, reveal, window, cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn activate_analysis(&mut self, opened: bool, cx: &mut Context<Self>) {
+        if opened {
+            self.scan_analysis(false, cx);
+        } else if let Some((tab, listing)) = self.tabs.pair_mut(self.tabs.active_id())
+            && let (Some(session), Some(analysis)) = (tab.analysis(), listing.analysis_mut())
+        {
+            analysis.restore(&session.folders);
+        }
     }
 
     pub(crate) fn rescan(&mut self, cx: &mut Context<Self>) {
@@ -136,144 +296,55 @@ impl Explorer {
     }
 
     fn scan_analysis(&mut self, force_rescan: bool, cx: &mut Context<Self>) {
-        let Some(session) = self.session.active_tab().and_then(|t| t.analysis()) else {
+        let Some(session) = self.tabs.active_tab().and_then(|t| t.analysis()) else {
             return;
         };
         if session.request_id != 0 {
             return;
         }
-        let folders = session.folders.clone();
-        let items = reports(&folders);
-        if items.is_empty() || items.len() != folders.len() {
+        let Some(reports) = Analysis::prepare(&session.folders) else {
             return self.notify(Notice::Error(text::FOLDER_READ_ERROR), cx);
-        }
-        let Some((tab, id)) = self.begin_analysis() else {
+        };
+        let folders = session.folders.clone();
+        let tab = self.tabs.active_id();
+        let Some(request_id) = self.tabs.start_analysis(tab) else {
             return;
         };
-        let a = self.analysis_mut().unwrap();
-        a.reports = items;
-        a.visited = 0;
-        a.completed = 0;
-        let started_unix_ms = now_ms();
-        let rx = match (self.host.analyze)(AnalyzeFolders {
-            request_id: id,
-            folders: folders.clone(),
+        let request = AnalyzeFolders {
+            request_id,
+            folders,
             force_rescan,
-        }) {
-            Ok(rx) => rx,
-            Err(_) => return self.end_analysis(tab, id, cx),
         };
+        let events = (self.host.analyze)(request.clone());
         let task = cx.spawn(async move |view, cx| {
-            let mut roots = Vec::new();
-            let mut index = 0;
-            while let Ok(event) = rx.recv().await {
-                if event.request_id != id || event.target_index as usize != index {
-                    continue;
-                }
-                let result = match event.update {
-                    Some(Update::Progress(batch)) => {
-                        let sizes = if batch.measurements.is_empty() {
-                            None
-                        } else {
-                            Some(
-                                cx.background_executor()
-                                    .spawn(async move {
-                                        listing::FolderSizes::from_measurements(batch.measurements)
-                                    })
-                                    .await,
-                            )
-                        };
-                        let accepted = view.update(cx, |this, cx| {
-                            let a = this.request_view(tab, id)?;
-                            a.visited = a.visited.max(batch.visited);
-                            if let Some(sizes) = sizes {
-                                this.apply_measurements(sizes);
-                            }
-                            cx.notify();
-                            Some(())
-                        });
-                        if !matches!(accepted, Ok(Some(()))) {
-                            return;
+            let result = Analysis::collect(
+                request,
+                events,
+                cx.background_executor().clone(),
+                |update| {
+                    view.update(cx, |this, cx| {
+                        let analysis = this.tabs.pending_analysis(tab, request_id)?;
+                        if let Some(sizes) = analysis.accept(update) {
+                            this.apply_measurements(sizes);
                         }
-                        continue;
-                    }
-                    Some(Update::Cancelled(_)) => {
-                        let _ = view.update(cx, |this, cx| {
-                            if let Some(a) = this.request_view(tab, id) {
-                                a.stopped = true;
-                                this.end_analysis(tab, id, cx);
-                            }
-                        });
-                        return;
-                    }
-                    Some(Update::Tree(root)) if root.target.as_ref() == Some(&folders[index]) => {
-                        // Check every node once, off the UI thread, before exposing even the root.
-                        cx.background_executor()
-                            .spawn(async move {
-                                root.valid_tree().then_some(root).ok_or(DirectoryError::Io)
-                            })
-                            .await
-                    }
-                    Some(Update::Failed(reason)) => {
-                        Err(DirectoryError::known(reason).unwrap_or(DirectoryError::Io))
-                    }
-                    _ => Err(DirectoryError::Io),
-                };
-                let summary = result.map(|root| {
-                    let size = root.nodes[0].size.clone().unwrap();
-                    roots.push(root);
-                    size
-                });
-                let accepted = view.update(cx, |this, cx| {
-                    let a = this.request_view(tab, id)?;
-                    a.reports[index].result = Some(summary);
-                    a.visited = 0;
-                    a.completed += 1;
-                    cx.notify();
-                    Some(())
-                });
-                if !matches!(accepted, Ok(Some(()))) {
-                    return;
-                }
-                index += 1;
-                if index == folders.len() {
-                    break;
-                }
-            }
-            // A partial scan may update the size cache but cannot replace a
-            // previously completed tree in this tab.
-            let finished = if roots.len() == folders.len() {
-                cx.background_executor()
-                    .spawn(async move {
-                        let result = AnalysisResult {
-                            request_id: id,
-                            started_unix_ms,
-                            finished_unix_ms: now_ms().max(started_unix_ms),
-                            roots,
-                        };
-                        Some(Breakdown::new(result))
+                        cx.notify();
+                        Some(())
                     })
-                    .await
-            } else {
-                None
-            };
+                    .is_ok_and(|accepted| accepted.is_some())
+                },
+            )
+            .await;
             let _ = view.update(cx, |this, cx| {
-                let Some(a) = this.request_view(tab, id) else {
-                    return;
-                };
-                if let Some(tree) = finished {
-                    a.tree = Some(tree);
-                } else if a.tree.is_some() {
-                    a.error = Some(text::FOLDER_READ_ERROR);
-                }
-                this.end_analysis(tab, id, cx);
+                this.end_analysis(tab, request_id, result, cx)
             });
         });
-        self.analysis_mut().unwrap().task = Some(task);
+        self.analysis_mut()
+            .unwrap()
+            .begin(request_id, reports, task);
     }
 
     fn apply_measurements(&mut self, sizes: listing::FolderSizes) {
-        for list in self.listings.values() {
+        for (_, list) in self.tabs.entries() {
             if !sizes.for_parent(&list.folder_key).is_empty() {
                 list.column_metrics.set(None);
             }

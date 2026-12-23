@@ -113,3 +113,24 @@ message IndexSnapshot {
   int64 observed_unix_ms = 2;
   IndexCoverage coverage = 3;
 }
+
+// Local machine state. Registration and pause choices outlive any disposable
+// database. IDs are random, never paths; a new collection gets a fresh scope.
+message IndexProfile {
+  bool paused = 1;
+  repeated Location locations = 2;
+  PathValue storage = 3; // Absent selects the per-user local cache.
+  message Location {
+    bytes id = 1;
+    PathValue root = 2;
+    bytes root_identity = 3;
+    repeated PathValue excluded = 4;
+    bool disabled = 5;
+    enum Schedule {
+      AUTOMATIC = 0;
+      HOURLY = 1;
+      MANUAL = 2;
+    }
+    Schedule schedule = 6;
+  }
+}

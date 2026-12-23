@@ -59,7 +59,7 @@ fn keyboard_and_context_menu_share_the_selection_in_display_order(cx: &mut TestA
             .bounds();
         w.click_at("popup-menu", rename_button.center() - popup.origin, cx);
         assert!(app.view.read(cx).menu_session.is_some());
-        assert!(app.view.read(cx).rename.is_none());
+        assert!(app.view.read(cx).rename.edit().is_none());
         let cut_row = w
             .find_by_label(app.view.read(cx).locale.text(text::FILE_CUT))
             .bounds();
@@ -202,7 +202,7 @@ fn context_menu_targets_the_clicked_item_and_distinguishes_background(cx: &mut T
     .unwrap();
     cx.run_until_parked();
     assert_eq!(app.invoked.len(), 1);
-    cx.update(|cx| assert!(app.view.read(cx).progress.visible));
+    cx.update(|cx| assert!(app.view.read(cx).feedback.busy()));
     assert_eq!(
         app.invoked.try_recv().unwrap(),
         MenuChoice {
@@ -258,7 +258,7 @@ fn context_menu_targets_the_clicked_item_and_distinguishes_background(cx: &mut T
     cx.run_until_parked();
     cx.update_window(app.window.into(), |_, w, cx| {
         w.render_frame(cx);
-        assert_eq!(app.view.read(cx).rename.as_ref().unwrap().path, created);
+        assert_eq!(app.view.read(cx).rename.edit().unwrap().path, created);
         w.press("escape", cx);
     })
     .unwrap();
@@ -269,7 +269,7 @@ fn context_menu_targets_the_clicked_item_and_distinguishes_background(cx: &mut T
     assert!(new_tab.is_closed());
     cx.update(|cx| {
         assert_eq!(app.view.read(cx).path(), menu_path(&folder));
-        assert_eq!(app.view.read(cx).session.tabs.len(), 2);
+        assert_eq!(app.view.read(cx).tabs.ordered().len(), 2);
     });
     let (place, delayed) = right_click(cx, "place-1".into());
     assert_eq!(place.kind(), MenuKind::Folder);

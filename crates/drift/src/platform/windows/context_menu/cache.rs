@@ -4,7 +4,7 @@ use super::*;
 use crate::storage;
 use lru::LruCache;
 use prost::Message;
-use std::{collections::HashSet, sync::Weak, thread};
+use std::{collections::HashSet, sync::Weak};
 use wire::{MenuHint, MenuPreview, MenuPreviewCache};
 
 mod wire {
@@ -92,7 +92,7 @@ struct Update {
 
 pub(super) struct Cache {
     memory: Arc<Memory>,
-    disk: Option<(async_channel::Sender<Update>, thread::JoinHandle<()>)>,
+    disk: Option<(async_channel::Sender<Update>, storage::CacheWorker)>,
 }
 
 impl Cache {
@@ -113,21 +113,21 @@ impl Cache {
         let disk = path.and_then(|path| {
             let (send, updates) = async_channel::bounded::<Update>(32);
             let pages = memory.clone();
-            let worker = thread::Builder::new()
-                .name("drift-menu-cache".into())
-                .spawn(move || {
-                    restore(&pages, read(&path));
-                    while let Ok(first) = updates.recv_blocking() {
-                        let _ = storage::update_cache(&path, read, |cache| {
-                            let mut changed = apply_update(cache, first);
-                            while let Ok(update) = updates.try_recv() {
-                                changed |= apply_update(cache, update);
-                            }
-                            changed
-                        });
-                    }
-                })
-                .ok()?;
+            let previous = storage::cache_writes(Some(&path));
+            let worker = storage::CacheWorker::spawn("drift-menu-cache", &path, move |path| {
+                smol::block_on(previous);
+                restore(&pages, read(path));
+                while let Ok(first) = updates.recv_blocking() {
+                    let _ = storage::update_cache(path, read, |cache| {
+                        let mut changed = apply_update(cache, first);
+                        while let Ok(update) = updates.try_recv() {
+                            changed |= apply_update(cache, update);
+                        }
+                        changed
+                    });
+                }
+            })
+            .ok()?;
             Some((send, worker))
         });
         Arc::new(Self { memory, disk })
@@ -175,15 +175,6 @@ impl Cache {
         }
         *previous = Some(hints.clone());
         true
-    }
-}
-
-impl Drop for Cache {
-    fn drop(&mut self) {
-        if let Some((send, worker)) = self.disk.take() {
-            send.close();
-            let _ = worker.join();
-        }
     }
 }
 
@@ -417,6 +408,7 @@ mod tests {
             }],
         );
         drop(cache);
+        smol::block_on(storage::cache_writes(Some(&file)));
         let data = std::fs::read(&file).unwrap();
         assert!(!String::from_utf8_lossy(&data).contains("private"));
         let reopened = Cache::new(None);
@@ -499,6 +491,7 @@ mod tests {
         }
         assert!(cache.get(&same, Source::Packaged).is_empty());
         drop(cache);
+        smol::block_on(storage::cache_writes(Some(&file)));
         assert!(!file.exists());
     }
 

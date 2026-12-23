@@ -1,8 +1,14 @@
 //! Resolve gestures against the current listing. Virtual locations accept only
 //! their own commands, so an unsupported shortcut cannot affect a backing file.
-use super::*;
-use crate::{filesystem::ClipboardText, listing::ListingSource, platform, search::Hit};
-use drift_core::v1::CopyPaths;
+use super::{Explorer, FileAction};
+use crate::{
+    filesystem::{ClipboardText, location},
+    listing::ListingSource,
+    platform,
+    search::Hit,
+};
+use drift_core::v1::{CopyPaths, event::Action};
+use gpui_kit::{Context, Window};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ListInput {

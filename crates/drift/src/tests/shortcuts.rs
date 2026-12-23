@@ -132,7 +132,7 @@ fn drag_tabs_folders_and_branches_into_one_ordered_list(cx: &mut TestAppContext)
         window.render_frame(cx);
         assert_eq!(pins(cx), std::slice::from_ref(&share));
         assert_eq!(app.view.read(cx).path(), PathBuf::from(r"C:\other"));
-        assert_eq!(app.view.read(cx).session.tabs.len(), 2);
+        assert_eq!(app.view.read(cx).tabs.ordered().len(), 2);
         window.drag(
             window.find(("entry-name", 9_u64)).bounds().center(),
             blank,

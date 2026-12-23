@@ -1,11 +1,11 @@
 use super::*;
-use crate::listing::Listing;
+use crate::listing::{Listing, ListingOrigin};
 use drift_core::v1::{
     EntryPress, EntrySelection, SelectionInput, entry_drag::Intent, selection_input::Mode,
 };
 
-pub(crate) struct SelectionArea {
-    origin: crate::listing::ListingOrigin,
+pub(super) struct SelectionArea {
+    origin: ListingOrigin,
     // The anchor belongs to the list. The pointer stays in the window when
     // the wheel scrolls the list underneath it.
     start: Point<Pixels>,
@@ -18,7 +18,7 @@ pub(crate) struct SelectionArea {
 }
 
 impl SelectionArea {
-    pub(crate) fn forget(&mut self, removed: &std::collections::HashSet<u64>) {
+    fn forget(&mut self, removed: &std::collections::HashSet<u64>) {
         self.base.forget(removed);
         self.preview.forget(removed);
     }
@@ -71,7 +71,7 @@ impl SelectionArea {
         true
     }
 
-    pub(super) fn draw(&self, accent: Hsla) -> impl IntoElement {
+    pub(super) fn draw(&self, p: Palette) -> impl IntoElement {
         div()
             .id("selection-area")
             .absolute()
@@ -84,72 +84,102 @@ impl SelectionArea {
                 |area| {
                     area.min_w(px(1.))
                         .min_h(px(1.))
-                        .bg(accent.opacity(0.13))
+                        .bg(p.accent.opacity(0.13))
                         .border_1()
-                        .border_color(accent)
+                        .border_color(p.accent)
                 },
             )
             .test_support()
     }
 }
 
-impl Explorer {
-    // GPUI publishes the clamped scroll offset before render. A wheel event
-    // need not produce any pointer movement before the next frame.
-    pub(super) fn sync_area_scroll(&mut self) {
-        let Some(area) = &mut self.area else { return };
-        let listing = &self.listings[&self.session.active_tab_id];
-        if area.origin.tab() != self.session.active_tab_id
-            || area.origin.snapshot() != listing.displayed
-        {
-            self.area = None;
-            self.pressed = None;
-            return;
+// A press outside the pickup zone may become a click or an area, never
+// both. The gesture ends with its listing, independently of a file drag.
+#[derive(Default)]
+pub(crate) struct RowGesture {
+    pressed: Option<EntryPress>,
+    area: Option<SelectionArea>,
+}
+
+enum AreaEvent {
+    Move(Point<Pixels>),
+    Release(Point<Pixels>),
+    CaptureLost,
+}
+
+impl RowGesture {
+    pub(crate) fn cancel(&mut self) {
+        self.area = None;
+        self.pressed = None;
+    }
+
+    pub(crate) fn cancel_press(&mut self) {
+        self.pressed = None;
+    }
+
+    pub(crate) fn forget(&mut self, removed: &std::collections::HashSet<u64>) {
+        if let Some(area) = &mut self.area {
+            area.forget(removed);
         }
-        if area.offset != listing.scroll.0.borrow().base_handle.offset()
-            && area.update(area.pointer, listing, self.pressed.is_some())
+        if self
+            .pressed
+            .and_then(|p| p.ordinal)
+            .is_some_and(|n| removed.contains(&n))
         {
-            self.pressed = None;
+            self.cancel_press();
         }
     }
 
-    pub(super) fn indicated_selection(&self) -> &EntrySelection {
-        self.area
-            .as_ref()
-            .map_or(&self.active().selection, |area| &area.preview)
+    pub(crate) fn selecting(&self) -> bool {
+        self.area.is_some()
     }
 
-    pub(super) fn press_background(
+    pub(super) fn pressed(&self) -> bool {
+        self.pressed.is_some()
+    }
+
+    pub(super) fn press(&mut self, key: EntryPress) {
+        self.pressed = Some(key);
+    }
+
+    pub(super) fn claim(&mut self, key: EntryPress) -> bool {
+        self.pressed.take() == Some(key)
+    }
+
+    pub(super) fn area(&self) -> Option<&SelectionArea> {
+        self.area.as_ref()
+    }
+
+    fn begin_area(
         &mut self,
+        origin: ListingOrigin,
+        listing: &mut Listing,
         event: &MouseDownEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.pressed.is_some() {
-            return;
+        fallback_click: Option<EntryPress>,
+    ) -> bool {
+        if self.pressed() {
+            return false;
         }
-        self.listings
-            .get_mut(&self.session.active_tab_id)
-            .unwrap()
-            .reveal = None;
-        let listing = self.active();
+        // The row outside its pickup zone can still receive an ordinary click.
+        self.pressed = fallback_click;
+        listing.reveal = None;
         let press = EntryPress {
             request_id: listing.displayed.sequence(),
             ordinal: None,
         };
         let Some(Intent::Area(base)) = listing.selection.begin_drag(press).and_then(|d| d.intent)
         else {
-            return;
+            return false;
         };
         let scroll = listing.scroll.0.borrow().base_handle.clone();
-        let origin = event.position - scroll.bounds().origin;
+        let position = event.position - scroll.bounds().origin;
         let offset = scroll.offset();
         self.area = Some(SelectionArea {
-            origin: self.listing_origin(),
-            start: origin - offset,
+            origin,
+            start: position - offset,
             pointer: event.position,
             offset,
-            bounds: Bounds::new(origin, Size::default()),
+            bounds: Bounds::new(position, Size::default()),
             preview: base.clone(),
             base,
             mode: if event.modifiers.control {
@@ -160,28 +190,90 @@ impl Explorer {
                 Mode::Replace
             },
         });
-        self.focus.focus(window, cx);
-        cx.notify();
+        true
+    }
+
+    // A wheel event can change the viewport without moving the pointer.
+    fn scrolled(&mut self, origin: ListingOrigin, listing: &Listing) {
+        let Some(area) = &mut self.area else { return };
+        if area.origin != origin {
+            return self.cancel();
+        }
+        if area.offset != listing.scroll.0.borrow().base_handle.offset()
+            && area.update(area.pointer, listing, self.pressed.is_some())
+        {
+            self.cancel_press();
+        }
+    }
+
+    fn handle(&mut self, origin: ListingOrigin, listing: &mut Listing, event: AreaEvent) {
+        let Some(area) = &mut self.area else { return };
+        if origin != area.origin {
+            return self.cancel();
+        }
+        let selecting = match event {
+            AreaEvent::Move(at) | AreaEvent::Release(at) => {
+                area.update(at, listing, self.pressed.is_some())
+            }
+            // The re-entry point isn't the release point. Keep the last preview.
+            AreaEvent::CaptureLost => true,
+        };
+        if selecting {
+            self.cancel_press();
+        }
+        if !matches!(event, AreaEvent::Move(_))
+            && let Some(area) = self.area.take()
+            && selecting
+        {
+            listing.commit_selection(area.preview);
+        }
+    }
+}
+
+impl Explorer {
+    pub(super) fn sync_area_scroll(&mut self) {
+        if self.gesture.selecting() {
+            let origin = self.tabs.origin();
+            self.gesture.scrolled(origin, self.tabs.active());
+        }
+    }
+
+    pub(super) fn indicated_selection(&self) -> &EntrySelection {
+        self.gesture
+            .area()
+            .map_or(&self.active().selection, |area| &area.preview)
+    }
+
+    pub(super) fn press_area(
+        &mut self,
+        fallback_click: Option<EntryPress>,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let origin = self.tabs.origin();
+        let listing = self.tabs.listing_mut(origin.tab()).unwrap();
+        if self
+            .gesture
+            .begin_area(origin, listing, event, fallback_click)
+        {
+            self.focus.focus(window, cx);
+            cx.notify();
+        }
     }
 
     // Div listeners only see events over their hitbox. Listen on the window
     // so native pointer capture also covers coordinates outside the client.
     pub(super) fn area_input(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
         let release = cx.listener(|this, event: &MouseUpEvent, _, cx| {
-            this.track_area(event.position, true, cx);
+            this.track_area(AreaEvent::Release(event.position), cx);
         });
-        let motion = self.area.as_ref().map(|_| {
+        let motion = self.gesture.selecting().then(|| {
             cx.listener(|this, event: &MouseMoveEvent, _, cx| {
                 if event.pressed_button == Some(MouseButton::Left) {
-                    this.track_area(event.position, false, cx);
-                } else if let Some(area) = this.area.take() {
-                    // Capture was lost. The re-entry point isn't the release point.
-                    this.pressed = None;
-                    if this.listing_origin() == area.origin {
-                        let listing = this.listings.get_mut(&area.origin.tab()).unwrap();
-                        listing.commit_selection(area.preview);
-                    }
-                    cx.notify();
+                    this.track_area(AreaEvent::Move(event.position), cx);
+                } else {
+                    this.track_area(AreaEvent::CaptureLost, cx);
                 }
             })
         });
@@ -205,23 +297,13 @@ impl Explorer {
         .absolute()
     }
 
-    fn track_area(&mut self, at: Point<Pixels>, commit: bool, cx: &mut Context<Self>) {
-        let Some(mut area) = self.area.take() else {
-            return;
-        };
-        if self.listing_origin() == area.origin {
-            let listing = self.listings.get_mut(&area.origin.tab()).unwrap();
-            let selecting = area.update(at, listing, self.pressed.is_some());
-            if selecting {
-                self.pressed = None;
-            }
-            if !commit {
-                self.area = Some(area);
-            } else if selecting {
-                listing.commit_selection(area.preview);
-            }
+    fn track_area(&mut self, event: AreaEvent, cx: &mut Context<Self>) {
+        if self.gesture.selecting() {
+            let origin = self.tabs.origin();
+            let listing = self.tabs.listing_mut(origin.tab()).unwrap();
+            self.gesture.handle(origin, listing, event);
+            cx.notify();
         }
-        cx.notify();
     }
 
     pub(super) fn entry_source(
@@ -232,13 +314,13 @@ impl Explorer {
         directory: bool,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
-        let origin = self.listing_origin();
+        let origin = self.tabs.origin();
         Self::file_source(
             element,
             cx,
             directory && self.tree.can_pin(path),
             move |view| {
-                if view.listing_origin() != origin {
+                if view.tabs.origin() != origin {
                     return None;
                 }
                 let items = view.pick_entries(press)?;
@@ -252,7 +334,7 @@ impl Explorer {
     }
 
     pub(super) fn pick_entries(&mut self, press: EntryPress) -> Option<EntrySelection> {
-        if self.pressed.take() != Some(press) {
+        if !self.gesture.claim(press) {
             return None;
         }
         match self.active().selection.begin_drag(press)?.intent? {

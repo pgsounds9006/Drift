@@ -169,7 +169,7 @@ impl Fixture {
         cx.run_until_parked();
         cx.update_window(self.window.into(), |_, window, cx| {
             window.render_frame(cx);
-            self.view.read(cx).progress.visible
+            self.view.read(cx).feedback.busy()
         })
         .unwrap()
     }
@@ -208,6 +208,7 @@ fn open_with_storage(
     let clipboard_text = text.clone();
     let host = Host {
         analyze: Box::new(|_| panic!("unexpected folder analysis")),
+        analysis_files: Box::new(|_| panic!("unexpected analysis detail read")),
         size_cache,
         watches: None,
         icons: None,

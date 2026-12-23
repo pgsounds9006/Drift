@@ -1,10 +1,11 @@
-//! Ordered, conflict-checked writes for each independent user setting file.
+//! Ordered user data writes and best-effort display caches.
 use async_channel::{Receiver, Sender};
 use drift_core::v1::{ActionError, ActionResult};
 use prost::Message;
 use std::{
     fs, io,
     path::{Path, PathBuf},
+    sync::Mutex,
     thread,
 };
 
@@ -15,6 +16,62 @@ pub(crate) fn cache_dir() -> Option<PathBuf> {
         .or_else(dirs::cache_dir)
         .filter(|p| p.is_absolute())
         .map(|p| p.join("Drift"))
+}
+
+// A window may be reopened from the tray while its previous cache writer is
+// still flushing. Readers only need to wait for closed writers of that file.
+static CLOSING: Mutex<Vec<(PathBuf, Receiver<()>)>> = Mutex::new(Vec::new());
+
+pub(crate) struct CacheWorker {
+    path: PathBuf,
+    done: Receiver<()>,
+}
+
+impl CacheWorker {
+    pub(crate) fn spawn(
+        name: &str,
+        path: &Path,
+        run: impl FnOnce(&Path) + Send + 'static,
+    ) -> io::Result<Self> {
+        let (signal, done) = async_channel::bounded::<()>(1);
+        let file = path.to_owned();
+        thread::Builder::new().name(name.into()).spawn(move || {
+            run(&file);
+            drop(signal);
+        })?;
+        Ok(Self {
+            path: path.to_owned(),
+            done,
+        })
+    }
+}
+
+impl Drop for CacheWorker {
+    fn drop(&mut self) {
+        // The owner closes the input channel. Never join a disk worker here.
+        let mut closing = CLOSING.lock().unwrap();
+        closing.retain(|(_, done)| !done.is_closed());
+        if !self.done.is_closed() {
+            closing.push((std::mem::take(&mut self.path), self.done.clone()));
+        }
+    }
+}
+
+pub(crate) fn cache_writes(
+    path: Option<&Path>,
+) -> impl Future<Output = ()> + Send + 'static + use<> {
+    let pending: Vec<_> = CLOSING
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(file, done)| !done.is_closed() && path.is_none_or(|p| p == file))
+        .map(|(_, done)| done.clone())
+        .collect();
+    async move {
+        for done in pending {
+            let _ = done.recv().await;
+        }
+    }
 }
 
 type Edit<T> = Box<dyn FnOnce(&mut T) -> Result<(), ActionError> + Send>;

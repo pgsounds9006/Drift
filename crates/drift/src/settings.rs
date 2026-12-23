@@ -55,6 +55,8 @@ pub struct Settings {
     preview: Option<u32>,
     controls: design::Controls,
     pub(crate) design_section: usize,
+    pub(crate) design_open: bool,
+    index_progress: Option<Task<()>>,
 }
 
 impl Settings {
@@ -154,11 +156,7 @@ impl Settings {
     }
 
     pub(crate) fn drag_slider(&self) -> &Entity<SliderState> {
-        &self
-            .drag_slider
-            .as_ref()
-            .expect("interaction page mounted")
-            .0
+        &self.drag_slider.as_ref().expect("file list page mounted").0
     }
 
     fn failed(&mut self, error: ActionError) {
@@ -197,9 +195,10 @@ impl Explorer {
         if self.settings.read() {
             self.settings.configure_updates(cx);
             self.update_folder_order(before, cx);
-            if self.page == Some(InternalPage::Interaction) {
-                self.mount_drag_slider(cx);
-            }
+            self.settings.slider = None;
+            self.settings.preview = None;
+            self.settings.drag_slider = None;
+            self.settings_controls(self.page, window, cx);
             let tag = self.settings.values.ui_language.clone();
             self.change_language(&tag, window, cx);
             self.apply_appearance(window, cx);
@@ -287,7 +286,7 @@ impl Explorer {
         }
         self.locale = locale;
         locale.activate_components();
-        for listing in self.listings.values() {
+        for (_, listing) in self.tabs.entries() {
             if let Some(field) = &listing.field {
                 let placeholder = if listing.is_history() {
                     locale.text(text::HISTORY_FILTER)
@@ -303,6 +302,47 @@ impl Explorer {
         cx.notify();
     }
 
+    pub(crate) fn reset_display(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let defaults = config::defaults();
+        self.change_settings(
+            |pref| {
+                pref.color_mode = defaults.color_mode;
+                pref.tab_backdrop = defaults.tab_backdrop;
+                pref.accent_color = defaults.accent_color;
+                pref.ui_scale = defaults.ui_scale;
+                pref.acrylic_strength = defaults.acrylic_strength;
+                pref.name_ellipsis_at_end = defaults.name_ellipsis_at_end;
+            },
+            cx,
+        );
+        self.settings.preview = None;
+        self.settings.slider = None;
+        self.settings_controls(self.page, window, cx);
+        self.apply_appearance(window, cx);
+        window.refresh();
+        cx.notify();
+    }
+
+    pub(crate) fn reset_file_list(&mut self, cx: &mut Context<Self>) {
+        self.change_settings(
+            |pref| {
+                pref.folders_first = false;
+                pref.drag_extra_width = None;
+                if let Some(columns) = &mut pref.file_columns {
+                    columns.hide_modified = false;
+                    columns.hide_size = false;
+                    columns.auto_name_extra_width = None;
+                    if *columns == Default::default() {
+                        pref.file_columns = None;
+                    }
+                }
+            },
+            cx,
+        );
+        self.mount_drag_slider(cx);
+        cx.notify();
+    }
+
     fn mount_drag_slider(&mut self, cx: &mut Context<Self>) {
         let width = self.settings.values.drag_extra_width.unwrap_or(32);
         let slider = cx.new(|_| {
@@ -315,6 +355,9 @@ impl Explorer {
         let subscription = cx.subscribe(&slider, |this, _, event: &SliderEvent, cx| match event {
             SliderEvent::Change(_) => cx.notify(),
             SliderEvent::Release(value) => {
+                if this.settings.values.drag_extra_width.is_none() {
+                    return;
+                }
                 this.change_settings(
                     |prefs| prefs.drag_extra_width = Some(value.end().round() as u32),
                     cx,
@@ -324,14 +367,36 @@ impl Explorer {
         self.settings.drag_slider = Some((slider, subscription));
     }
 
+    pub(crate) fn watch_index_progress(&mut self, cx: &mut Context<Self>) {
+        if self.page != Some(InternalPage::Index)
+            || !cx
+                .try_global::<crate::index::manager::Service>()
+                .is_some_and(|s| s.state().busy())
+        {
+            self.settings.index_progress = None;
+        } else if self.settings.index_progress.is_none() {
+            self.settings.index_progress = Some(cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(250))
+                        .await;
+                    if this.update(cx, |_, cx| cx.notify()).is_err() {
+                        break;
+                    }
+                }
+            }));
+        }
+    }
+
     pub(crate) fn settings_controls(
         &mut self,
         page: Option<InternalPage>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.watch_index_progress(cx);
         self.mount_keyboard(page == Some(InternalPage::Shortcuts), window, cx);
-        if page == Some(InternalPage::Interaction) {
+        if page == Some(InternalPage::Files) {
             if self.settings.drag_slider.is_none() {
                 self.mount_drag_slider(cx);
             }
@@ -339,7 +404,7 @@ impl Explorer {
             self.settings.drag_slider = None;
         }
         if page != Some(InternalPage::Appearance) {
-            self.settings.controls = Default::default();
+            self.mount_design(window, cx);
             self.settings.slider = None;
             self.settings.accent_picker = None;
             if self.settings.preview.take().is_some() {
@@ -417,8 +482,8 @@ impl Explorer {
     fn update_folder_order(&mut self, before: bool, cx: &mut Context<Self>) {
         let folders_first = self.settings.values.folders_first;
         if before != folders_first {
-            for id in self.listings.keys().copied().collect::<Vec<_>>() {
-                let view = self.listings.get_mut(&id).unwrap();
+            for id in self.tabs.entries().map(|(id, _)| id).collect::<Vec<_>>() {
+                let view = self.tabs.listing_mut(id).unwrap();
                 view.sort.folders_first = folders_first;
                 if view.is_directory() && view.unfiltered_rows().len() > 1 {
                     self.resort(id, cx);

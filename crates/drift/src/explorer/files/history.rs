@@ -1,17 +1,18 @@
 //! One history across the window's tabs. A replay consumes the same
 //! completion data as a new operation, including fresh Recycle Bin IDs.
-use super::*;
+use super::Change;
 use crate::filesystem::Transfer;
+use crate::localization::{Message, text};
 use drift_core::v1::{
-    DeleteItems, FilePlacement, ItemTarget, ReturnItems, TransferResult, TrashItems,
-    delete_items::Mode, drop_items::Effect as DropEffect, transfer_result::Receipt,
+    ActionError, ActionResult, DeleteItems, FilePlacement, ItemTarget, ReturnItems, TransferResult,
+    TrashItems, delete_items::Mode, drop_items::Effect as DropEffect, transfer_result::Receipt,
 };
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 const LIMIT: usize = 30;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Direction {
+pub(in crate::explorer) enum Direction {
     Undo,
     Redo,
 }
@@ -21,37 +22,6 @@ impl Direction {
         match self {
             Self::Undo => text::FILE_UNDO_DONE,
             Self::Redo => text::FILE_REDO_DONE,
-        }
-    }
-}
-
-// Only the facts needed to bind a receipt survive dispatch. In particular,
-// a move without the old path must never become a copy whose inverse deletes.
-pub(super) enum Change {
-    Copy,
-    Move,
-    Paste, // The clipboard owner determines the effect at execution time.
-    Create,
-    Delete(Mode, usize),
-    Restore(TrashItems),
-    Irreversible,
-}
-
-impl From<&Transfer> for Change {
-    fn from(request: &Transfer) -> Self {
-        match request {
-            Transfer::Delete(batch) => Self::Delete(batch.mode(), batch.items.len()),
-            Transfer::Restore(ids) => Self::Restore(ids.clone()),
-            Transfer::Purge(_) => Self::Irreversible,
-            Transfer::CreateFolder(_) => Self::Create,
-            Transfer::Rename(_) | Transfer::ReturnItems(_) => Self::Move,
-            Transfer::PasteInto(_) => Self::Paste,
-            Transfer::InternalDrop(drop) => match drop.effect() {
-                DropEffect::Move => Self::Move,
-                DropEffect::Copy => Self::Copy,
-                DropEffect::Unspecified => Self::Irreversible,
-            },
-            Transfer::Drop(_) => Self::Copy,
         }
     }
 }
@@ -76,8 +46,8 @@ impl Change {
                 let moved = group.items[0].previous.is_some();
                 match change {
                     Self::Paste => true,
-                    Self::Copy => !moved,
-                    Self::Move => moved,
+                    Self::Copy | Self::Internal(DropEffect::Copy) => !moved,
+                    Self::Rename(_) | Self::Return | Self::Internal(DropEffect::Move) => moved,
                     _ => false,
                 }
             }
@@ -157,7 +127,7 @@ impl FileHistory {
         &mut self,
         replay: Option<Direction>,
         reply: &mut TransferResult,
-        change: Change,
+        change: &Change,
     ) {
         let result = reply.result.unwrap_or_default();
         let partial = result.failure() == Some(ActionError::Partial);
@@ -228,26 +198,13 @@ impl FileHistory {
             _ => {}
         }
     }
-}
 
-impl Explorer {
-    pub(super) fn replay(&mut self, direction: Direction, window: &Window, cx: &mut Context<Self>) {
-        if self.file_work_pending() {
-            return self.notify(Notice::Message(text::FILE_OPERATION_BUSY), cx);
-        }
-        let Some(step) = self.file_history.stack(direction).back() else {
-            return self.notify(
-                Notice::Message(match direction {
-                    Direction::Undo => text::FILE_EMPTY_UNDO,
-                    Direction::Redo => text::FILE_EMPTY_REDO,
-                }),
-                cx,
-            );
-        };
-        let Some(request) = step.request() else {
-            return self.notify(Notice::Message(text::FILE_HISTORY_BLOCKED), cx);
-        };
-        self.start_transfer(self.listing_origin(), request, Some(direction), window, cx);
+    pub(super) fn request(&mut self, direction: Direction) -> Result<Transfer, Message> {
+        let step = self.stack(direction).back().ok_or(match direction {
+            Direction::Undo => text::FILE_EMPTY_UNDO,
+            Direction::Redo => text::FILE_EMPTY_REDO,
+        })?;
+        step.request().ok_or(text::FILE_HISTORY_BLOCKED)
     }
 }
 
@@ -275,7 +232,7 @@ mod tests {
         mut result: TransferResult,
     ) {
         result.result = Some(ActionResult::completed());
-        history.finish(dir, &mut result, change);
+        history.finish(dir, &mut result, &change);
     }
 
     fn created(id: u8) -> ItemTarget {
@@ -398,7 +355,7 @@ mod tests {
         );
         assert!(matches!(h.undo.back(), Some(Step::Blocked)));
         for (change, ids) in [
-            (Change::Irreversible, vec![vec![1]]),
+            (Change::Purge, vec![vec![1]]),
             (Change::Delete(Mode::Recycle, 2), vec![vec![1], vec![1]]),
             (Change::Delete(Mode::Permanent, 1), vec![vec![1]]),
         ] {
@@ -415,7 +372,7 @@ mod tests {
         }
         let mut interrupted = TransferResult::created(created(1), None);
         interrupted.result = None;
-        h.finish(None, &mut interrupted, Change::Create);
+        h.finish(None, &mut interrupted, &Change::Create);
         assert!(matches!(h.undo.back(), Some(Step::Blocked)));
     }
 
@@ -464,7 +421,7 @@ mod tests {
         let mut partial = restored(4, Some(created(1)));
         partial.result = Some(ActionResult::failed(ActionError::Partial));
         let mut history = FileHistory::default();
-        history.finish(None, &mut partial, Change::from(&request));
+        history.finish(None, &mut partial, &Change::from(&request));
         let Some(Transfer::Delete(delete)) = history.undo.back().and_then(Step::request) else {
             panic!("expected only the verified restore");
         };
@@ -475,7 +432,7 @@ mod tests {
     fn cancellation_keeps_the_tip_but_permanent_deletion_or_merge_blocks_older_work() {
         for change in [
             Change::Delete(Mode::Permanent, 1),
-            Change::Irreversible,
+            Change::Purge,
             Change::Paste,
         ] {
             let mut h = FileHistory::default();
@@ -491,7 +448,7 @@ mod tests {
                     result: Some(ActionResult::cancelled()),
                     ..Default::default()
                 },
-                Change::Delete(Mode::Recycle, 1),
+                &Change::Delete(Mode::Recycle, 1),
             );
             assert!(matches!(h.undo.back(), Some(Step::Recycle(_))));
             assert!(h.redo.is_empty());

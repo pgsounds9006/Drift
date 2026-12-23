@@ -2,8 +2,10 @@
 mod artwork;
 mod layout;
 mod render;
-pub(crate) use artwork::RowIcon;
+use artwork::RowIcon;
 use layout::{MenuSize, Wrap};
+#[cfg(feature = "onboarding")]
+pub(crate) use render::removal_demo;
 use std::{
     cell::{Cell, RefCell},
     path::PathBuf,
@@ -79,7 +81,7 @@ pub struct Section {
 
 // Local gestures never become external command identifiers.
 #[derive(Clone, Copy)]
-pub(crate) enum Command {
+enum Command {
     Open,
     OpenTab,
     Reveal,
@@ -92,7 +94,7 @@ pub(crate) enum Command {
     Run(MenuChoice),
 }
 
-pub(crate) fn local_actions(
+fn local_actions(
     kind: MenuKind,
     pinned: Option<bool>,
     mutable: bool,
@@ -136,52 +138,10 @@ pub(crate) fn popup(window: &Window, cx: &App, menu: PopupMenu) -> PopupMenu {
     MenuSize::root(window, cx, px(0.), std::iter::empty()).apply(menu)
 }
 
-pub(crate) fn command_row(
-    label: String,
-    enabled: bool,
-    checked: bool,
-    icon: RowIcon,
-    wrap: Option<Wrap>,
-    decorate: impl Fn(gpui_kit::Div, &App) -> gpui_kit::Div + 'static,
-) -> PopupMenuItem {
-    let name = label.clone();
-    PopupMenuItem::element(move |window, cx| {
-        let height = wrap.map_or(ROW_HEIGHT * zoom(window), |w| w.height);
-        let row = div()
-            .flex()
-            .items_center()
-            .flex_1()
-            .min_w(px(0.))
-            .min_h(height)
-            // Match the kit's submenu icon-to-label gap.
-            .gap_x_1()
-            .cursor(if enabled {
-                CursorStyle::Arrow
-            } else {
-                CursorStyle::OperationNotAllowed
-            })
-            .child(icon.render(enabled))
-            .child(
-                layout::label()
-                    .flex_1()
-                    .min_w(px(0.))
-                    .when_some(wrap, |el, w| el.max_w(w.limit))
-                    .child(name.clone()),
-            );
-        decorate(row, cx)
-    })
-    // The kit's normal slot accepts single-color SVGs only. Use the row's
-    // own fixed slot for both full-color artwork and themed symbols.
-    .icon(Icon::empty().hidden().invisible())
-    .accessibility_label(label)
-    .checked(checked)
-    .disabled(!enabled)
-}
-
 pub struct MenuSession {
     pub view: Entity<PopupMenu>,
     pub position: Point<Pixels>,
-    pub row_targets: Option<Vec<u64>>,
+    row_targets: Option<Vec<u64>>,
     focus: gpui_kit::FocusHandle,
     _dismiss: Subscription,
     _load: Vec<Task<()>>,
@@ -189,6 +149,12 @@ pub struct MenuSession {
 }
 
 impl MenuSession {
+    pub(crate) fn targets_row(&self, matches: impl Fn(u64) -> bool) -> bool {
+        self.row_targets
+            .as_ref()
+            .is_some_and(|rows| rows.iter().copied().any(matches))
+    }
+
     #[cfg(test)]
     pub(crate) fn measurement(&self) -> (usize, bool, bool) {
         let content = self.contents.borrow();
@@ -239,7 +205,8 @@ impl Selection {
             if let Command::Run(choice) = command
                 && let Some(actions) = &self.actions
             {
-                this.watch_action(actions.invoke(choice), window, cx);
+                this.feedback
+                    .watch_action(actions.invoke(choice), window, cx);
             }
             this.close_menu(window, cx);
             match command {
@@ -399,17 +366,17 @@ impl Explorer {
         cx: &Context<Self>,
     ) -> impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static {
         let scan = self.active().scan_id;
-        let origin = self.listing_origin();
+        let origin = self.tabs.origin();
         cx.listener(move |this, event: &MouseDownEvent, window, cx| {
             cx.stop_propagation();
             let targets_row = matches!(target, Target::Entry(_) | Target::Search(_));
-            if this.session.active_tab_id != origin.tab()
+            if this.tabs.active_id() != origin.tab()
                 || this.active().scan_id != scan
-                || (targets_row && this.listing_origin() != origin)
+                || (targets_row && this.tabs.origin() != origin)
             {
                 return;
             }
-            let view = this.listings.get_mut(&origin.tab()).unwrap();
+            let view = this.tabs.listing_mut(origin.tab()).unwrap();
             let kind = match target {
                 Target::Entry(ref row) => {
                     let ordinal = row.ordinal;
@@ -461,7 +428,7 @@ impl Explorer {
             } else {
                 Vec::new()
             };
-            this.pressed = None;
+            this.gesture.cancel_press();
             let position = event.position;
             let popup = PopupMenu::build(window, cx, |menu, window, cx| popup(window, cx, menu));
             platform::redraw_on_change(&popup, window, cx);

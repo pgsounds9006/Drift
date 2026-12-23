@@ -48,13 +48,11 @@ struct Gauge {
 }
 
 impl Gauge {
-    fn new(options: &Design) -> Self {
+    fn new(options: &design::Resolved) -> Self {
         Self {
-            width: design::GAUGE_WIDTH.pixels(options),
-            height: design::GAUGE_HEIGHT.pixels(options),
-            slope: (design::GAUGE_ANGLE.value(options) as f32)
-                .to_radians()
-                .tan(),
+            width: options.gauge_width,
+            height: options.gauge_height,
+            slope: options.gauge_angle_radians.tan(),
         }
     }
 
@@ -74,15 +72,15 @@ impl Gauge {
     }
 }
 
-fn slash(space: DriveSpace, options: &Design) -> impl IntoElement + use<> {
+fn slash(space: DriveSpace, options: &design::Resolved) -> impl IntoElement + use<> {
     let gauge = Gauge::new(options);
     let width = gauge.width + gauge.height * gauge.slope;
     let free = space.total - space.used;
-    let threshold = design::LOW_SPACE.value(options);
+    let threshold = options.low_space_percent;
     let color = if u128::from(free) * 100 <= u128::from(space.total) * u128::from(threshold) {
         rgb(USAGE_LOW_SPACE)
     } else {
-        rgb(USAGE_FILL).opacity(design::GAUGE_OPACITY.fraction(options))
+        rgb(USAGE_FILL).opacity(options.gauge_opacity)
     };
     canvas(
         |_, _, _| (),
@@ -117,12 +115,12 @@ fn slash(space: DriveSpace, options: &Design) -> impl IntoElement + use<> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Design, Gauge, USAGE_SLASH_BORDER};
+    use super::{Gauge, USAGE_SLASH_BORDER, design};
     use gpui_kit::{point, px};
 
     #[test]
     fn gauge_has_horizontal_ends_and_a_constant_fill_width_at_every_level() {
-        let gauge = Gauge::new(&Design::default());
+        let gauge = Gauge::new(&design::Resolved::new(&Default::default()));
         let origin = point(px(0.), px(0.));
         let [left, right, top_right, top_left] = gauge.contour(origin, px(0.), 1.);
         assert_eq!(right - left, point(px(7.), px(0.)));

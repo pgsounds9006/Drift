@@ -53,7 +53,7 @@ fn filter_tracks_batches_and_escape_restores_the_original_list(cx: &mut TestAppC
         assert!(filter.top() >= address.bottom());
         assert_eq!(filter.size.height, address.size.height);
         assert_eq!(view.address.read(cx).value().as_ref(), LOCAL);
-        assert_eq!(view.session.tabs.len(), 1);
+        assert_eq!(view.tabs.ordered().len(), 1);
         w.press("ctrl-c", cx);
         assert!(app.commands.is_empty() && app.copied.borrow().is_empty());
         w.click(("entry-name", 2_u64), cx);
@@ -150,7 +150,7 @@ fn internal_pages_isolate_search_commands_and_restore_the_live_query(cx: &mut Te
         assert!(w.try_find("query-bar").is_none());
         assert!(w.try_find("new-search").is_none());
         assert!(w.try_find("drift://history").is_none());
-        w.click("drift://settings/tabs", cx);
+        w.click("drift://settings/navigation", cx);
     })
     .unwrap();
     cx.update_window(app.window.into(), |_, w, cx| {
@@ -172,9 +172,9 @@ fn internal_pages_isolate_search_commands_and_restore_the_live_query(cx: &mut Te
         w.render_frame(cx);
         let view = app.view.read(cx);
         assert!(view.page.is_none());
-        assert_eq!(view.session.tabs.len(), 2);
+        assert_eq!(view.tabs.ordered().len(), 2);
         assert_eq!(
-            view.session.active_tab().unwrap().search().unwrap().query,
+            view.tabs.active_tab().unwrap().search().unwrap().query,
             "견적"
         );
         assert!(w.find(("result", 0_usize)).selected().unwrap());
@@ -203,7 +203,7 @@ fn global_search_keeps_native_targets_and_the_origin_across_reveal(cx: &mut Test
         assert!(w.try_find("tree-divider").is_none());
         assert!(w.try_find("new-search").is_some());
         let contents = w
-            .find(("tab-contents", app.view.read(cx).session.active_tab_id))
+            .find(("tab-contents", app.view.read(cx).tabs.active_id()))
             .bounds();
         assert_eq!(contents.left(), w.find("tabs").bounds().right());
         assert_eq!(contents.right(), w.viewport_size().width);
@@ -262,7 +262,7 @@ fn global_search_keeps_native_targets_and_the_origin_across_reveal(cx: &mut Test
             w.find("results").bounds().top()
         );
         let view = app.view.read(cx);
-        let tab = view.session.active_tab_id;
+        let tab = view.tabs.active_id();
         let title = w.find(("tab-title", tab));
         let hint = w.find(("tab-parent", tab));
         assert_eq!(title.label(), Some("견적"));
@@ -280,6 +280,13 @@ fn global_search_keeps_native_targets_and_the_origin_across_reveal(cx: &mut Test
         assert!(parent.bounds().bottom() <= cell.bottom());
         assert!(parent.bounds().right() <= cell.right());
         assert_eq!(w.find("item-heading").bounds().size.width, cell.size.width);
+        assert_eq!(
+            w.find("sort-location").label(),
+            Some(view.locale.text(text::COLUMN_LOCATION))
+        );
+        assert!(w.find("sort-modified").visible() && w.find("sort-size").visible());
+        assert!(w.try_find("sort-time").is_none());
+        assert!(w.try_find("file-columns").is_none());
         assert_eq!(
             w.find(("entry-location", 1_u64)).label(),
             Some(r"\\server\영업팀\")
@@ -356,7 +363,7 @@ fn global_search_keeps_native_targets_and_the_origin_across_reveal(cx: &mut Test
         assert_eq!(app.view.read(cx).path(), PathBuf::from(r"D:\견적"));
         // Put the origin last. Closing the first tab must skip both result folders.
         app.view.update(cx, |v, cx| {
-            let tab_id = v.session.tabs[0].id;
+            let tab_id = v.tabs.ordered()[0].id;
             v.dispatch(
                 drift_core::v1::event::Action::MoveTab(drift_core::v1::MoveTab { tab_id, gap: 4 }),
                 w,
@@ -366,16 +373,13 @@ fn global_search_keeps_native_targets_and_the_origin_across_reveal(cx: &mut Test
         w.press("ctrl-1", cx);
         w.render_frame(cx);
         let v = app.view.read(cx);
-        assert_eq!(
-            v.session.active_tab().unwrap().search().unwrap().query,
-            "견적"
-        );
+        assert_eq!(v.tabs.active_tab().unwrap().search().unwrap().query, "견적");
         assert_eq!(v.active().selection.single(), Some(2));
         w.press("escape", cx);
         let view = app.view.read(cx);
         assert_eq!(view.active().selection.single(), Some(8));
         assert_eq!(view.path(), PathBuf::from(LOCAL));
-        assert_eq!(view.session.tabs.len(), 3);
+        assert_eq!(view.tabs.ordered().len(), 3);
     })
     .unwrap();
 }
@@ -464,7 +468,7 @@ fn search_tab_reorders_without_restarting_or_pinning_the_origin(cx: &mut TestApp
         w.render_frame(cx);
         w.press("down", cx);
         w.render_frame(cx);
-        let session = &app.view.read(cx).session;
+        let session = app.view.read(cx).tabs.state();
         let first = session.tabs[0].id;
         let search = session.active_tab_id;
         let start = w.find(("tab", search)).bounds().center();
@@ -472,8 +476,8 @@ fn search_tab_reorders_without_restarting_or_pinning_the_origin(cx: &mut TestApp
         w.drag(start, top, cx);
         w.render_frame(cx);
         let view = app.view.read(cx);
-        assert_eq!(view.session.tabs[0].id, search);
-        assert_eq!(view.session.active_tab_id, search);
+        assert_eq!(view.tabs.ordered()[0].id, search);
+        assert_eq!(view.tabs.active_id(), search);
         assert_eq!(
             view.active().displayed,
             crate::listing::SnapshotId::Query(request.query_id)
@@ -485,12 +489,21 @@ fn search_tab_reorders_without_restarting_or_pinning_the_origin(cx: &mut TestApp
         w.drag(w.find(("tab", search)).bounds().center(), tree, cx);
         w.render_frame(cx);
         assert_eq!(app.view.read(cx).tree.shortcut_count(), 0);
+        w.press("ctrl-l", cx);
+        w.input(r"C:\ac", cx);
+        w.press("left", cx);
+        w.render_frame(cx);
         let blank = w.find("tab-blank").bounds().center();
         w.drag(w.find(("tab", search)).bounds().center(), blank, cx);
         w.render_frame(cx);
         let view = app.view.read(cx);
-        assert_eq!(view.session.active_tab_id, first);
-        assert_eq!(view.session.tabs[2].id, search);
+        assert_eq!(view.tabs.active_id(), first);
+        assert_eq!(view.tabs.ordered()[2].id, search);
+        w.input("b", cx);
+        assert_eq!(
+            app.view.read(cx).address.read(cx).value().as_ref(),
+            r"C:\abc"
+        );
         w.press("ctrl-3", cx);
         w.render_frame(cx);
         assert!(w.find(("result", 1_usize)).selected().unwrap());
@@ -650,7 +663,7 @@ fn late_search_is_discarded_and_far_scroll_requests_only_visible_pages(cx: &mut 
     );
     cx.update_window(app.window.into(), |_, w, cx| {
         w.press("escape", cx);
-        assert_eq!(app.view.read(cx).session.tabs.len(), 1);
+        assert_eq!(app.view.read(cx).tabs.ordered().len(), 1);
     })
     .unwrap();
     cx.run_until_parked();
@@ -741,6 +754,8 @@ fn search_availability_preserves_toolbar_and_filter_while_offline(cx: &mut TestA
             w.render_frame(cx);
             assert_eq!(w.find("new-search").bounds(), bounds);
             assert_eq!(w.find("new-search").disabled(), Some(true));
+            let reason = app.view.read(cx).locale.text(text::SEARCH_NOT_INSTALLED);
+            assert!(w.find("new-search").label().unwrap().ends_with(reason));
             w.hover("new-search", cx);
             bounds
         })
@@ -749,16 +764,14 @@ fn search_availability_preserves_toolbar_and_filter_while_offline(cx: &mut TestA
     cx.run_until_parked();
     cx.update_window(app.window.into(), |_, w, cx| {
         w.render_frame(cx);
-        assert!(
-            w.find("search-hint")
-                .label()
-                .unwrap()
-                .contains("Everything")
+        assert_eq!(
+            w.find("search-hint").label(),
+            Some(app.view.read(cx).locale.text(text::SEARCH_NOT_INSTALLED))
         );
         let link = w.find("everything-download").bounds();
         w.pointer_down(bounds.center(), MouseButton::Left, cx);
         w.pointer_up(bounds.center(), MouseButton::Left, cx);
-        assert_eq!(app.view.read(cx).session.tabs.len(), 1);
+        assert_eq!(app.view.read(cx).tabs.ordered().len(), 1);
         w.pointer_move(link.center(), None, cx);
         w.render_frame(cx);
         w.click("everything-download", cx);
@@ -781,8 +794,10 @@ fn search_availability_preserves_toolbar_and_filter_while_offline(cx: &mut TestA
             w.find("search-hint").label(),
             Some(app.view.read(cx).locale.text(text::SEARCH_STOPPED))
         );
+        let reason = w.find("search-hint").label().unwrap().to_owned();
+        assert!(w.find("new-search").label().unwrap().ends_with(&reason));
         assert!(w.try_find("everything-download").is_none());
-        assert_eq!(app.view.read(cx).session.tabs.len(), 1);
+        assert_eq!(app.view.read(cx).tabs.ordered().len(), 1);
         assert!(app.searches.is_empty());
     })
     .unwrap();
@@ -873,6 +888,59 @@ fn review_filter_refresh_does_not_retarget_a_click(cx: &mut TestAppContext) {
             );
         }
     }
+}
+
+#[gpui_kit::test]
+fn refreshed_search_retires_row_inputs_even_at_the_same_path_and_position(cx: &mut TestAppContext) {
+    let app = open(cx, &[LOCAL]);
+    scan(&app, vec![]);
+    cx.run_until_parked();
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.press("ctrl-p", cx);
+        w.render_frame(cx);
+        w.input("notes", cx);
+    })
+    .unwrap();
+    let results = |cx: &mut TestAppContext| {
+        app.busy_after_ms(cx, 180);
+        let (req, tx) = app.searches.try_recv().unwrap();
+        tx.try_send(page(&req, vec![hit(r"C:\notes.txt", false)]))
+            .unwrap();
+        cx.run_until_parked();
+        req.query_id
+    };
+    let first = results(cx);
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        w.click(("result", 0_usize), cx);
+        w.press("f2", cx);
+        w.render_frame(cx);
+        w.input("draft", cx);
+        app.view.update(cx, |view, cx| {
+            assert!(view.rename.edit().is_some());
+            view.refresh_search(view.tabs.origin(), cx);
+            assert!(view.rename.edit().is_none());
+        });
+    })
+    .unwrap();
+    assert_ne!(first, results(cx));
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        assert!(w.try_find("rename-input").is_none());
+        w.click_with_options(
+            ("result", 0_usize),
+            ClickOptions::new().with_button(MouseButton::Right),
+            cx,
+        );
+        w.render_frame(cx);
+        app.view.update(cx, |view, cx| {
+            assert!(view.menu_session.is_some());
+            view.refresh_search(view.tabs.origin(), cx);
+            assert!(view.menu_session.is_none());
+        });
+        assert!(app.transfers.is_empty());
+    })
+    .unwrap();
 }
 
 #[gpui_kit::test]

@@ -1,19 +1,11 @@
 use gpui_kit::{
-    App, Bounds, Div, Entity, Pixels, Point, Window, anchored,
-    base::TestSupportExt,
-    component::{ActiveTheme, menu::PopupMenu},
-    div,
-    prelude::*,
-    px, svg,
+    App, Bounds, Div, Entity, Pixels, Point, Window, anchored, base::TestSupportExt,
+    component::menu::PopupMenu, div, prelude::*, px, svg,
 };
 use std::{cell::Cell, rc::Rc};
 
 use super::player::Frame;
-use crate::{
-    localization::Locale,
-    menu::{self, Command, RowIcon},
-};
-use drift_core::v1::MenuKind;
+use crate::{localization::Locale, menu};
 
 // Use the app's menu and its measured row, without binding any shell actions.
 pub(super) struct Removal {
@@ -27,35 +19,7 @@ impl Removal {
     pub fn new(origin: Point<Pixels>, locale: Locale, window: &mut Window, cx: &mut App) -> Self {
         let target = Rc::new(Cell::new(None));
         let hovered = Rc::new(Cell::new(false));
-        let menu = PopupMenu::build(window, cx, |menu, window, cx| {
-            let mut menu = menu::popup(window, cx, menu);
-            for (name, command) in menu::local_actions(MenuKind::Folder, Some(true), false, false) {
-                let target = target.clone();
-                let hovered = hovered.clone();
-                menu = menu.item(menu::command_row(
-                    locale.text(name).into(),
-                    true,
-                    false,
-                    RowIcon::local(command, MenuKind::Folder),
-                    None,
-                    move |row, cx| {
-                        if !matches!(command, Command::Unpin) {
-                            return row;
-                        }
-                        let target = target.clone();
-                        row.when(hovered.get(), |row| {
-                            row.rounded(cx.theme().radius)
-                                .bg(cx.theme().accent)
-                                .text_color(cx.theme().accent_foreground)
-                        })
-                        .on_children_prepainted(move |children, _, _| {
-                            target.set(children.last().copied());
-                        })
-                    },
-                ));
-            }
-            menu
-        });
+        let menu = menu::removal_demo(locale, target.clone(), hovered.clone(), window, cx);
         Self {
             origin,
             menu,

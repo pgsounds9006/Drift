@@ -1,11 +1,65 @@
 use super::*;
 
 #[gpui_kit::test]
+fn closing_a_background_tab_preserves_the_active_query_caret_and_selection(
+    cx: &mut TestAppContext,
+) {
+    let app = open(cx, &[LOCAL, r"D:\other"]);
+    let (_, other) = app.requests.try_recv().unwrap();
+    let (_, pending) = app.requests.try_recv().unwrap();
+    cx.update_window(app.window.into(), |_, w, cx| {
+        let background = app.view.read(cx).tabs.active_id();
+        let first = app.view.read(cx).tabs.ordered()[0].id;
+        w.press("ctrl-p", cx);
+        w.render_frame(cx);
+        w.input("ac", cx);
+        w.press("left", cx);
+        w.render_frame(cx);
+        let view = app.view.read(cx);
+        let active = view.tabs.active_id();
+        let input = view.active().field.as_ref().unwrap().input.clone();
+        assert_eq!(input.read(cx).selected_range(), 1..1);
+
+        w.click_with_options(
+            ("tab", background),
+            ClickOptions::new().with_button(MouseButton::Middle),
+            cx,
+        );
+        w.render_frame(cx);
+        let view = app.view.read(cx);
+        assert_eq!(view.tabs.active_id(), active);
+        assert!(view.tabs.listing(background).is_none());
+        assert_eq!(input.read(cx).selected_range(), 1..1);
+        w.input("b", cx);
+        assert_eq!(input.read(cx).value().as_ref(), "abc");
+
+        w.press("shift-left", cx);
+        assert_eq!(input.read(cx).selected_range(), 1..2);
+        w.render_frame(cx);
+        w.hover(("tab", first), cx);
+        w.render_frame(cx);
+        w.click(("close", first), cx);
+        w.render_frame(cx);
+        assert_eq!(app.view.read(cx).tabs.ordered().len(), 1);
+        w.input("d", cx);
+        assert_eq!(input.read(cx).value().as_ref(), "adc");
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(pending.is_closed() && other.is_closed());
+}
+
+#[gpui_kit::test]
 fn vertical_tabs_reveal_the_active_row_and_keep_new_in_the_title_bar(cx: &mut TestAppContext) {
     let app = open(cx, &[LOCAL]);
     cx.update_window(app.window.into(), |_, window, cx| {
         window.render_frame(cx);
-        let first = app.view.read(cx).session.active_tab_id;
+        let first = app.view.read(cx).tabs.active_id();
+        // A rejected close must not discard the only listing or cancel its scan.
+        app.view.update(cx, |view, cx| {
+            view.dispatch(drift_core::v1::event::Action::CloseTab(first), window, cx);
+        });
+        assert!(app.view.read(cx).active().scan.is_some());
         let plus = window.find("new").bounds();
         let search = window.find("new-search").bounds();
         assert!(search.left() > plus.right() + px(30.));
@@ -34,7 +88,7 @@ fn vertical_tabs_reveal_the_active_row_and_keep_new_in_the_title_bar(cx: &mut Te
         for count in 2..=24 {
             window.click("new", cx);
             window.render_frame(cx);
-            let session = &app.view.read(cx).session;
+            let session = app.view.read(cx).tabs.state();
             assert_eq!(session.tabs.len(), count);
             assert_eq!(session.active_tab_id, session.tabs.last().unwrap().id);
             let row = window.find(("tab", session.active_tab_id));
@@ -46,7 +100,7 @@ fn vertical_tabs_reveal_the_active_row_and_keep_new_in_the_title_bar(cx: &mut Te
             );
             assert_eq!(window.find("new").bounds(), plus);
         }
-        let last = app.view.read(cx).session.active_tab_id;
+        let last = app.view.read(cx).tabs.active_id();
         let place = window.find("place-1").bounds();
         let before = window.find(("tab", last)).bounds();
         window.scroll(
@@ -58,10 +112,10 @@ fn vertical_tabs_reveal_the_active_row_and_keep_new_in_the_title_bar(cx: &mut Te
         assert!(window.find(("tab", last)).bounds().top() > before.top());
         assert_eq!(window.find("place-1").bounds(), place);
         assert_eq!(window.find("settings").bounds(), settings);
-        assert_eq!(app.view.read(cx).session.active_tab_id, last);
+        assert_eq!(app.view.read(cx).tabs.active_id(), last);
         window.press("ctrl-1", cx);
         window.render_frame(cx);
-        let second = app.view.read(cx).session.tabs[1].id;
+        let second = app.view.read(cx).tabs.ordered()[1].id;
         assert!(window.find(("tab", first)).bounds().top() >= list.top());
         assert!(
             window.find(("tab", first)).bounds().bottom()
@@ -73,9 +127,9 @@ fn vertical_tabs_reveal_the_active_row_and_keep_new_in_the_title_bar(cx: &mut Te
             cx,
         );
         window.render_frame(cx);
-        assert_eq!(app.view.read(cx).session.active_tab_id, first);
+        assert_eq!(app.view.read(cx).tabs.active_id(), first);
         window.click(("close", first), cx);
-        assert_eq!(app.view.read(cx).session.tabs.len(), 22);
+        assert_eq!(app.view.read(cx).tabs.ordered().len(), 22);
         window.press("ctrl-9", cx);
         window.render_frame(cx);
     })
@@ -83,7 +137,7 @@ fn vertical_tabs_reveal_the_active_row_and_keep_new_in_the_title_bar(cx: &mut Te
     cx.simulate_window_resize(app.window.into(), size(px(540.), px(320.)));
     cx.update_window(app.window.into(), |_, window, cx| {
         window.render_frame(cx);
-        let active = app.view.read(cx).session.active_tab_id;
+        let active = app.view.read(cx).tabs.active_id();
         let list = window.find("tabs").bounds();
         let row = window.find(("tab", active)).bounds();
         assert!(
@@ -93,11 +147,18 @@ fn vertical_tabs_reveal_the_active_row_and_keep_new_in_the_title_bar(cx: &mut Te
         assert!(window.find(("tab-title", active)).bounds().size.width > px(0.));
         window.press("ctrl-t", cx);
         window.render_frame(cx);
-        assert_eq!(app.view.read(cx).session.tabs.len(), 23);
+        assert_eq!(app.view.read(cx).tabs.ordered().len(), 23);
         window.press("ctrl-w", cx);
-        assert_eq!(app.view.read(cx).session.tabs.len(), 22);
+        assert_eq!(app.view.read(cx).tabs.ordered().len(), 22);
     })
     .unwrap();
+    // Closing both background and active tabs should cancel just their reads,
+    // even though every tab here points at the same folder.
+    cx.run_until_parked();
+    let mut scans = std::iter::from_fn(|| app.requests.try_recv().ok());
+    assert!(scans.next().unwrap().1.is_closed());
+    assert!(scans.next().unwrap().1.is_closed());
+    assert_eq!(scans.filter(|(_, tx)| !tx.is_closed()).count(), 22);
 }
 
 #[gpui_kit::test]
@@ -109,8 +170,8 @@ fn tab_drop_uses_tab_identity_inside_strip_and_folder_only_in_tree(cx: &mut Test
         let ids = |cx: &gpui_kit::App| {
             app.view
                 .read(cx)
-                .session
                 .tabs
+                .ordered()
                 .iter()
                 .map(|t| t.id)
                 .collect::<Vec<_>>()
@@ -173,11 +234,11 @@ fn tab_drop_uses_tab_identity_inside_strip_and_folder_only_in_tree(cx: &mut Test
         assert_eq!(ids(cx), original);
         drag(w, cx, a, blank.center(), false, "tab-gap");
         assert_eq!(ids(cx), [b, c, a]);
-        assert_eq!(app.view.read(cx).session.active_tab_id, c);
+        assert_eq!(app.view.read(cx).tabs.active_id(), c);
         let top = w.find(("tab", b)).bounds().center();
         drag(w, cx, c, top, false, "tab-gap");
         assert_eq!(ids(cx), [c, b, a]);
-        assert_eq!(app.view.read(cx).session.active_tab_id, c);
+        assert_eq!(app.view.read(cx).tabs.active_id(), c);
         assert_eq!(app.view.read(cx).tree.shortcut_count(), 0);
         let tree = w.find("places").bounds().center();
         // A tab is a source for pinning, never for deleting its folder.
@@ -200,7 +261,7 @@ fn tab_drop_uses_tab_identity_inside_strip_and_folder_only_in_tree(cx: &mut Test
         assert!(w.find("place-3").bounds().bottom() <= w.find("place-2").bounds().top());
         assert!(w.find("place-2").bounds().bottom() <= w.find("place-trash").bounds().top());
         w.press("ctrl-2", cx);
-        assert_eq!(app.view.read(cx).session.active_tab_id, b);
+        assert_eq!(app.view.read(cx).tabs.active_id(), b);
         assert!(app.requests.is_empty());
     })
     .unwrap();
@@ -211,7 +272,7 @@ fn ctrl_hints_use_the_same_slots_and_targets_as_the_first_nine_tabs(cx: &mut Tes
     let app = open(cx, &[LOCAL; 10]);
     cx.update_window(app.window.into(), |_, window, cx| {
         window.render_frame(cx);
-        let tabs = &app.view.read(cx).session.tabs;
+        let tabs = &app.view.read(cx).tabs.ordered();
         let (first, ninth, tenth) = (tabs[0].id, tabs[8].id, tabs[9].id);
         let icon = window.find(("tab-icon", first)).bounds();
         let name = window.find(("tab-title", first)).bounds();
@@ -246,7 +307,7 @@ fn ctrl_hints_use_the_same_slots_and_targets_as_the_first_nine_tabs(cx: &mut Tes
         );
         window.key_down("9", false, cx);
         window.key_up("9", cx);
-        assert_eq!(app.view.read(cx).session.active_tab_id, ninth);
+        assert_eq!(app.view.read(cx).tabs.active_id(), ninth);
         window.render_frame(cx);
         assert!(window.find(("tab-terminal", ninth)).visible());
         assert!(window.find(("tab-icon", tenth)).visible());
@@ -267,7 +328,7 @@ fn ctrl_buttons_act_on_the_same_tab_as_the_keyboard(cx: &mut TestAppContext) {
     let app = open(cx, &[LOCAL]);
     cx.update_window(app.window.into(), |_, w, cx| {
         w.render_frame(cx);
-        let first = app.view.read(cx).session.active_tab_id;
+        let first = app.view.read(cx).tabs.active_id();
         w.change_modifiers(
             gpui_kit::Modifiers {
                 control: true,
@@ -282,17 +343,17 @@ fn ctrl_buttons_act_on_the_same_tab_as_the_keyboard(cx: &mut TestAppContext) {
             w.pointer_up(at, MouseButton::Left, cx);
             w.render_frame(cx);
             let view = app.view.read(cx);
-            assert_eq!(view.session.tabs.len(), 2);
+            assert_eq!(view.tabs.ordered().len(), 2);
             assert_eq!(view.active().search().is_some(), search);
-            let id = view.session.active_tab_id;
+            let id = view.tabs.active_id();
             assert_eq!(w.try_find(("tab-terminal", id)).is_some(), !search);
             assert!(w.try_find(("close-key", first)).is_none());
             let at = w.find(("close-key", id)).bounds().center();
             w.pointer_down(at, MouseButton::Left, cx);
             w.pointer_up(at, MouseButton::Left, cx);
             w.render_frame(cx);
-            assert_eq!(app.view.read(cx).session.active_tab_id, first);
-            assert_eq!(app.view.read(cx).session.tabs.len(), 1);
+            assert_eq!(app.view.read(cx).tabs.active_id(), first);
+            assert_eq!(app.view.read(cx).tabs.ordered().len(), 1);
         }
         assert!(app.terminals.is_empty());
     })
@@ -314,8 +375,8 @@ fn tab_captions_distinguish_matching_names_and_network_roots(cx: &mut TestAppCon
         let ids: Vec<_> = app
             .view
             .read(cx)
-            .session
             .tabs
+            .ordered()
             .iter()
             .map(|t| t.id)
             .collect();

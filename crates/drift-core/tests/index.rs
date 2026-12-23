@@ -267,6 +267,7 @@ fn offline_tree_and_index_share_a_page_but_not_a_revision_or_retry_policy() {
         };
         AnalysisNode {
             parent_id: 0,
+            directory_object_id: vec![],
             size: Some(FolderSize {
                 folder_id: id,
                 name,

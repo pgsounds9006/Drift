@@ -9,10 +9,14 @@ use image::RgbaImage;
 use windows::{
     Win32::{
         Graphics::Gdi::*,
+        Storage::FileSystem::{
+            FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_FLAGS_AND_ATTRIBUTES,
+        },
         UI::{
             Shell::{
                 PathIsNetworkPathW, PathParseIconLocationW, SHDefExtractIconW, SHFILEINFOW,
-                SHGFI_ADDOVERLAYS, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_SMALLICON, SHGetFileInfoW,
+                SHGFI_ADDOVERLAYS, SHGFI_FLAGS, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_SMALLICON,
+                SHGFI_USEFILEATTRIBUTES, SHGetFileInfoW,
             },
             WindowsAndMessaging::*,
         },
@@ -23,10 +27,28 @@ use windows::{
 // Ask the shell to composite the registered per-item overlay. Providers and
 // overlay slots vary by machine and can change for the same path on refresh.
 pub(super) fn item(path: &Path, pixels: u16) -> Option<RgbaImage> {
-    if !path.is_absolute()
-        || path.as_os_str().as_encoded_bytes().contains(&0)
-        || !(1..=256).contains(&pixels)
-    {
+    if !path.is_absolute() {
+        return None;
+    }
+    shell_icon(path, pixels, Default::default(), SHGFI_ADDOVERLAYS)
+}
+
+pub(super) fn kind(name: &Path, folder: bool, pixels: u16) -> Option<RgbaImage> {
+    let attributes = if folder {
+        FILE_ATTRIBUTE_DIRECTORY
+    } else {
+        FILE_ATTRIBUTE_NORMAL
+    };
+    shell_icon(name, pixels, attributes, SHGFI_USEFILEATTRIBUTES)
+}
+
+fn shell_icon(
+    path: &Path,
+    pixels: u16,
+    attributes: FILE_FLAGS_AND_ATTRIBUTES,
+    flags: SHGFI_FLAGS,
+) -> Option<RgbaImage> {
+    if path.as_os_str().as_encoded_bytes().contains(&0) || !(1..=256).contains(&pixels) {
         return None;
     }
     let mut info = SHFILEINFOW::default();
@@ -40,10 +62,10 @@ pub(super) fn item(path: &Path, pixels: u16) -> Option<RgbaImage> {
         };
         if SHGetFileInfoW(
             &HSTRING::from(path),
-            Default::default(),
+            attributes,
             Some(&mut info),
             size_of::<SHFILEINFOW>() as u32,
-            SHGFI_ICON | SHGFI_ADDOVERLAYS | size,
+            SHGFI_ICON | flags | size,
         ) == 0
         {
             return None;

@@ -94,7 +94,7 @@ fn volume_details_update_both_captions_but_only_the_tree_shows_usage(cx: &mut Te
             );
         });
         w.render_frame(cx);
-        let tabs = &app.view.read(cx).session.tabs;
+        let tabs = &app.view.read(cx).tabs.ordered();
         let (c, d) = (tabs[0].id, tabs[1].id);
         let row = w.find("place-2").bounds();
         let hint = w.within("place-2").find("place-parent").bounds();
@@ -210,7 +210,7 @@ fn volume_details_update_both_captions_but_only_the_tree_shows_usage(cx: &mut Te
         use crate::settings::design::*;
         app.view.update(cx, |view, cx| {
             for option in [GAUGE_HEIGHT, GAUGE_WIDTH, GAUGE_ANGLE] {
-                view.set_design(option, option.max, cx);
+                view.set_design(option, option.values().last().unwrap(), cx);
             }
             view.set_design(LOW_SPACE, 5, cx);
             view.set_design(GAUGE_OPACITY, 35, cx);

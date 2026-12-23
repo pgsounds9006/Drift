@@ -44,7 +44,7 @@ fn folder_order_and_widths_follow_the_path_across_restart(cx: &mut TestAppContex
     let next = open_with_store(cx, &[r"C:\OtherFolder", LOCAL], store());
     cx.update(|cx| {
         let view = next.view.read(cx);
-        for listing in view.listings.values() {
+        for (_, listing) in view.tabs.entries() {
             let local = listing.folder_key == crate::platform::path_key(LOCAL.as_ref());
             assert_eq!(listing.sort.column == crate::listing::Column::Size, local);
             assert_eq!(listing.sort.descending, local);
@@ -76,9 +76,9 @@ fn old_window_reopens_empty_search_and_links_history_to_a_later_tab(cx: &mut Tes
     let first = open_with_store(cx, &[] as &[&str], store());
     cx.update(|cx| {
         first.view.update(cx, |v, _| {
-            assert!(v.is_recent() && v.session.tabs.len() == 4);
-            assert_eq!(v.session.tabs[3].search().unwrap().query, "");
-            assert_eq!(v.session.tabs[3].return_to, None);
+            assert!(v.is_recent() && v.tabs.ordered().len() == 4);
+            assert_eq!(v.tabs.ordered()[3].search().unwrap().query, "");
+            assert_eq!(v.tabs.ordered()[3].return_to, None);
             v.flush_tabs();
         });
     });
@@ -133,13 +133,41 @@ fn invalid_or_ambiguous_tabs_cannot_overwrite_the_saved_file(cx: &mut TestAppCon
             Some(Store::new(dir.path().join("shortcuts.pb"))),
         );
         cx.update_window(app.window.into(), |_, w, cx| {
-            assert_eq!(app.view.read(cx).session.tabs.len(), 1);
+            assert_eq!(app.view.read(cx).tabs.ordered().len(), 1);
             w.press("ctrl-t", cx);
-            assert!(app.view.read(cx).tab_memory.is_none());
+            assert!(!app.view.read(cx).tabs.can_save());
         })
         .unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), corrupt);
     }
+}
+
+#[gpui_kit::test]
+fn a_search_burst_saves_one_current_window_after_input_settles(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::new(dir.path().join("shortcuts.pb"));
+    let mut tabs = store.sibling::<drift_core::v1::SavedTabs>("tabs.pb");
+    let app = open_with_store(cx, &[LOCAL], Some(store));
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.press("ctrl-p", cx);
+        w.render_frame(cx);
+        w.input("견", cx);
+    })
+    .unwrap();
+    app.busy_after_ms(cx, 150);
+    cx.update_window(app.window.into(), |_, w, cx| w.input("적", cx))
+        .unwrap();
+    app.busy_after_ms(cx, 150);
+    assert!(tabs.snapshot().unwrap().is_none());
+
+    // A resize does not schedule another save. The snapshot should still
+    // include it, even though it happened after the last keystroke.
+    cx.update(|cx| app.view.update(cx, |v, _| v.panes.tree = px(252.)));
+    app.busy_after_ms(cx, 100);
+    let saved = tabs.read(|_| true).unwrap();
+    assert_eq!(saved.tree_width, 252);
+    let state = saved.resume().unwrap();
+    assert_eq!(state.active_tab().unwrap().search().unwrap().query, "견적");
 }
 
 #[gpui_kit::test]
@@ -159,10 +187,10 @@ fn restart_keeps_duplicates_order_and_search_origin_without_scanning_inactive_ta
     cx.run_until_parked();
     cx.update_window(app.window.into(), |_, w, cx| {
         app.view.update(cx, |v, cx| {
-            let tab_id = v.session.active_tab_id;
+            let tab_id = v.tabs.active_id();
             v.dispatch(Action::MoveTab(MoveTab { tab_id, gap: 1 }), w, cx);
             // Close immediately, before the delayed write has started.
-            drop(v.tab_memory.take());
+            v.flush_tabs();
         });
     })
     .unwrap();
@@ -171,9 +199,9 @@ fn restart_keeps_duplicates_order_and_search_origin_without_scanning_inactive_ta
     cx.update_window(next.window.into(), |_, w, cx| {
         w.render_frame(cx);
         let v = next.view.read(cx);
-        assert_eq!(v.session.tabs.len(), 4);
-        assert_eq!(v.session.active_tab_id, v.session.tabs[1].id);
-        let dormant = &v.session.tabs[2];
+        assert_eq!(v.tabs.ordered().len(), 4);
+        assert_eq!(v.tabs.active_id(), v.tabs.ordered()[1].id);
+        let dormant = &v.tabs.ordered()[2];
         assert!(matches!(dormant.directory_load(), Some(Load::Dormant(_))));
         let read = drift_core::v1::read_resource::Query::Tab(drift_core::v1::ReadTabContext {
             tab: Some(drift_core::v1::TabRef {
@@ -191,7 +219,7 @@ fn restart_keeps_duplicates_order_and_search_origin_without_scanning_inactive_ta
             snapshot.selection.unwrap().state,
             Some(drift_core::v1::context_selection::State::Unavailable(_))
         ));
-        assert_eq!(v.session.active_tab_id, v.session.tabs[1].id);
+        assert_eq!(v.tabs.active_id(), v.tabs.ordered()[1].id);
         assert_eq!(
             v.active()
                 .field
@@ -211,7 +239,7 @@ fn restart_keeps_duplicates_order_and_search_origin_without_scanning_inactive_ta
     cx.update_window(next.window.into(), |_, w, cx| {
         w.press("ctrl-w", cx);
         let v = next.view.read(cx);
-        assert_eq!(v.session.active_tab_id, v.session.tabs[0].id);
+        assert_eq!(v.tabs.active_id(), v.tabs.ordered()[0].id);
         assert_eq!(v.path(), PathBuf::from(LOCAL));
         assert_eq!(next.requests.len(), 1);
         w.press("ctrl-2", cx);
@@ -251,6 +279,8 @@ fn folder_order_applies_to_open_and_new_tabs_without_reversing_groups_or_losing_
         w.click(("entry-name", 1_u64), cx);
         w.click("settings", cx);
         w.render_frame(cx);
+        w.click("drift://settings/files", cx);
+        w.render_frame(cx);
         w.click("folders-first", cx);
         w.press("escape", cx);
         app.view.update(cx, |v, cx| {
@@ -266,7 +296,12 @@ fn folder_order_applies_to_open_and_new_tabs_without_reversing_groups_or_losing_
     cx.run_until_parked();
     cx.update_window(app.window.into(), |_, w, cx| {
         let v = app.view.read(cx);
-        assert!(v.listings.values().all(|l| l.rows[0].directory));
+        assert!(
+            v.tabs
+                .entries()
+                .map(|(_, list)| list)
+                .all(|l| l.rows[0].directory)
+        );
         assert_eq!(v.active().rows[1].ordinal, 3);
         assert_eq!(v.active().selection.single(), Some(1));
         w.press("ctrl-t", cx);

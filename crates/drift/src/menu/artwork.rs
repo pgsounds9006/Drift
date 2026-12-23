@@ -23,14 +23,14 @@ use crate::{
 };
 
 #[derive(Clone)]
-pub(crate) enum RowIcon {
+pub(super) enum RowIcon {
     Symbol(IconName),
     Pixels(Rc<OnceCell<Arc<RenderImage>>>),
     Empty,
 }
 
 impl RowIcon {
-    pub(crate) fn local(command: Command, kind: MenuKind) -> Self {
+    pub(super) fn local(command: Command, kind: MenuKind) -> Self {
         Self::Symbol(match command {
             Command::Open if kind == MenuKind::Folder => IconName::FolderOpen,
             Command::Open => IconName::ExternalLink,

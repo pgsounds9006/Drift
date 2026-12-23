@@ -99,7 +99,7 @@ fn shortcut_editor_validates_captures_and_persists_ordered_aliases(cx: &mut Test
     });
     cx.update(|cx| {
         let view = app.view.read(cx);
-        assert_eq!(view.session.tabs.len(), 2);
+        assert_eq!(view.tabs.ordered().len(), 2);
         assert_eq!(
             view.settings
                 .keyboard
@@ -174,7 +174,13 @@ fn shortcut_edit_rejects_concurrent_config_change(cx: &mut TestAppContext) {
 fn edited_keys_replace_dispatch_and_hints_without_reopening_the_window(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let keys = dir.path().join("keybindings.toml");
-    std::fs::write(&keys, "new_tab = [\"Ctrl+K\"]\ncopy = [\"Ctrl+Shift+J\"]").unwrap();
+    std::fs::write(
+        &keys,
+        r#"new_tab = ["Ctrl+K", "Delete"]
+delete = ["Ctrl+Delete"]
+copy = ["Ctrl+Shift+J"]"#,
+    )
+    .unwrap();
     let store = crate::shortcuts::Store::new(dir.path().join("shortcuts.pb"));
     let app = open_with_store(cx, &[LOCAL], Some(store));
     scan(&app, vec![entry(1, "notes.txt")]);
@@ -189,10 +195,18 @@ fn edited_keys_replace_dispatch_and_hints_without_reopening_the_window(cx: &mut 
             app.commands.try_recv().unwrap().operation(),
             Operation::Copy
         );
+        // Physical editing keys belong to the address even after remapping.
+        w.press("ctrl-l", cx);
+        w.press("delete", cx);
+        assert!(app.view.read(cx).address.read(cx).value().is_empty());
+        assert!(app.transfers.is_empty());
+        w.press("escape", cx);
         w.press("ctrl-t", cx);
-        assert_eq!(app.view.read(cx).session.tabs.len(), 1);
+        assert_eq!(app.view.read(cx).tabs.ordered().len(), 1);
+        w.press("delete", cx);
+        assert_eq!(app.view.read(cx).tabs.ordered().len(), 2);
         w.press("ctrl-k", cx);
-        assert_eq!(app.view.read(cx).session.tabs.len(), 2);
+        assert_eq!(app.view.read(cx).tabs.ordered().len(), 3);
         w.press("f1", cx);
         w.render_frame(cx);
         let config = dir.path().join("config.toml");
@@ -215,10 +229,10 @@ fn edited_keys_replace_dispatch_and_hints_without_reopening_the_window(cx: &mut 
         assert_eq!(w.find("new-key").label(), Some("J"));
         w.key_down("k", false, cx);
         w.key_up("k", cx);
-        assert_eq!(app.view.read(cx).session.tabs.len(), 2);
+        assert_eq!(app.view.read(cx).tabs.ordered().len(), 3);
         w.key_down("j", false, cx);
         w.key_up("j", cx);
-        assert_eq!(app.view.read(cx).session.tabs.len(), 3);
+        assert_eq!(app.view.read(cx).tabs.ordered().len(), 4);
     })
     .unwrap();
 }
@@ -228,7 +242,7 @@ fn terminal_key_and_click_capture_the_committed_folder_once(cx: &mut TestAppCont
     let share = r"\\server\share\[팀] & test";
     let app = open(cx, &[LOCAL, share]);
     cx.update_window(app.window.into(), |_, w, cx| {
-        let active = app.view.read(cx).session.active_tab_id;
+        let active = app.view.read(cx).tabs.active_id();
         let control = gpui_kit::Modifiers {
             control: true,
             ..Default::default()
@@ -590,7 +604,7 @@ fn server_shares_have_short_names_and_typing_stays_at_one_level(cx: &mut TestApp
         assert!(title.bounds().top() >= row.top() && hint.bounds().bottom() <= row.bottom());
         assert_eq!(row.size.height, px(38.));
         assert_eq!(row.bottom(), w.find("place-4").bounds().top());
-        let tab = app.view.read(cx).session.active_tab_id;
+        let tab = app.view.read(cx).tabs.active_id();
         let tab_parent = w.find(("tab-parent", tab)).bounds();
         let tab_title = w.find(("tab-title", tab)).bounds();
         assert_eq!(title.bounds().size.height, tab_title.size.height);
@@ -629,7 +643,7 @@ fn number_ranges_swap_together_and_reload_with_matching_hints(cx: &mut TestAppCo
         w.render_frame(cx);
         w.press("escape", cx);
         w.render_frame(cx);
-        let first = app.view.read(cx).session.tabs[0].id;
+        let first = app.view.read(cx).tabs.ordered()[0].id;
         use drift_core::v1::control_binding::Target;
         let map = &app.view.read(cx).settings.keyboard.map;
         for n in 1..=9 {
@@ -666,13 +680,13 @@ fn number_ranges_swap_together_and_reload_with_matching_hints(cx: &mut TestAppCo
         assert!(w.try_find(("tab-key", first)).is_none());
         w.change_modifiers(Default::default(), cx);
         w.press("alt-1", cx);
-        assert_eq!(app.view.read(cx).session.active_tab_id, first);
+        assert_eq!(app.view.read(cx).tabs.active_id(), first);
         w.press("ctrl-1", cx);
         assert_eq!(app.view.read(cx).path(), PathBuf::from(r"C:\pinned"));
         w.press("alt-2", cx);
         assert_eq!(app.view.read(cx).path(), PathBuf::from(r"C:\second"));
         w.press("f6", cx);
-        assert_eq!(app.view.read(cx).session.active_tab_id, first);
+        assert_eq!(app.view.read(cx).tabs.active_id(), first);
         w.press("f1", cx);
         w.render_frame(cx);
         w.click("locations-alt", cx);
@@ -705,7 +719,7 @@ fn number_ranges_respect_preexisting_alt_assignments(cx: &mut TestAppContext) {
         assert_eq!(std::fs::read_to_string(&config).unwrap(), legacy);
         w.press("escape", cx);
         w.press("alt-3", cx);
-        assert_eq!(app.view.read(cx).session.tabs.len(), 2);
+        assert_eq!(app.view.read(cx).tabs.ordered().len(), 2);
     })
     .unwrap();
 }
@@ -777,7 +791,7 @@ fn number_hints_override_arrows_and_count_only_custom_locations(cx: &mut TestApp
             .update(cx, |v, cx| v.put_shortcut(r"C:\folder10".as_ref(), 0, cx));
         w.press("alt-1", cx);
         assert_eq!(app.view.read(cx).path(), PathBuf::from(r"C:\folder10"));
-        assert_eq!(app.view.read(cx).session.tabs.len(), 1);
+        assert_eq!(app.view.read(cx).tabs.ordered().len(), 1);
         w.press("backspace", cx);
         assert_eq!(app.view.read(cx).path(), PathBuf::from(r"C:\folder9"));
     })

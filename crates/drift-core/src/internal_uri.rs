@@ -5,20 +5,22 @@ use std::fmt;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InternalPage {
     Settings,
-    Interaction,
+    Files,
     Appearance,
-    Tabs,
+    Navigation,
+    Index,
     Shortcuts,
     About,
     OpenTabs,
 }
 
 impl InternalPage {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 8] = [
         Self::Settings,
-        Self::Interaction,
+        Self::Files,
         Self::Appearance,
-        Self::Tabs,
+        Self::Navigation,
+        Self::Index,
         Self::Shortcuts,
         Self::About,
         Self::OpenTabs,
@@ -27,9 +29,10 @@ impl InternalPage {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Settings => "drift://settings",
-            Self::Interaction => "drift://settings/interaction",
+            Self::Files => "drift://settings/files",
             Self::Appearance => "drift://settings/appearance",
-            Self::Tabs => "drift://settings/tabs",
+            Self::Index => "drift://settings/index",
+            Self::Navigation => "drift://settings/navigation",
             Self::Shortcuts => "drift://settings/shortcuts",
             Self::About => "drift://about",
             Self::OpenTabs => TabRef::COLLECTION,
@@ -74,6 +77,13 @@ impl InternalUri {
         if uri.eq_ignore_ascii_case(TRASH) {
             return Some(Self::Trash);
         }
+        // Addresses copied before the settings reorganization remain usable.
+        if uri.eq_ignore_ascii_case("drift://settings/interaction") {
+            return Some(Self::Page(InternalPage::Files));
+        }
+        if uri.eq_ignore_ascii_case("drift://settings/tabs") {
+            return Some(Self::Page(InternalPage::Navigation));
+        }
         if let Some(page) = InternalPage::ALL
             .into_iter()
             .find(|page| page.as_str().eq_ignore_ascii_case(uri))
@@ -107,6 +117,15 @@ mod tests {
             assert_eq!(
                 InternalUri::parse(&format!("{uri}/").to_uppercase()),
                 Some(name)
+            );
+        }
+        for (old, page) in [
+            ("interaction", InternalPage::Files),
+            ("tabs", InternalPage::Navigation),
+        ] {
+            assert_eq!(
+                InternalUri::parse(&format!("drift://settings/{old}/")),
+                Some(InternalUri::Page(page))
             );
         }
         for text in [

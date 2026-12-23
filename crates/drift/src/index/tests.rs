@@ -497,6 +497,40 @@ fn captured_analysis_keeps_one_generation_and_pages_without_the_source() {
     assert!(direct.revision.is_none());
     source.lock().unwrap().changes = None;
     assert!(analyze(false).revision.is_none());
+
+    // The same index generation supplies names offline. A live fallback
+    // must reject a changed total or even a same-size replacement directory.
+    let folder = root.join("one/two");
+    let read = |tree: &drift_core::v1::AnalysisRoot| {
+        let node = &tree.nodes[2];
+        let request = analysis::files::Request {
+            path: folder.clone(),
+            object: node.directory_object_id.clone(),
+            revision: tree.revision.clone(),
+            totals: node.size.as_ref().unwrap().direct.unwrap(),
+        };
+        assert!(!request.object.is_empty());
+        analysis::files::start(request, Some(source.clone()))
+            .recv_blocking()
+            .unwrap()
+    };
+    let detail = read(&direct).unwrap();
+    assert_eq!(detail.len(), 1);
+    assert_eq!(detail[0].name, "file");
+    assert_eq!(detail[0].bytes, Some(23));
+    fs::write(folder.join("file"), [0; 24]).unwrap();
+    assert_eq!(
+        read(&direct).unwrap_err(),
+        analysis::files::Failure::Changed
+    );
+    fs::rename(&folder, root.join("old")).unwrap();
+    assert_eq!(read(&indexed).unwrap()[0].bytes, Some(23));
+    fs::create_dir(&folder).unwrap();
+    fs::write(folder.join("other"), [1; 23]).unwrap();
+    assert_eq!(
+        read(&direct).unwrap_err(),
+        analysis::files::Failure::Changed
+    );
     drop(source);
     drop(dir);
     for tree in [direct, indexed] {
@@ -741,6 +775,7 @@ fn measure_large_analysis() {
     let mut cache = crate::listing::SizeCache::new(file.clone());
     cache.save(&sizes);
     drop(cache);
+    smol::block_on(crate::storage::cache_writes(Some(&file)));
     let save = start.elapsed();
     let disk = fs::metadata(&file).unwrap().len();
     let start = Instant::now();

@@ -1,7 +1,7 @@
 //! A history visit and a recycled item have a location, not a common parent.
 //! Only the presentation order changes. Ordinals still address the input snapshot.
 use super::*;
-use std::path::PathBuf;
+use std::{collections::HashSet, path::PathBuf};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum Field {
@@ -83,6 +83,55 @@ impl Listing {
             .iter()
             .filter(|r| self.selection.contains(r.ordinal))
             .filter_map(|r| self.details.entries.get(r.ordinal as usize))
+    }
+
+    // Editing the filter starts at the first result. A late visit or a sync
+    // may reorder the rows, so restore the selection by path in that case.
+    pub(crate) fn set_visits(
+        &mut self,
+        request: SnapshotId,
+        visits: impl Iterator<Item = (PathBuf, i64)>,
+        reset: bool,
+    ) {
+        let entries = visits.map(|(path, time)| {
+            (
+                path,
+                Some(time),
+                DirectoryEntry {
+                    directory: true,
+                    ..Default::default()
+                },
+            )
+        });
+        if reset || self.rows.is_empty() {
+            self.set_details(request, entries);
+            if reset {
+                self.scroll = Default::default();
+            }
+            if let Some(first) = self.rows.first() {
+                self.select(first.ordinal, false, false);
+            }
+            return;
+        }
+
+        let previous: HashSet<_> = self.selected_details().map(|d| d.path.clone()).collect();
+        let cursor = self
+            .selection
+            .cursor
+            .and_then(|i| self.details.entries.get(i as usize))
+            .map(|d| d.path.clone());
+        self.set_details(request, entries);
+        let mut selection = self.selection.clone();
+        for (index, detail) in self.details.entries.iter().enumerate() {
+            if previous.contains(&detail.path) {
+                selection.ordinals.push(index as u64);
+            }
+            if Some(&detail.path) == cursor.as_ref() {
+                selection.cursor = Some(index as u64);
+                selection.anchor = selection.cursor;
+            }
+        }
+        self.commit_selection(selection);
     }
 
     pub fn set_details(
