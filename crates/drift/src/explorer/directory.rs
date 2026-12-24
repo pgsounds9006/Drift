@@ -207,7 +207,7 @@ impl Explorer {
         let (tab, view) = self.tabs.pair_mut(id).unwrap();
         view.capture_sizes(&self.folder_sizes);
         let order = view.directory_order();
-        let sort = order.sort;
+        let snapshot = order.clone();
         let rows = view.unfiltered_rows().clone();
         let source = tab.snapshot();
         view.sorting = Some(cx.spawn(async move |this, cx| {
@@ -219,10 +219,13 @@ impl Explorer {
                 let current = this.tabs.state().tab(id);
                 if current.is_some_and(|tab| tab.snapshot() == source)
                     && let Some(view) = this.tabs.listing_mut(id)
-                    && view.sort == sort
+                    && view.sort == snapshot.sort
                 {
                     view.sorting = None;
                     view.set_rows(sorted, id, cx);
+                    if !snapshot.matches(&view.directory_order()) {
+                        this.resort(id, cx);
+                    }
                     cx.notify();
                 }
             });

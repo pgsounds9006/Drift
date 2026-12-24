@@ -81,24 +81,16 @@ impl TreeLayout {
         self.edges[index + 1] - self.edges[index]
     }
 
-    // A shortcut can only land between whole branches. The demo and pointer
-    // use the same boundaries, even with a large subtree between two roots.
-    pub fn root_gap(&self, gap: usize) -> Option<(usize, Pixels)> {
-        if gap > self.root_rows.len() {
-            return None;
-        }
-        let row = self.root_rows.get(gap).copied().unwrap_or(self.sizes.len());
-        Some((row, *self.edges.get(row)?))
+    pub(super) fn row_at(&self, y: Pixels) -> Option<usize> {
+        (!self.edges.is_empty()).then(|| {
+            self.edges
+                .partition_point(|edge| *edge <= y)
+                .saturating_sub(1)
+        })
     }
 
-    pub(super) fn gap_at(&self, y: Pixels) -> Option<usize> {
-        if self.edges.is_empty() {
-            return None;
-        }
-        Some(
-            self.root_rows
-                .partition_point(|&row| self.edges[row] + self.height(row) * 0.5 <= y),
-        )
+    pub(crate) fn edge(&self, row: usize) -> Option<Pixels> {
+        self.edges.get(row).copied()
     }
 
     pub fn sticky_rows(&self, branches: &[Range<usize>]) -> Vec<usize> {
@@ -138,29 +130,31 @@ impl TreeLayout {
     // Keyboard selection and folding a pinned row leave room for the same
     // stack of parents. The list clamps the final offset after a collapse.
     pub fn reveal(&self, index: usize, branches: &[Range<usize>], align_top: bool) {
-        let Some(row) = self.visible_bounds(index) else {
+        let Some(&bottom) = self.edges.get(index + 1) else {
             return;
         };
-        let viewport = self.scroll.bounds();
+        let height = self.scroll.bounds().size.height;
         let mut reserved = px(0.);
         for branch in branches.iter().rev() {
             if branch.start < index && index < branch.end {
                 let next = reserved + self.height(branch.start);
-                if next > viewport.size.height * 0.5 {
+                if next > height * 0.5 {
                     break;
                 }
                 reserved = next;
             }
         }
-        let top = viewport.top() + reserved;
-        let delta = if align_top || row.top() < top {
-            top - row.top()
-        } else if row.bottom() > viewport.bottom() {
-            viewport.bottom() - row.bottom()
+        // Work directly in content coordinates. Adding a large delta to
+        // the old offset can put a flush header just above the sticky edge.
+        let offset = self.scroll.offset();
+        let top = reserved - self.edges[index];
+        let y = if align_top || offset.y < top {
+            top
+        } else if bottom + offset.y > height {
+            height - bottom
         } else {
             return;
         };
-        self.scroll
-            .set_offset(self.scroll.offset() + point(px(0.), delta));
+        self.scroll.set_offset(point(offset.x, y));
     }
 }

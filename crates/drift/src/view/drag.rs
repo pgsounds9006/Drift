@@ -27,7 +27,11 @@ impl DragPreview {
             name_end: view.settings.values.name_ellipsis_at_end,
             locale: view.locale,
             item: PreviewItem::Folder {
-                moving: view.tree.pinned(path),
+                moving: view
+                    .drag
+                    .shortcut()
+                    .and_then(|drag| drag.source.as_ref())
+                    .is_some_and(|s| s.id != 0),
                 image: view
                     .host
                     .icons
@@ -44,7 +48,9 @@ impl DragPreview {
         let action = match &self.item {
             PreviewItem::Virtual(_) => self.locale.text(text::TABS_MOVE),
             PreviewItem::Folder { .. } if over_tabs => self.locale.text(text::TABS_MOVE),
-            PreviewItem::Folder { moving: true, .. } => self.locale.text(text::SHORTCUT_REORDER),
+            PreviewItem::Group | PreviewItem::Folder { moving: true, .. } => {
+                self.locale.text(text::SHORTCUT_REORDER)
+            }
             PreviewItem::Folder { .. } => self.locale.text(text::SHORTCUT_DROP),
         };
         horizontal()
@@ -60,6 +66,7 @@ impl DragPreview {
             .text_color(theme.foreground)
             .child(match &self.item {
                 PreviewItem::Virtual(symbol) => icon(*symbol).into_any_element(),
+                PreviewItem::Group => icon(IconName::ChevronRight).into_any_element(),
                 PreviewItem::Folder {
                     image: Some(image), ..
                 } => img(image.clone()).size(ICON_SIZE).into_any_element(),
@@ -263,6 +270,7 @@ impl Explorer {
         &self,
         element: Stateful<Div>,
         path: &Path,
+        occurrence: Option<u64>,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
         if !self.tree.can_pin(path) {
@@ -273,12 +281,52 @@ impl Explorer {
         element
             .on_drag(DragSource::Shortcut, move |_, offset, window, cx| {
                 let preview = view.update(cx, |view, cx| {
-                    view.begin_shortcut(crate::tree::shortcut(&path), cx);
+                    if let Some(id) = occurrence
+                        && !window.modifiers().control
+                    {
+                        if let Some(source) = view.tree.shortcut_state().entry(id).cloned() {
+                            view.begin_shortcut(source, cx);
+                        } else {
+                            view.clear_drag();
+                        }
+                    } else {
+                        view.begin_shortcut(crate::tree::shortcut(&path), cx);
+                    }
                     DragPreview::new(view, &path, offset, window.scale_factor())
                 });
                 cx.new(|_| preview)
             })
             .map(|el| Self::folder_source(el, cx))
+    }
+
+    pub(super) fn group_source(
+        &self,
+        element: Stateful<Div>,
+        id: u64,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let view = cx.entity();
+        element.on_drag(DragSource::Shortcut, move |_, offset, _, cx| {
+            let preview = view.update(cx, |view, cx| {
+                view.clear_drag();
+                let mut name = String::new();
+                if let Some(source) = view.tree.shortcut_state().entry(id).cloned() {
+                    if let Some(group) = &source.group {
+                        name = group.name.clone();
+                    }
+                    view.begin_shortcut(source, cx);
+                }
+                DragPreview {
+                    name,
+                    name_end: view.settings.values.name_ellipsis_at_end,
+                    locale: view.locale,
+                    item: PreviewItem::Group,
+                    offset,
+                    tab_strip: None,
+                }
+            });
+            cx.new(|_| preview)
+        })
     }
 
     fn preview_drag(

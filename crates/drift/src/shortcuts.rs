@@ -30,7 +30,7 @@ impl Store {
     }
 
     pub fn load(&mut self) -> Result<Shortcuts, ActionError> {
-        self.read(|data| data.folders.iter().all(|p| p.valid()))
+        self.read(Shortcuts::valid)
     }
 }
 
@@ -86,6 +86,7 @@ mod tests {
 
     #[test]
     fn closing_after_reorder_keeps_the_last_snapshot_and_preserves_bad_data() {
+        use prost::Message;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("places.pb");
         let mut store = Store::new(path.clone());
@@ -94,6 +95,7 @@ mod tests {
             folders: [r"C:\폴더", r"\\host\자료"]
                 .map(|s| platform::encode(s.as_ref()))
                 .into(),
+            ..Default::default()
         };
         let first = store.save(saved.clone()).unwrap();
         saved.folders.reverse();
@@ -103,8 +105,23 @@ mod tests {
         assert_eq!(last.recv_blocking().unwrap(), ActionResult::completed());
         let mut next = Store::new(path.clone());
         assert_eq!(next.load().unwrap(), saved);
-        // Both malformed wire data and a decoded but empty path block replacement.
-        for bad in [&[0xff][..], &[0x0a, 0x00]] {
+        // Even a valid path stream must not replace an unreadable layout.
+        let orphan = Shortcuts {
+            folders: saved.folders.clone(),
+            layout: vec![
+                drift_core::v1::ShortcutNode {
+                    id: 1,
+                    parent: 2,
+                    group: None,
+                },
+                drift_core::v1::ShortcutNode {
+                    id: 2,
+                    ..Default::default()
+                },
+            ],
+        }
+        .encode_to_vec();
+        for bad in [&[0xff][..], &[0x0a, 0x00], &orphan] {
             fs::write(&path, bad).unwrap();
             assert_eq!(next.load(), Err(ActionError::InvalidData));
             assert_eq!(

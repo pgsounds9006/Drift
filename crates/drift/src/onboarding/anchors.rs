@@ -134,25 +134,33 @@ pub(super) fn lane(view: &Explorer, gap: usize, first_drop: bool, offset: Pixels
     if bounds.size.height < px(8.) {
         return None;
     }
-    let shortcuts = &view.tree.shortcut_roots;
-    let target = shortcuts.start + gap;
-    let (rows, edge) = layout.root_gap(target)?;
+    // An open section occupies one slot even when it spans several roots.
+    let slot = |index| {
+        // Stay outside a section that begins at this boundary.
+        let (row, inset) = match view.tree.shortcut_state().children(0).nth(index) {
+            Some(item) => (
+                view.tree.shortcut_row(item.id)?,
+                if item.group.is_some() { px(1.) } else { px(6.) },
+            ),
+            None if index == view.tree.shortcut_count() => (view.tree.trash_row(), px(6.)),
+            None => return None,
+        };
+        Some((row, layout.edge(row)? + offset + inset))
+    };
+    let (rows, edge) = slot(gap)?;
     let x = bounds.center().x;
     let start = if first_drop {
-        px(0.)
+        px(6.)
     } else {
-        (layout.root_gap(shortcuts.start)?.1 + offset).max(px(0.))
+        slot(0)?.1.max(px(1.))
     };
-    let first = point(x, bounds.top() + start + px(6.));
-    let before_last = if let Some(previous) = target.checked_sub(1) {
-        point(
-            x,
-            bounds.top() + layout.root_gap(previous)?.1 + offset + px(6.),
-        )
+    let first = point(x, bounds.top() + start);
+    let before_last = if let Some(previous) = gap.checked_sub(1) {
+        point(x, bounds.top() + slot(previous)?.1)
     } else {
         first
     };
-    let end = point(x, bounds.top() + edge + offset + px(6.));
+    let end = point(x, bounds.top() + edge);
     Some(Lane {
         first,
         before_last,

@@ -247,7 +247,7 @@ fn tab_drop_uses_tab_identity_inside_strip_and_folder_only_in_tree(cx: &mut Test
         assert!(app.transfers.is_empty());
         assert_eq!(ids(cx), [c, b, a]);
         assert!(app.view.read(cx).tree.pinned(r"D:\other".as_ref()));
-        // Dropping below the Recycle Bin appends or reorders just the shortcuts.
+        // Repeating a drop from the same tab adds a second independent shortcut.
         assert!(tree.y > w.find("place-trash").bounds().bottom());
         assert!(w.find("place-2").bounds().bottom() <= w.find("place-trash").bounds().top());
         app.view.update(cx, |view, cx| {
@@ -256,10 +256,12 @@ fn tab_drop_uses_tab_identity_inside_strip_and_folder_only_in_tree(cx: &mut Test
         w.render_frame(cx);
         drag(w, cx, b, tree, false, "shortcut-gap");
         let shortcuts = &app.view.read(cx).tree;
-        assert_eq!(shortcuts.shortcut_count(), 2);
-        assert_eq!(shortcuts.snapshot().folders.len(), 2);
-        assert!(w.find("place-3").bounds().bottom() <= w.find("place-2").bounds().top());
-        assert!(w.find("place-2").bounds().bottom() <= w.find("place-trash").bounds().top());
+        assert_eq!(shortcuts.shortcut_count(), 3);
+        let folders = shortcuts.snapshot().folders;
+        assert_eq!(folders[0], folders[2]);
+        assert!(w.find("place-2").bounds().bottom() <= w.find("place-3").bounds().top());
+        assert!(w.find("place-3").bounds().bottom() <= w.find("place-4").bounds().top());
+        assert!(w.find("place-4").bounds().bottom() <= w.find("place-trash").bounds().top());
         w.press("ctrl-2", cx);
         assert_eq!(app.view.read(cx).tabs.active_id(), b);
         assert!(app.requests.is_empty());

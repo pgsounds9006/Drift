@@ -24,6 +24,196 @@ fn app_quit_saves_latest_bounds_before_the_window_is_released(cx: &mut TestAppCo
 }
 
 #[gpui_kit::test]
+fn restart_matches_a_hidden_expanded_branch_to_its_registered_occurrence(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = || Some(Store::new(dir.path().join("shortcuts.pb")));
+    let app = open_with_store(cx, &[LOCAL], store());
+    scan(&app, vec![]);
+    cx.run_until_parked();
+    let folder = r"D:\Same";
+    let child = || {
+        vec![DirectoryEntry {
+            directory: true,
+            ..entry(0, "child")
+        }]
+    };
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view.update(cx, |view, cx| {
+            view.put_shortcut(folder.as_ref(), 0, cx);
+            view.put_shortcut(folder.as_ref(), 1, cx);
+            view.create_group(0, true, vec![2], w, cx);
+        });
+        w.press("escape", cx);
+        app.view.update(cx, |view, cx| {
+            view.update_group(
+                3,
+                |g| {
+                    g.name = "도면".into();
+                    g.color = 3;
+                },
+                cx,
+            );
+            view.create_group(3, false, vec![2], w, cx);
+            // Deliver the real writer's replies before the test scheduler
+            // starts waiting for them on the UI thread.
+            view.host.shortcuts.as_mut().unwrap().flush();
+        });
+        w.press("escape", cx);
+        w.render_frame(cx);
+        w.click("toggle-3", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    scan(&app, child());
+    cx.run_until_parked();
+    let saved = cx
+        .update_window(app.window.into(), |_, w, cx| {
+            w.render_frame(cx);
+            assert_eq!(w.find("toggle-2").expanded(), Some(false));
+            assert_eq!(w.find("toggle-3").expanded(), Some(true));
+            w.click(("location-group", 4_u64), cx);
+            w.click(("section-bar", 3_u64), cx);
+            app.view.update(cx, |view, _| {
+                let branches = view.tree.saved_branches();
+                assert_eq!(branches.len(), 1);
+                assert_eq!(branches[0].shortcut_id, 2);
+                view.flush_tabs();
+                drop(view.host.shortcuts.take());
+                view.tree.snapshot()
+            })
+        })
+        .unwrap();
+    let next = open_with_store(cx, &[] as &[&str], store());
+    cx.run_until_parked();
+    assert_eq!(next.requests.len(), 2);
+    for _ in 0..2 {
+        let (request, reply) = next.requests.try_recv().unwrap();
+        let path = filesystem::path(request.location.as_ref().unwrap()).unwrap();
+        reply
+            .try_send(Ok(DirectoryBatch {
+                request_id: request.request_id,
+                complete: true,
+                entries: if path == std::path::Path::new(folder) {
+                    child()
+                } else {
+                    vec![]
+                },
+            }))
+            .unwrap();
+    }
+    cx.run_until_parked();
+    // A notification while the section is collapsed still belongs to the
+    // expanded copy. The other registration must stay closed.
+    cx.update(|cx| {
+        next.view.update(cx, |view, cx| {
+            view.update_directory(crate::platform::path_key(folder.as_ref()), None, cx);
+        });
+    });
+    cx.run_until_parked();
+    assert_eq!(next.requests.len(), 1);
+    scan(
+        &next,
+        vec![DirectoryEntry {
+            directory: true,
+            ..entry(0, "updated")
+        }],
+    );
+    cx.run_until_parked();
+    cx.update_window(next.window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        assert_eq!(next.view.read(cx).tree.snapshot(), saved);
+        next.view
+            .update(cx, |view, _| drop(view.host.shortcuts.take()));
+        let bar = ("section-bar", 3_u64);
+        assert_eq!(w.find(bar).label(), Some("도면"));
+        assert_eq!(w.find(bar).expanded(), Some(false));
+        assert!(w.try_find(("location-group", 4_u64)).is_none());
+        w.click(bar, cx);
+        w.render_frame(cx);
+        assert!(w.try_find("place-3").is_none());
+        w.click(("location-group", 4_u64), cx);
+        w.render_frame(cx);
+        assert_eq!(w.find("toggle-2").expanded(), Some(false));
+        assert_eq!(w.find("toggle-3").expanded(), Some(true));
+        assert!(
+            next.view
+                .read(cx)
+                .tree
+                .paths
+                .values()
+                .any(|path| path.ends_with("updated"))
+        );
+        assert!(next.requests.is_empty());
+        w.click("place-3", cx);
+        w.press("f2", cx);
+        w.press("delete", cx);
+        assert!(next.view.read(cx).rename.edit().is_none());
+        assert!(next.transfers.is_empty());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn a_drive_present_at_startup_keeps_both_saved_registrations(cx: &mut TestAppContext) {
+    use crate::{places::Drives, platform};
+    use drift_core::v1::{ExpandedBranch, Shortcuts};
+    use prost::Message;
+
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("shortcuts.pb");
+    let root = platform::encode(r"c:\WORK".as_ref());
+    let saved = Shortcuts {
+        folders: vec![root.clone(), root.clone()],
+        ..Default::default()
+    };
+    std::fs::write(&file, saved.encode_to_vec()).unwrap();
+    let app = open_with_store(cx, &[r"D:\Other"], Some(Store::new(file)));
+    let _initial = app.requests.try_recv().unwrap();
+    let child = platform::encode(r"C:\WORK\Child".as_ref());
+    let branches = [1, 2, 3].map(|shortcut_id| ExpandedBranch {
+        root: Some(root.clone()),
+        descendants: if shortcut_id == 1 {
+            vec![child.clone()]
+        } else {
+            vec![]
+        },
+        shortcut_id,
+    });
+    cx.update(|cx| {
+        app.view.update(cx, |view, cx| {
+            assert_eq!(view.tree.shortcut_count(), 0);
+            view.tree.resume_branches(&branches, &view.host, cx);
+        });
+    });
+    cx.run_until_parked();
+    assert_eq!(app.requests.len(), 2);
+    for _ in 0..2 {
+        scan(
+            &app,
+            vec![DirectoryEntry {
+                directory: true,
+                ..entry(0, "Child")
+            }],
+        );
+    }
+    cx.run_until_parked();
+    assert_eq!(app.requests.len(), 1);
+    cx.update(|cx| {
+        app.view.update(cx, |view, cx| {
+            view.replace_drives(Drives::default(), cx);
+            assert_eq!(view.tree.snapshot(), saved);
+            assert_eq!(view.tree.shortcut_count(), 2);
+            let restored = view.tree.saved_branches();
+            assert_eq!(restored.len(), 2);
+            assert_eq!(restored[0].shortcut_id, 1);
+            assert_eq!(restored[0].descendants.len(), 1);
+            assert_eq!(restored[1].shortcut_id, 2);
+            assert!(restored[1].descendants.is_empty());
+        });
+    });
+}
+
+#[gpui_kit::test]
 fn folder_order_and_widths_follow_the_path_across_restart(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let store = || Some(Store::new(dir.path().join("shortcuts.pb")));

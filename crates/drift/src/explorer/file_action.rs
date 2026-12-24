@@ -96,7 +96,7 @@ impl Explorer {
             && tree
                 .selected_index()
                 .and_then(|i| tree.entry(i))
-                .is_none_or(|row| row.is_root())
+                .is_none_or(|row| row.is_root() || self.tree.shortcut_id(&row.item().id).is_some())
         {
             return;
         }

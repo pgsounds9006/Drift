@@ -285,6 +285,22 @@ impl Player {
         window: &mut Window,
         cx: &mut Context<Explorer>,
     ) {
+        // A demo can only remove and restore an unambiguous root slot.
+        // An identical path inside a section may even share its visual level.
+        let mut matches = view
+            .tree
+            .shortcut_state()
+            .visible()
+            .filter(|s| s.key == target.key);
+        let Some(occurrence) = matches
+            .next()
+            .filter(|s| s.parent == 0 && matches.next().is_none())
+        else {
+            self.next();
+            return;
+        };
+        let occurrence = occurrence.clone();
+        drop(matches);
         let Some(origin) = anchors::shortcut(view, &target, cx) else {
             self.waiting += delta;
             if self.waiting >= 1.5 {
@@ -324,13 +340,14 @@ impl Player {
         self.restore_slot = view
             .tree
             .shortcut_state()
-            .visible()
-            .position(|entry| entry.key == target.key);
+            .children(0)
+            .position(|s| s.id == occurrence.id);
         if view
             .edit_shortcut(
                 ShortcutEdit {
-                    target: Some(target),
+                    target: Some(occurrence),
                     operation: Some(Operation::Remove(Empty {})),
+                    ..Default::default()
                 },
                 cx,
             )
@@ -457,7 +474,11 @@ impl Player {
             if !release {
                 return true;
             }
-            if view.drag.shortcut().and_then(|drag| drag.gap) != Some(gap as u64) {
+            if view
+                .drag
+                .shortcut()
+                .is_none_or(|drag| drag.parent != 0 || drag.gap != Some(gap as u64))
+            {
                 self.waiting += delta;
                 return self.waiting <= 0.5;
             }

@@ -12,12 +12,13 @@ use crate::{
 };
 use async_channel::{Receiver, Sender};
 use drift_core::v1::{
-    AnalysisNode, AnalysisProgress, AnalysisRoot, AnalyzeFolders, DirectoryError, Empty,
-    EntryIdentity, FolderAnalysisEvent, FolderMeasurement, FolderSize, FolderTotals, IndexOmission,
-    ItemKind, ItemTarget, folder_analysis_event::Update, index_coverage::Freshness,
+    AnalysisBranch, AnalysisNode, AnalysisPreview, AnalysisProgress, AnalysisRoot, AnalyzeFolders,
+    DirectoryError, Empty, EntryIdentity, FolderAnalysisEvent, FolderMeasurement, FolderSize,
+    FolderTotals, IndexOmission, ItemKind, ItemTarget, folder_analysis_event::Update,
+    index_coverage::Freshness,
 };
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
     sync::{Arc, Mutex, mpsc},
@@ -163,13 +164,18 @@ impl Progress<'_> {
         }
     }
 
-    fn measured(&self, measurements: Vec<FolderMeasurement>) -> bool {
-        measurements.is_empty()
+    fn measured(
+        &self,
+        measurements: Vec<FolderMeasurement>,
+        preview: Option<AnalysisPreview>,
+    ) -> bool {
+        (measurements.is_empty() && preview.is_none())
             || self
                 .tx
                 .send_blocking(self.event(Update::Progress(AnalysisProgress {
                     visited: self.visited.load(Ordering::Relaxed),
                     measurements,
+                    preview,
                 })))
                 .is_ok()
     }
@@ -185,6 +191,7 @@ impl Progress<'_> {
                 .try_send(self.event(Update::Progress(AnalysisProgress {
                     visited: total,
                     measurements: vec![],
+                    preview: None,
                 })));
         }
     }
@@ -280,6 +287,79 @@ const BATCH_INTERVAL: Duration = Duration::from_millis(120);
 // Bound the amount of work passed to one UI update even on fast disks.
 const MAX_BATCH: usize = 4096;
 
+// Only open folders need an accumulator between batches. Fold each batch
+// from children to parents once. Never send files or re-add closed subtrees.
+#[derive(Default)]
+struct Preview {
+    direct: FolderTotals,
+    total: FolderTotals,
+    open: HashMap<usize, AnalysisBranch>,
+    pending: BTreeMap<usize, FolderTotals>,
+    changed: bool,
+}
+
+fn add_totals(sum: &mut FolderTotals, delta: FolderTotals) {
+    sum.logical_bytes = sum.logical_bytes.saturating_add(delta.logical_bytes);
+    sum.files = sum.files.saturating_add(delta.files);
+    sum.folders = sum.folders.saturating_add(delta.folders);
+}
+
+impl Preview {
+    fn observe(&mut self, folder: &Folder, children: &[Folder]) {
+        self.changed = true;
+        add_totals(&mut self.total, folder.direct);
+        if folder.id == 0 {
+            self.direct = folder.direct;
+        } else {
+            self.open.get_mut(&folder.id).unwrap().direct = Some(folder.direct);
+            add_totals(self.pending.entry(folder.id).or_default(), folder.direct);
+        }
+        for child in children {
+            self.pending.entry(child.id).or_default();
+            self.open.insert(
+                child.id,
+                AnalysisBranch {
+                    folder_id: child.id as u64,
+                    parent_id: folder.id as u64,
+                    name: child.path.file_name().map(platform::encode),
+                    ..Default::default()
+                },
+            );
+        }
+    }
+
+    fn take(&mut self) -> Option<AnalysisPreview> {
+        if !std::mem::take(&mut self.changed) {
+            return None;
+        }
+        let mut branches = Vec::with_capacity(self.pending.len());
+        while let Some((id, delta)) = self.pending.pop_last() {
+            let row = self.open.get_mut(&id).unwrap();
+            add_totals(row.observed.get_or_insert_default(), delta);
+            if row.parent_id != 0 {
+                add_totals(
+                    self.pending.entry(row.parent_id as usize).or_default(),
+                    delta,
+                );
+            }
+            if row.coverage.is_some() {
+                branches.push(self.open.remove(&id).unwrap());
+            } else {
+                branches.push(AnalysisBranch {
+                    name: row.name.take(),
+                    ..row.clone()
+                });
+            }
+        }
+        branches.reverse();
+        Some(AnalysisPreview {
+            direct: Some(self.direct),
+            observed: Some(self.total),
+            branches,
+        })
+    }
+}
+
 struct Analysis<'a> {
     root: &'a Path,
     progress: &'a Progress<'a>,
@@ -291,15 +371,17 @@ struct Analysis<'a> {
     ready: Vec<Folder>,
     tree: AnalysisRoot,
     last_batch: Instant,
+    preview: Preview,
 }
 
 impl Analysis<'_> {
     fn accept(&mut self, mut folder: Folder, children: &mut [Folder]) {
+        for child in children.iter_mut() {
+            self.next_id += 1;
+            child.id = self.next_id;
+        }
+        self.preview.observe(&folder, children);
         if !children.is_empty() {
-            for child in children.iter_mut() {
-                self.next_id += 1;
-                child.id = self.next_id;
-            }
             self.waiting.insert(folder.id, (folder, children.len()));
             return;
         }
@@ -347,7 +429,7 @@ impl Analysis<'_> {
         }
     }
 
-    fn collect(&mut self) -> Vec<FolderMeasurement> {
+    fn flush(&mut self) -> bool {
         self.observe_changes();
         let observed = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
@@ -366,6 +448,12 @@ impl Analysis<'_> {
                 size: Some(folder.result(freshness)),
                 directory_object_id: folder.expected.take().unwrap_or_default(),
             };
+            if folder.id != 0 {
+                self.preview.open.get_mut(&folder.id).unwrap().coverage =
+                    Some(folder.sum.coverage(freshness));
+                self.preview.pending.entry(folder.id).or_default();
+                self.preview.changed = true;
+            }
             if let (Some(identity), Some(parent)) = (folder.identity.take(), folder.path.parent()) {
                 samples.push(FolderMeasurement {
                     parent: Some(platform::encode(parent.as_os_str())),
@@ -378,7 +466,7 @@ impl Analysis<'_> {
             self.tree.observed_unix_ms = observed;
         }
         self.last_batch = Instant::now();
-        samples
+        self.progress.measured(samples, self.preview.take())
     }
 
     fn parallel(
@@ -417,19 +505,17 @@ impl Analysis<'_> {
             enqueue(pending)?;
             while !self.waiting.is_empty() && !progress.tx.is_closed() {
                 let remaining = BATCH_INTERVAL.saturating_sub(self.last_batch.elapsed());
-                if !self.ready.is_empty() && (remaining.is_zero() || self.ready.len() >= MAX_BATCH)
-                {
+                if self.preview.changed && (remaining.is_zero() || self.ready.len() >= MAX_BATCH) {
                     if !reader.same_root(self.root) {
                         return Err(DirectoryError::NotFound);
                     }
-                    let samples = self.collect();
-                    if !progress.measured(samples) {
+                    if !self.flush() {
                         break;
                     }
                     continue;
                 }
                 // Flush completed siblings even if all remaining reads stall.
-                let (folder, children) = if self.ready.is_empty() {
+                let (folder, children) = if !self.preview.changed {
                     results.recv().map_err(|_| DirectoryError::Io)?
                 } else {
                     match results.recv_timeout(remaining) {
@@ -471,6 +557,7 @@ fn measure(
             ..Default::default()
         },
         last_batch: progress.start,
+        preview: Preview::default(),
     };
     let mut reader = Reader::default();
     let mut pending = vec![Folder {
@@ -489,7 +576,19 @@ fn measure(
         }
         let mut folder = pending.pop().unwrap();
         pending = folder.read(&mut reader, progress)?;
+        let first = folder.id == 0;
         scan.accept(folder, &mut pending);
+        if !pending.is_empty() && (first || scan.last_batch.elapsed() >= BATCH_INTERVAL) {
+            if !reader.same_root(&root) {
+                return Err(DirectoryError::NotFound);
+            }
+            if !first {
+                scan.last_batch = Instant::now();
+            }
+            if !progress.measured(vec![], scan.preview.take()) {
+                return Ok(None);
+            }
+        }
     }
     if !pending.is_empty() {
         if pool.is_none() {
@@ -510,7 +609,7 @@ fn measure(
     if !reader.same_root(&root) {
         return Err(DirectoryError::NotFound);
     }
-    if !progress.measured(scan.collect()) {
+    if !scan.flush() {
         return Ok(None);
     }
     if scan.watch.is_none() {
@@ -639,6 +738,7 @@ impl LocalIndex {
                 events.push(event(Update::Progress(AnalysisProgress {
                     visited: 0,
                     measurements: vec![measurement],
+                    preview: None,
                 })));
             }
             events.push(event(Update::Tree(root)));
@@ -707,6 +807,39 @@ fn stalled_share_in_a_mixed_request_releases_the_local_analysis_slot() {
 }
 
 #[test]
+fn live_tree_propagates_each_new_direct_count_once_through_open_ancestors() {
+    let mut preview = Preview::default();
+    let folder = |id, parent, name: &str| Folder {
+        id,
+        parent,
+        path: PathBuf::from(name),
+        direct: FolderTotals {
+            logical_bytes: 7,
+            files: 1,
+            folders: 1,
+        },
+        ..Default::default()
+    };
+    let [root, child, leaf] = [
+        folder(0, 0, "root"),
+        folder(1, 0, "child"),
+        folder(2, 1, "leaf"),
+    ];
+    preview.observe(&root, std::slice::from_ref(&child));
+    preview.observe(&child, std::slice::from_ref(&leaf));
+    let first = preview.take().unwrap();
+    assert_eq!(first.branches[1].parent_id, 1);
+    assert_eq!(first.branches[0].observed.unwrap().logical_bytes, 7);
+    preview.observe(&leaf, &[]);
+    let second = preview.take().unwrap();
+    assert_eq!(second.observed.unwrap().logical_bytes, 21);
+    assert_eq!(second.branches[0].observed.unwrap().logical_bytes, 14);
+    assert_eq!(second.branches[1].observed.unwrap().logical_bytes, 7);
+    assert!(second.branches.iter().all(|b| b.name.is_none()));
+    assert!(preview.take().is_none());
+}
+
+#[test]
 fn manual_analysis_publishes_a_closed_branch_once_before_the_root() {
     let dir = tempfile::tempdir().unwrap();
     for name in ["a", "b"] {
@@ -735,10 +868,14 @@ fn manual_analysis_publishes_a_closed_branch_once_before_the_root() {
     )
     .unwrap()
     .unwrap();
+    let mut previews = Vec::new();
     let mut batches = std::iter::from_fn(|| rx.try_recv().ok()).filter_map(|event| {
         let Update::Progress(batch) = event.update.unwrap() else {
             panic!()
         };
+        if let Some(preview) = batch.preview {
+            previews.push(preview);
+        }
         (!batch.measurements.is_empty()).then_some(batch.measurements)
     });
     let mut prior = batches.next().unwrap();
@@ -749,6 +886,20 @@ fn manual_analysis_publishes_a_closed_branch_once_before_the_root() {
         Some(platform::encode(dir.path().as_os_str()))
     );
     prior.extend(batches.flatten());
+    let discovered = &previews[0].branches;
+    assert_eq!(discovered.len(), 2);
+    assert!(
+        discovered
+            .iter()
+            .all(|row| row.name.is_some() && row.coverage.is_none())
+    );
+    let first = &previews[1];
+    assert_eq!(first.observed.unwrap().logical_bytes, 7);
+    assert_eq!(first.branches.len(), 1);
+    let done = &first.branches[0];
+    assert!(done.name.is_none() && done.coverage.is_some());
+    assert_eq!(done.observed.unwrap().logical_bytes, 7);
+    assert_eq!(previews.last().unwrap().observed.unwrap().logical_bytes, 14);
     assert_eq!(prior.len(), 3);
     assert_eq!(prior.iter().filter(|s| s.logical_bytes == 14).count(), 1);
     assert_eq!(

@@ -333,6 +333,143 @@ fn drive_policy_hides_duplicate_roots_but_preserves_shortcuts_and_direct_navigat
 }
 
 #[gpui_kit::test]
+fn sync_root_round_trip_keeps_the_expanded_duplicate_with_its_group(cx: &mut TestAppContext) {
+    use crate::places::SyncRoot;
+    let app = open(cx, &[LOCAL]);
+    let _initial = app.requests.try_recv().unwrap();
+    let path = PathBuf::from(r"D:\Team");
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view.update(cx, |view, cx| {
+            view.put_shortcut(&path, 0, cx);
+            view.put_shortcut(&path, 1, cx);
+            view.create_group(0, false, vec![2], w, cx);
+        });
+        w.press("escape", cx);
+        w.render_frame(cx);
+        w.click("toggle-3", cx);
+        let saved = app.view.read(cx).tree.snapshot();
+        app.view.update(cx, |view, cx| {
+            view.replace_sync_roots(
+                vec![SyncRoot {
+                    path: path.clone(),
+                    name: "Team".into(),
+                    icon: None,
+                }],
+                cx,
+            );
+        });
+        w.render_frame(cx);
+        assert_eq!(app.view.read(cx).tree.shortcut_count(), 1);
+        assert_eq!(app.view.read(cx).tree.snapshot(), saved);
+        assert_eq!(w.find("toggle-3").expanded(), Some(true));
+    })
+    .unwrap();
+    cx.run_until_parked();
+    scan(
+        &app,
+        vec![DirectoryEntry {
+            directory: true,
+            ..entry(0, "Part")
+        }],
+    );
+    cx.run_until_parked();
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view.update(cx, |view, cx| {
+            view.update_group(3, |g| g.name = "Shared".into(), cx);
+            view.replace_sync_roots(vec![], cx);
+        });
+        w.render_frame(cx);
+        let tree = &app.view.read(cx).tree;
+        let branches = tree.saved_branches();
+        assert_eq!(branches.len(), 1);
+        assert_eq!(branches[0].shortcut_id, 2);
+        assert_eq!(w.find("toggle-3").expanded(), Some(true));
+        assert_eq!(w.find("toggle-2").expanded(), Some(false));
+        assert!(tree.paths.values().any(|p| *p == path.join("Part")));
+        assert_eq!(tree.state.read(cx).selected_index(), tree.shortcut_row(2));
+        assert!(app.requests.is_empty());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn both_open_copies_survive_a_sync_root_arriving_during_their_reads(cx: &mut TestAppContext) {
+    use crate::{places::SyncRoot, shortcuts::Store};
+    let dir = tempfile::tempdir().unwrap();
+    let store = || Some(Store::new(dir.path().join("shortcuts.pb")));
+    let app = open_with_store(cx, &[LOCAL], store());
+    let _initial = app.requests.try_recv().unwrap();
+    let team = r"D:\Team";
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view.update(cx, |view, cx| {
+            view.put_shortcut(team.as_ref(), 0, cx);
+            view.put_shortcut(team.as_ref(), 1, cx);
+            drop(view.host.shortcuts.take());
+        });
+        w.render_frame(cx);
+        w.click("toggle-2", cx);
+        w.render_frame(cx);
+        w.click("toggle-3", cx);
+        app.view.update(cx, |view, cx| {
+            view.replace_sync_roots(
+                vec![SyncRoot {
+                    path: r"d:\TEAM".into(),
+                    name: "Provider".into(),
+                    icon: None,
+                }],
+                cx,
+            );
+        });
+        w.render_frame(cx);
+        assert!(w.try_find("toggle-2").is_none());
+        assert_eq!(w.find("toggle-3").expanded(), Some(true));
+        assert_eq!(app.view.read(cx).tree.shortcut_count(), 0);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(app.requests.len(), 2);
+    for _ in 0..2 {
+        scan(
+            &app,
+            vec![DirectoryEntry {
+                directory: true,
+                ..entry(0, "Section")
+            }],
+        );
+    }
+    cx.run_until_parked();
+    cx.update(|cx| {
+        app.view.update(cx, |view, _| {
+            let branches = view.tree.saved_branches();
+            assert_eq!(branches.len(), 2);
+            assert_eq!((branches[0].shortcut_id, branches[1].shortcut_id), (2, 1));
+            assert_eq!(
+                view.tree
+                    .paths
+                    .values()
+                    .filter(|p| p.ends_with("Section"))
+                    .count(),
+                2
+            );
+            view.flush_tabs();
+        });
+    });
+
+    // The next window restores its branches before sync providers respond.
+    let restored = open_with_store(cx, &[] as &[&str], store());
+    cx.run_until_parked();
+    cx.update_window(restored.window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        assert_eq!(w.find("toggle-2").expanded(), Some(true));
+        assert_eq!(w.find("toggle-3").expanded(), Some(true));
+        let tree = &restored.view.read(cx).tree;
+        assert_eq!(tree.saved_branches().len(), 2);
+        assert_eq!(tree.shortcut_count(), 2);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn sync_roots_reuse_expanded_shortcuts_without_changing_the_saved_order(cx: &mut TestAppContext) {
     use crate::places::SyncRoot;
     let app = open(cx, &[LOCAL]);

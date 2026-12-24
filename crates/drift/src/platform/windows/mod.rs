@@ -268,6 +268,11 @@ fn native_errors_and_cancellation_have_distinct_protocol_outcomes() {
     );
 }
 
+// Use the same identity for a single segment as for the full path key.
+pub(crate) fn same_component(left: &OsStr, right: &OsStr) -> bool {
+    left.eq_ignore_ascii_case(right)
+}
+
 // Preserve the component-wise ASCII comparison without probing a network drive.
 // NUL separates components and cannot occur in an accepted path.
 pub fn path_key(path: &Path) -> Vec<u8> {

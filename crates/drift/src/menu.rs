@@ -1,6 +1,7 @@
 //! Drift owns the popup. Providers supply presentation data and session-bound actions.
 mod artwork;
 mod layout;
+mod locations;
 mod render;
 use artwork::RowIcon;
 use layout::{MenuSize, Wrap};
@@ -91,6 +92,7 @@ enum Command {
     Refresh,
     Pin,
     Unpin,
+    Wrap { id: u64, section: bool },
     Run(MenuChoice),
 }
 
@@ -143,6 +145,7 @@ pub struct MenuSession {
     pub position: Point<Pixels>,
     row_targets: Option<Vec<u64>>,
     focus: gpui_kit::FocusHandle,
+    return_focus: FocusHandle,
     _dismiss: Subscription,
     _load: Vec<Task<()>>,
     contents: Rc<RefCell<Contents>>,
@@ -238,7 +241,20 @@ impl Selection {
                     cx,
                 ),
                 Command::Pin => this.put_shortcut(&self.path, this.tree.shortcut_count(), cx),
-                Command::Unpin => this.unpin(&self.path, cx),
+                Command::Unpin => {
+                    if let Some(id) = self
+                        .tree_item
+                        .as_ref()
+                        .and_then(|item| this.tree.shortcut_id(item))
+                    {
+                        this.unpin(id, cx);
+                    }
+                }
+                Command::Wrap { id, section } => {
+                    if let Some(item) = this.tree.shortcut_state().entry(id) {
+                        this.create_group(item.parent, section, vec![id], window, cx);
+                    }
+                }
                 Command::Refresh => this.dispatch(Action::Refresh(Empty {}), window, cx),
                 Command::Run(_) => {}
             }
@@ -263,6 +279,7 @@ impl ToolbarAction {
     }
 }
 
+#[derive(Default)]
 struct Contents {
     toolbar: Vec<ToolbarAction>,
     first: Vec<(Message, Command)>,
@@ -353,7 +370,7 @@ impl Explorer {
     fn close_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(session) = self.menu_session.take() {
             if session.focus.contains_focused(window, cx) || window.focused(cx).is_none() {
-                self.focus.focus(window, cx);
+                session.return_focus.focus(window, cx);
             }
             cx.notify();
         }
@@ -376,6 +393,23 @@ impl Explorer {
             {
                 return;
             }
+            let occurrence = match &target {
+                Target::Place { id, .. } => this.tree.shortcut_id(id),
+                _ => None,
+            };
+            if let Some(id) = occurrence
+                && this.tree.members_for(id).len() > 1
+            {
+                this.location_menu(Some(id), event.position, window, cx);
+                return;
+            }
+            this.tree.clear_marks();
+            let return_focus = if occurrence.is_some() {
+                this.tree.select_shortcut(occurrence, cx);
+                this.tree.state.read(cx).focus_handle(cx)
+            } else {
+                this.focus.clone()
+            };
             let view = this.tabs.listing_mut(origin.tab()).unwrap();
             let kind = match target {
                 Target::Entry(ref row) => {
@@ -455,10 +489,19 @@ impl Explorer {
             );
             let pinned = (matches!(kind, MenuKind::Folder | MenuKind::Background)
                 && this.tree.can_pin(&path))
-            .then(|| this.tree.pinned(&path));
+            .then_some(occurrence.is_some());
             let can_cut = kind != MenuKind::Background && platform::mutable_items(&targets);
             let mutable = can_cut && !matches!(target, Target::Place { root: true, .. });
             let mut first = local_actions(kind, pinned, mutable, event.modifiers.shift);
+            if let Some(id) = occurrence
+                && let Some(item) = this.tree.shortcut_state().entry(id)
+                && this.tree.shortcut_state().can_group(item.parent, &[id])
+            {
+                if item.parent == 0 {
+                    first.push((text::WRAP_SECTION, Command::Wrap { id, section: true }));
+                }
+                first.push((text::WRAP_GROUP, Command::Wrap { id, section: false }));
+            }
             if matches!(target, Target::Search(_)) && kind != MenuKind::Selection {
                 first.retain(|(_, cmd)| !matches!(cmd, Command::OpenTab));
                 if platform::parent(&path).is_some() {
@@ -624,6 +667,7 @@ impl Explorer {
                 position,
                 row_targets,
                 focus,
+                return_focus,
                 _dismiss: dismiss,
                 _load: load,
                 contents,

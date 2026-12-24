@@ -31,15 +31,52 @@ impl Columns {
         }
     }
 
+    fn values(
+        self,
+        row: Stateful<Div>,
+        i: usize,
+        share: Option<f64>,
+        value: SharedString,
+        count: String,
+        p: Palette,
+    ) -> Stateful<Div> {
+        row.children(self.share_cell(share, i, p))
+            .child(
+                div()
+                    .id(("usage-size", i))
+                    .w(self.bytes)
+                    .flex_shrink_0()
+                    .px(PANE_INSET)
+                    .truncate()
+                    .text_right()
+                    .aria_label(value.clone())
+                    .child(value)
+                    .test_support(),
+            )
+            .when_some(self.count, |row, width| {
+                row.child(
+                    div()
+                        .id(("usage-count", i))
+                        .w(width)
+                        .flex_shrink_0()
+                        .px(PANE_INSET)
+                        .truncate()
+                        .text_right()
+                        .text_color(p.dim)
+                        .aria_label(count.clone())
+                        .child(count)
+                        .test_support(),
+                )
+            })
+    }
+
     fn share_cell(
         self,
-        tree: &Breakdown,
-        item: Entry,
+        share: Option<f64>,
         index: usize,
         p: Palette,
     ) -> Option<impl IntoElement + use<>> {
         let width = self.share?;
-        let share = tree.share(item);
         let label = share.map_or_else(
             || "—".to_owned(),
             |r| platform::region::percent(format_args!("{:.1}", r * 100.)),
@@ -92,11 +129,11 @@ impl Explorer {
     pub(super) fn usage_table(
         &self,
         a: &Analysis,
-        tree: &Breakdown,
         width: Pixels,
         p: Palette,
         cx: &Context<Self>,
     ) -> Div {
+        let tree = a.tree().unwrap();
         let columns = Columns::fit(width, tree.scope.is_some(), p);
         let header = |metric: Metric, width| {
             let (field, end) = match metric {
@@ -117,6 +154,7 @@ impl Explorer {
                 view.sort_analysis(metric, cx);
             }))
             .test_support()
+            .into_any_element()
         };
         let basis = self.locale.text(text::ANALYSIS_BASIS);
         let headings = Self::header_bar(p)
@@ -131,7 +169,8 @@ impl Explorer {
                         .flex_shrink_0()
                         .child(self.locale.text(text::ANALYSIS_SHARE))
                         .when(width < px(100.) * p.zoom, |cell| cell.text_right())
-                        .tooltip(move |w, cx| Tooltip::new(basis).build(w, cx)),
+                        .tooltip(move |w, cx| Tooltip::new(basis).build(w, cx))
+                        .test_support(),
                 )
             })
             .child(header(Metric::Bytes, columns.bytes))
@@ -144,7 +183,10 @@ impl Explorer {
             .flex_col()
             .min_h_0()
             .child(headings);
-        if tree.rows.is_empty() && a.loading() {
+        if tree.rows.is_empty()
+            && (a.loading()
+                || tree.live() && a.single_result().is_some_and(|s| s.coverage.is_none()))
+        {
             return body.child(
                 horizontal()
                     .flex_1()
@@ -265,8 +307,11 @@ impl Explorer {
                 });
                 (name.clone(), name, slot, {
                     let size = tree.size(tree.scope.unwrap());
-                    SizeStatus::from(size.coverage.as_ref().unwrap())
-                        .label(size.direct.unwrap().logical_bytes, locale)
+                    let bytes = size.direct.unwrap().logical_bytes;
+                    size.coverage.as_ref().map_or_else(
+                        || reading_amount(bytes, locale),
+                        |c| SizeStatus::from(c).label(bytes, locale),
+                    )
                 })
             }
         };
@@ -278,6 +323,8 @@ impl Explorer {
             .count(item)
             .map(|n| platform::region::number(&n.to_string(), true))
             .unwrap_or_else(|| "—".to_owned());
+        let pending = matches!(item, Entry::Folder(id) if tree.size(id).coverage.is_none()
+            && self.active().analysis().and_then(Analysis::progress).is_some_and(|progress| progress.completed == id.0));
         let reveal = keys::title(self, Control::RevealResult);
         let action = horizontal()
             .id(("usage-reveal", i))
@@ -339,36 +386,21 @@ impl Explorer {
                         },
                         |group, lock| group.child(lock),
                     )
-                    .child(action),
+                    .when(pending, |cell| {
+                        cell.child(
+                            horizontal()
+                                .id(("usage-pending", i))
+                                .aria_label(locale.text(text::ANALYSIS_RUNNING))
+                                .size(ICON_SIZE * p.zoom + INSET * 2.)
+                                .flex_shrink_0()
+                                .justify_center()
+                                .child(Spinner::new().xsmall())
+                                .test_support(),
+                        )
+                    })
+                    .when(!pending, |cell| cell.child(action)),
             )
-            .children(columns.share_cell(tree, item, i, p))
-            .child(
-                div()
-                    .id(("usage-size", i))
-                    .w(columns.bytes)
-                    .flex_shrink_0()
-                    .px(PANE_INSET)
-                    .truncate()
-                    .text_right()
-                    .aria_label(value.clone())
-                    .child(value)
-                    .test_support(),
-            )
-            .when_some(columns.count, |row, width| {
-                row.child(
-                    div()
-                        .id(("usage-count", i))
-                        .w(width)
-                        .flex_shrink_0()
-                        .px(PANE_INSET)
-                        .truncate()
-                        .text_right()
-                        .text_color(p.dim)
-                        .aria_label(count.clone())
-                        .child(count)
-                        .test_support(),
-                )
-            })
+            .map(|row| columns.values(row, i, tree.share(item), value, count, p))
             .tooltip(move |w, cx| path_tooltip(detail.clone(), w, cx))
             .on_mouse_down(
                 MouseButton::Left,

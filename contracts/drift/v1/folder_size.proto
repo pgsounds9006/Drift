@@ -38,6 +38,24 @@ message FolderAnalysisEvent {
 message AnalysisProgress {
   uint64 visited = 1;
   repeated FolderMeasurement measurements = 2;
+  AnalysisPreview preview = 3;
+}
+
+// Display only, scoped to one request and target. Totals replace earlier
+// values and count each directory's direct files once. Never persist them.
+message AnalysisPreview {
+  FolderTotals observed = 1;
+  FolderTotals direct = 2; // Root entries, independent of descendant progress.
+  repeated AnalysisBranch branches = 3; // Changed folders in ID order, parents before children.
+}
+
+message AnalysisBranch {
+  uint64 folder_id = 1; // Stable within this target, never zero.
+  PathValue name = 2; // Original component, supplied on first appearance.
+  FolderTotals observed = 3;
+  IndexCoverage coverage = 4; // Absent while reading. Only Tree commits a result.
+  uint64 parent_id = 5; // Zero for a child of the target. Stable within the target.
+  FolderTotals direct = 6; // Available after this directory has been enumerated.
 }
 
 // Immutable observation owned by one open tab. A request ID distinguishes rescans.

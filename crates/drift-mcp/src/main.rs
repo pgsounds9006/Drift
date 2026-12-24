@@ -36,7 +36,7 @@ const RESOURCES: &[(&str, &str, &str)] = &[
     (
         LOCATIONS,
         "Locations",
-        "Custom Locations in display order, excluding Default Locations.",
+        "Registered folders in sidebar order, including duplicates and folders inside collapsed sections and groups. Excludes headings and Default Locations.",
     ),
     (
         HISTORY,

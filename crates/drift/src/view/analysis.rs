@@ -15,8 +15,11 @@ use drift_core::v1::{AnalysisSession, FolderSize};
 use std::{ops::Range, path::PathBuf};
 
 fn amount(size: &FolderSize, locale: Locale) -> SharedString {
-    let status = SizeStatus::from(size.coverage.as_ref().unwrap());
-    status.label(size.subtree.unwrap().logical_bytes, locale)
+    let bytes = size.subtree.unwrap_or_default().logical_bytes;
+    size.coverage.as_ref().map_or_else(
+        || reading_amount(bytes, locale),
+        |c| SizeStatus::from(c).label(bytes, locale),
+    )
 }
 
 fn access_lock(size: &FolderSize, locale: Locale, p: Palette) -> Option<impl IntoElement + use<>> {
@@ -41,6 +44,14 @@ fn access_lock(size: &FolderSize, locale: Locale, p: Palette) -> Option<impl Int
     )
 }
 
+fn reading_amount(bytes: u64, locale: Locale) -> SharedString {
+    if bytes == 0 {
+        "—".into()
+    } else {
+        format!("≈{}", size_label(bytes, locale)).into()
+    }
+}
+
 fn report_label(report: &Report, locale: Locale) -> SharedString {
     match &report.result {
         None => locale.text(text::ANALYSIS_RUNNING).into(),
@@ -60,7 +71,13 @@ impl Analysis {
                     text::analysis_visited(locale, progress.visited)
                 );
             }
-            return text::analysis_visited(locale, progress.visited);
+            let visited = text::analysis_visited(locale, progress.visited);
+            if self.tree().is_some_and(|t| !t.live())
+                && let Some(bytes) = progress.bytes
+            {
+                return format!("{} · {}", visited, reading_amount(bytes, locale));
+            }
+            return visited;
         }
         if self.stopped() {
             return locale.text(text::ANALYSIS_STOPPED).into();
@@ -103,83 +120,15 @@ impl Explorer {
         self.analysis_target(session).0
     }
 
-    pub(super) fn analysis_address(
+    pub(super) fn analysis_controls(
         &self,
         a: &Analysis,
-        session: &AnalysisSession,
-        bar: Stateful<Div>,
+        field: AnyElement,
         p: Palette,
         window: &Window,
         cx: &Context<Self>,
     ) -> AnyElement {
         let tree = a.tree();
-        let scope = tree.and_then(|t| t.scope.map(|id| (t, id)));
-        let title = if let Some((t, id)) = scope {
-            t.path(id).to_string_lossy().into_owned()
-        } else {
-            self.analysis_target(session)
-                .1
-                .map(|path| path.to_string_lossy().into_owned())
-                .unwrap_or_else(|| self.analysis_title(session))
-        };
-        let mut path = horizontal()
-            .id("path")
-            .aria_label(title.clone())
-            .flex_1()
-            .h_full()
-            .gap(INSET)
-            .cursor_text()
-            .on_click(cx.listener(|this, _, window, cx| this.address.edit(window, cx)));
-        // Keep the current segment and at most two clickable ancestors in the
-        // field. The tooltip and URI editor still expose the whole address.
-        if let Some((tree, id)) = scope
-            && let Some(parent) = tree.parent(id)
-        {
-            for ancestor in [tree.parent(parent), Some(parent)].into_iter().flatten() {
-                let name = if ancestor.1 == 0 {
-                    tree.path(ancestor).to_string_lossy().into_owned()
-                } else {
-                    tree.name(ancestor).to_string_lossy().into_owned()
-                };
-                path = path
-                    .child(
-                        div()
-                            .id(("analysis-crumb", ancestor.1))
-                            .min_w_0()
-                            .truncate()
-                            .px(INSET)
-                            .rounded(ROW_RADIUS)
-                            .cursor_default()
-                            .hover(|s| s.bg(p.states.hover))
-                            .active(|s| s.bg(p.states.pressed))
-                            .aria_label(name.clone())
-                            .child(name)
-                            .on_click(cx.listener(move |view, _, _, cx| {
-                                view.analysis_scope(Some(ancestor), false, cx);
-                                cx.stop_propagation();
-                            }))
-                            .test_support(),
-                    )
-                    .child(
-                        icon(IconName::ChevronRight)
-                            .size(px(12.) * p.zoom)
-                            .text_color(p.dim),
-                    );
-            }
-            path = path
-                .child(name_label(p.name_end).child(tree.name(id).to_string_lossy().into_owned()));
-        } else {
-            path = path.child(name_label(p.name_end).child(title.clone()));
-        }
-        let path = path
-            .child(self.copy_slot(cx))
-            .tooltip(move |w, cx| path_tooltip(title.clone(), w, cx))
-            .test_support();
-        let field = bar
-            .group("path-actions")
-            .items_center()
-            .child(path)
-            .test_support();
         let compact =
             tree.is_some() && !self.analysis_tree_fits(window.viewport_size().width, p.zoom);
         horizontal()
@@ -200,16 +149,6 @@ impl Explorer {
                             cx.notify();
                         }
                     })),
-                )
-            })
-            .when(tree.is_some_and(Breakdown::can_go_up), |row| {
-                row.child(
-                    Self::control(
-                        "analysis-up",
-                        self.locale.text(text::ANALYSIS_UP),
-                        IconName::ChevronUp,
-                    )
-                    .on_click(cx.listener(|view, _, _, cx| view.analysis_up(cx))),
                 )
             })
             .child(field)
@@ -240,7 +179,10 @@ impl Explorer {
         let size = a.single_result()?;
         let locale = self.locale;
         let label = amount(size, locale);
-        let warning = SizeStatus::from(size.coverage.as_ref()?).warnings().next();
+        let warning = size
+            .coverage
+            .as_ref()
+            .and_then(|c| SizeStatus::from(c).warnings().next());
         Some(
             horizontal()
                 .flex_shrink_0()
@@ -270,7 +212,7 @@ impl Explorer {
 
     pub(super) fn analysis_time(&self, a: &Analysis) -> Option<impl IntoElement + use<>> {
         let tree = a.tree()?;
-        let observed = tree.scope.map_or(tree.result.finished_unix_ms, |id| {
+        let observed = tree.scope.map_or(tree.result.finished_unix_ms?, |id| {
             tree.result.roots[id.0].observed_unix_ms
         });
         Some(
@@ -352,7 +294,7 @@ impl Explorer {
                         .test_support(),
                 );
             }
-            content = content.child(self.usage_table(a, t, width, p, cx));
+            content = content.child(self.usage_table(a, width, p, cx));
         } else if a.reports().len() > 1 {
             let request = a.request_id();
             content = content.child(
@@ -370,7 +312,7 @@ impl Explorer {
                         range
                             .filter_map(|i| {
                                 let report = a.reports().get(i)?;
-                                let value = if report.result.is_none() && !a.running() {
+                                let value = if report.result.is_none() {
                                     "—".into()
                                 } else {
                                     report_label(report, locale)
@@ -379,6 +321,7 @@ impl Explorer {
                                 Some(
                                     horizontal()
                                         .id(("usage-row", i))
+                                        .w_full()
                                         .h(ROW_HEIGHT * p.zoom)
                                         .gap(GROUP_GAP)
                                         .px(PANE_INSET)
@@ -459,7 +402,11 @@ impl Explorer {
                         let value = amount(tree.size(node), view.locale);
                         let mut full = format!("{} · {}", path.display(), value);
                         let size = tree.size(node);
-                        for warning in SizeStatus::from(size.coverage.as_ref().unwrap()).warnings()
+                        for warning in size
+                            .coverage
+                            .as_ref()
+                            .into_iter()
+                            .flat_map(|c| SizeStatus::from(c).warnings())
                         {
                             full.push('\n');
                             full.push_str(view.locale.text(warning));

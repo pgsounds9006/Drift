@@ -82,6 +82,7 @@ fn progress(
         update: Some(Update::Progress(AnalysisProgress {
             visited,
             measurements,
+            preview: None,
         })),
     }
 }
@@ -265,12 +266,20 @@ fn analysis_tab_keeps_its_request_and_fits_both_themes(cx: &mut TestAppContext) 
             assert!(w.try_find(("usage-row", 0_usize)).is_none());
             w.press("down", cx);
             w.render_frame(cx);
-            assert!(w.find("path").label().unwrap().ends_with("child-1"));
+            assert!(
+                app.view
+                    .read(cx)
+                    .address
+                    .read(cx)
+                    .value()
+                    .ends_with("child-1")
+            );
             assert!(w.find("analysis-tree").visible());
             w.press("escape", cx);
             w.render_frame(cx);
             assert!(w.try_find("analysis-tree").is_none());
-            w.click("analysis-up", cx);
+            assert!(w.try_find("analysis-up").is_none());
+            w.press("alt-up", cx);
             w.render_frame(cx);
         }
         w.press("ctrl-w", cx);
@@ -384,10 +393,24 @@ fn analysis_scope_controls_shares_and_direct_files_but_never_file_actions(cx: &m
         assert!(w.try_find(("usage-toggle", 1_usize)).is_none());
         w.double_click(("usage-name", 1_usize), cx);
         w.render_frame(cx);
-        assert!(w.find("path").label().unwrap().ends_with("images"));
+        assert!(
+            app.view
+                .read(cx)
+                .address
+                .read(cx)
+                .value()
+                .ends_with("images")
+        );
         w.click(("analysis-branch", 1_usize), cx);
         w.render_frame(cx);
-        assert!(w.find("path").label().unwrap().ends_with("videos"));
+        assert!(
+            app.view
+                .read(cx)
+                .address
+                .read(cx)
+                .value()
+                .ends_with("videos")
+        );
     })
     .unwrap();
     cx.run_until_parked();
@@ -442,7 +465,14 @@ fn analysis_scope_controls_shares_and_direct_files_but_never_file_actions(cx: &m
     keys(&app, cx, &["ctrl-w", "alt-up"]);
     cx.update_window(app.window.into(), |_, w, cx| {
         w.render_frame(cx);
-        assert!(w.find("path").label().unwrap().ends_with("reports"));
+        assert!(
+            app.view
+                .read(cx)
+                .address
+                .read(cx)
+                .value()
+                .ends_with("reports")
+        );
         // The outline keeps its own ordering after the table sort.
         w.click(("analysis-branch", 2_usize), cx);
     })
@@ -462,7 +492,14 @@ fn analysis_scope_controls_shares_and_direct_files_but_never_file_actions(cx: &m
         );
         w.click("history-back", cx);
         w.render_frame(cx);
-        assert!(w.find("path").label().unwrap().ends_with("reports"));
+        assert!(
+            app.view
+                .read(cx)
+                .address
+                .read(cx)
+                .value()
+                .ends_with("reports")
+        );
     })
     .unwrap();
     assert!(requested.is_empty() && calls.is_empty() && app.requests.is_empty());
@@ -527,7 +564,14 @@ fn rescan_follows_names_and_a_stale_sort_cannot_change_the_open_folder(cx: &mut 
     cx.run_until_parked();
     cx.update_window(app.window.into(), |_, w, cx| {
         w.render_frame(cx);
-        assert!(w.find("path").label().unwrap().ends_with("current"));
+        assert!(
+            app.view
+                .read(cx)
+                .address
+                .read(cx)
+                .value()
+                .ends_with("current")
+        );
         assert!(w.try_find(("usage-row", 1_usize)).is_none());
     })
     .unwrap();
@@ -536,7 +580,14 @@ fn rescan_follows_names_and_a_stale_sort_cannot_change_the_open_folder(cx: &mut 
     cx.run_until_parked();
     cx.update_window(app.window.into(), |_, w, cx| {
         w.render_frame(cx);
-        assert!(w.find("path").label().unwrap().ends_with("reports"));
+        assert!(
+            app.view
+                .read(cx)
+                .address
+                .read(cx)
+                .value()
+                .ends_with("reports")
+        );
         assert!(
             w.find(("usage-row", 0_usize))
                 .label()
@@ -611,6 +662,304 @@ fn analysis_compares_only_selected_folders_without_changing_the_listing(cx: &mut
     .unwrap();
     keys(&app, cx, &["ctrl-w"]);
     assert_eq!(selected(&app, cx), previous);
+}
+
+#[gpui_kit::test]
+fn analysis_uses_one_layout_and_keeps_live_navigation_through_completion(cx: &mut TestAppContext) {
+    use drift_core::v1::{AnalysisBranch, AnalysisPreview};
+    let app = open(cx, &[LOCAL]);
+    let calls = mock_analysis(&app, cx);
+    scan(&app, vec![]);
+    cx.run_until_parked();
+    cx.simulate_window_resize(app.window.into(), size(px(1280.), px(860.)));
+    let scan = cx.update(|cx| app.view.read(cx).active().scan_id.unwrap().0);
+    choose(&app, cx, ("contents", scan).into(), true);
+    let (request, tx) = calls.try_recv().unwrap();
+    let left = cx
+        .update_window(app.window.into(), |_, w, cx| {
+            w.render_frame(cx);
+            assert!(w.find("analysis-tree").visible());
+            assert!(w.find(("analysis-branch", 0_usize)).visible());
+            assert!(w.try_find("analysis-time").is_none());
+            w.find("usage-basis").bounds().left()
+        })
+        .unwrap();
+    let mut root = sample(100);
+    root.direct = Some(FolderTotals {
+        folders: 2,
+        ..Default::default()
+    });
+    root.subtree = Some(FolderTotals {
+        logical_bytes: 100,
+        files: 2,
+        folders: 3,
+    });
+    let mut nodes = [
+        ("x", 60),
+        ("a very long folder name for the second row", 40),
+        ("nested", 60),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(i, (name, bytes))| FolderSize {
+        folder_id: i as u64 + 1,
+        name: Some(crate::platform::encode(name.as_ref())),
+        ..sample(bytes)
+    })
+    .collect::<Vec<_>>();
+    nodes[0].direct = Some(FolderTotals {
+        folders: 1,
+        ..Default::default()
+    });
+    nodes[0].subtree.as_mut().unwrap().folders = 1;
+    let branches = nodes
+        .iter()
+        .map(|node| AnalysisBranch {
+            folder_id: node.folder_id,
+            parent_id: u64::from(node.folder_id == 3),
+            name: node.name.clone(),
+            direct: node.direct,
+            observed: node.subtree,
+            coverage: (node.folder_id == 2).then(|| node.coverage.clone().unwrap()),
+        })
+        .collect();
+    tx.try_send(FolderAnalysisEvent {
+        request_id: request.request_id,
+        target_index: 0,
+        update: Some(Update::Progress(AnalysisProgress {
+            visited: 5,
+            measurements: vec![],
+            preview: Some(AnalysisPreview {
+                direct: root.direct,
+                observed: root.subtree,
+                branches,
+            }),
+        })),
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(app.window.into(), |_, w, cx| {
+        for mode in [WindowAppearance::Light, WindowAppearance::Dark] {
+            cx.set_global(crate::theme::SystemAppearance {
+                mode,
+                accent: None,
+                transparency: false,
+            });
+            app.view.update(cx, |v, cx| v.apply_appearance(w, cx));
+            w.render_frame(cx);
+            assert!(w.find(("usage-pending", 0_usize)).visible());
+            assert!(w.try_find(("usage-pending", 1_usize)).is_none());
+            for (header, cell) in [
+                ("usage-basis", "usage-share"),
+                ("sort-size", "usage-size"),
+                ("sort-files", "usage-count"),
+            ] {
+                let bounds = w.find(header).bounds();
+                for i in [0_usize, 1] {
+                    let row = w.find((cell, i)).bounds();
+                    assert_eq!(
+                        (bounds.left(), bounds.right()),
+                        (row.left(), row.right()),
+                        "{cell} {i}"
+                    );
+                }
+            }
+        }
+        w.click(("usage-toggle", 1_usize), cx);
+        w.render_frame(cx);
+        assert_eq!(w.find(("analysis-branch", 2_usize)).label(), Some("nested"));
+        w.click(("analysis-branch", 1_usize), cx);
+        w.render_frame(cx);
+        w.click("sort-name", cx);
+        w.render_frame(cx);
+        w.click(("usage-row", 0_usize), cx);
+        assert!(
+            w.find(("usage-row", 0_usize))
+                .label()
+                .unwrap()
+                .starts_with("nested")
+        );
+    })
+    .unwrap();
+    let mut event = complete(&request, 0, root, nodes);
+    let Some(Update::Tree(tree)) = &mut event.update else {
+        unreachable!()
+    };
+    tree.nodes[3].parent_id = 1;
+    tx.try_send(event).unwrap();
+    cx.run_until_parked();
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        assert_eq!(w.find("usage-basis").bounds().left(), left);
+        assert_eq!(w.find(("analysis-branch", 2_usize)).label(), Some("nested"));
+        let a = app.view.read(cx).active().analysis().unwrap();
+        let tree = a.tree().unwrap();
+        assert!(!tree.live());
+        assert_eq!(tree.metric, crate::listing::analysis::Metric::Name);
+        assert_eq!(tree.selected, Some(tree.rows[0]));
+        assert_eq!(
+            tree.path(tree.scope.unwrap()),
+            PathBuf::from(LOCAL).join("x")
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn analysis_streams_siblings_and_reorders_the_source_without_losing_selection(
+    cx: &mut TestAppContext,
+) {
+    use drift_core::v1::{AnalysisBranch, AnalysisPreview};
+    let app = open(cx, &[LOCAL]);
+    let calls = mock_analysis(&app, cx);
+    let identity = |i| EntryIdentity {
+        folder_key: vec![8],
+        entry_key: vec![i],
+    };
+    scan(
+        &app,
+        ["alpha", "beta", "unknown"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, name)| DirectoryEntry {
+                directory: true,
+                size_bytes: None,
+                identity: Some(identity(i as u8)),
+                ..entry(i as u64, name)
+            })
+            .collect(),
+    );
+    cx.run_until_parked();
+    let scan = cx.update(|cx| app.view.read(cx).active().scan_id.unwrap().0);
+    choose(&app, cx, ("contents", scan).into(), true);
+    let (request, tx) = calls.try_recv().unwrap();
+    keys(&app, cx, &["ctrl-1"]);
+    let click_size = |cx: &mut TestAppContext| {
+        cx.update_window(app.window.into(), |_, w, cx| {
+            w.render_frame(cx);
+            w.click("sort-size", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    };
+    click_size(cx);
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        w.click(("entry-name", 0_u64), cx);
+    })
+    .unwrap();
+    let order = |cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            app.view
+                .read(cx)
+                .active()
+                .rows
+                .iter()
+                .map(|r| r.ordinal)
+                .collect::<Vec<_>>()
+        })
+    };
+    let send = |bytes: u64, id: u8, branches| {
+        let delta = AnalysisPreview {
+            direct: Some(FolderTotals {
+                folders: 3,
+                ..Default::default()
+            }),
+            observed: Some(FolderTotals {
+                logical_bytes: bytes,
+                folders: 3,
+                files: 2,
+            }),
+            branches,
+        };
+        let size = if id == 0 { 500 } else { 300 };
+        let measurement = FolderMeasurement {
+            parent: Some(crate::platform::encode(LOCAL.as_ref())),
+            identity: Some(identity(id)),
+            logical_bytes: size,
+            observed_unix_ms: 1_750_000_000_000,
+            coverage: sample(size).coverage,
+        };
+        tx.try_send(FolderAnalysisEvent {
+            request_id: request.request_id,
+            target_index: 0,
+            update: Some(Update::Progress(AnalysisProgress {
+                visited: bytes,
+                measurements: vec![measurement],
+                preview: Some(delta),
+            })),
+        })
+        .unwrap();
+    };
+    let branch = |id, name: Option<&str>, bytes, done: bool| AnalysisBranch {
+        folder_id: id,
+        name: name.map(|s| crate::platform::encode(s.as_ref())),
+        observed: sample(bytes).subtree,
+        coverage: done.then(|| sample(bytes).coverage.unwrap()),
+        ..Default::default()
+    };
+    send(
+        320,
+        1,
+        vec![
+            branch(1, Some("alpha"), 20, false),
+            branch(2, Some("beta"), 300, true),
+            branch(3, Some("unknown"), 0, false),
+        ],
+    );
+    cx.run_until_parked();
+    assert_eq!(order(cx), [1, 0, 2]);
+    assert_eq!(selected(&app, cx), [0]);
+    click_size(cx);
+    keys(&app, cx, &["ctrl-2"]);
+    cx.update_window(app.window.into(), |_, w, cx| {
+        for mode in [WindowAppearance::Light, WindowAppearance::Dark] {
+            cx.set_global(crate::theme::SystemAppearance {
+                mode,
+                accent: None,
+                transparency: false,
+            });
+            app.view.update(cx, |v, cx| v.apply_appearance(w, cx));
+            w.render_frame(cx);
+            assert!(w.find("analysis-stop").visible());
+            assert!(
+                w.find(("usage-row", 0_usize))
+                    .label()
+                    .unwrap()
+                    .starts_with("beta")
+            );
+            assert!(w.try_find(("usage-pending", 0_usize)).is_none());
+            assert!(w.find(("usage-pending", 1_usize)).visible());
+            assert!(
+                w.find(("usage-size", 1_usize))
+                    .label()
+                    .unwrap()
+                    .starts_with('≈')
+            );
+            assert_eq!(w.find(("usage-size", 2_usize)).label(), Some("—"));
+            assert!(w.find("analysis-total").label().unwrap().starts_with('≈'));
+        }
+    })
+    .unwrap();
+    send(800, 0, vec![branch(1, None, 500, true)]);
+    cx.run_until_parked();
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        assert!(
+            w.find(("usage-row", 0_usize))
+                .label()
+                .unwrap()
+                .starts_with("alpha")
+        );
+        assert!(w.try_find(("usage-pending", 0_usize)).is_none());
+        w.click("analysis-stop", cx);
+        w.render_frame(cx);
+        assert!(w.try_find(("usage-row", 0_usize)).is_none());
+    })
+    .unwrap();
+    keys(&app, cx, &["ctrl-1"]);
+    assert_eq!(order(cx), [0, 1, 2]);
+    assert_eq!(selected(&app, cx), [0]);
 }
 
 #[gpui_kit::test]
@@ -1130,8 +1479,9 @@ fn analysis_tab_address_survives_rescan_and_restart_restores_only_targets(cx: &m
         let v = app.view.read(cx);
         let result = &v.active().analysis().unwrap().tree().unwrap().result;
         assert_eq!(result.roots[0].observed_unix_ms, 1_750_000_000_000);
-        v.address.read(cx).value().to_string()
+        v.internal_address().unwrap().to_string()
     });
+    let root = format!(r"{LOCAL}\reports");
     assert!(uri.starts_with("drift://tabs/"));
     cx.update_window(app.window.into(), |_, w, cx| {
         w.render_frame(cx);
@@ -1151,7 +1501,8 @@ fn analysis_tab_address_survives_rescan_and_restart_restores_only_targets(cx: &m
                 .unwrap()
                 .starts_with("another")
         );
-        assert!(w.find("path").label().unwrap().contains("reports"));
+        assert!(w.find("path").visible());
+        assert_eq!(app.view.read(cx).address.read(cx).value().as_ref(), root);
         w.hover("path", cx);
         w.click("copy", cx);
         assert_eq!(app.text.borrow().as_str(), uri);
@@ -1160,13 +1511,68 @@ fn analysis_tab_address_survives_rescan_and_restart_restores_only_targets(cx: &m
         w.render_frame(cx);
         assert_eq!(
             app.view.read(cx).address.read(cx).selected_range(),
-            0..uri.len()
+            0..root.len()
         );
         w.press("escape", cx);
         w.render_frame(cx);
         w.press("ctrl-l", cx);
         w.render_frame(cx);
-        assert_eq!(app.view.read(cx).address.read(cx).value().as_ref(), uri);
+        assert_eq!(app.view.read(cx).address.read(cx).value().as_ref(), root);
+    })
+    .unwrap();
+    let child = format!(r"{root}\child");
+    for entered in [
+        "child",
+        r"C:\work",
+        r"C:\work\reports2",
+        r"C:\work\reports\missing",
+        r"c:\WORK\Reports\CHILD",
+        r"\\unreachable\share",
+    ] {
+        cx.update_window(app.window.into(), |_, w, cx| {
+            w.press("ctrl-l", cx);
+            w.input(entered, cx);
+            w.press("enter", cx);
+        })
+        .unwrap();
+        cx.update(|cx| assert_eq!(app.view.read(cx).address.read(cx).value().as_ref(), child));
+    }
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        let range = LOCAL.len() + 1..root.len();
+        let center = app
+            .view
+            .read(cx)
+            .address
+            .read(cx)
+            .range_to_bounds(&range)
+            .unwrap()
+            .center();
+        w.simulate_mouse_move(center, cx);
+        assert_eq!(app.view.read(cx).address.hover(), Some(range));
+        w.click_at("path", center - w.find("path").bounds().origin, cx);
+        w.render_frame(cx);
+        assert_eq!(app.view.read(cx).address.read(cx).value().as_ref(), root);
+        w.press("ctrl-l", cx);
+        w.press("ctrl-space", cx);
+        w.render_frame(cx);
+        assert_eq!(
+            app.view
+                .read(cx)
+                .address
+                .completion()
+                .unwrap()
+                .choices
+                .len(),
+            2
+        );
+        w.press("tab", cx);
+        w.render_frame(cx);
+        assert_eq!(
+            app.view.read(cx).address.read(cx).value().as_ref(),
+            format!(r"{root}\another\")
+        );
+        w.press("escape", cx);
         w.press("escape", cx);
         w.render_frame(cx);
         w.click("analysis-again", cx);
@@ -1179,7 +1585,7 @@ fn analysis_tab_address_survives_rescan_and_restart_restores_only_targets(cx: &m
     assert_eq!(next.folders, request.folders);
     cx.update(|cx| {
         let v = app.view.read(cx);
-        assert_eq!(v.address.read(cx).value().as_ref(), uri);
+        assert_eq!(v.internal_address().unwrap().to_string(), uri);
         assert!(v.current_path().is_none() && v.terminal_target().is_none());
     });
     cx.update_window(app.window.into(), |_, w, cx| {
@@ -1212,7 +1618,7 @@ fn analysis_tab_address_survives_rescan_and_restart_restores_only_targets(cx: &m
         let a = v.active().analysis().unwrap();
         assert!(a.waiting() && !a.running() && a.tree().is_none());
         assert_eq!(a.reports()[0].path, PathBuf::from(LOCAL).join("reports"));
-        assert_ne!(v.address.read(cx).value().as_ref(), uri);
+        assert_ne!(v.internal_address().unwrap().to_string(), uri);
         assert!(w.find("analysis-again").visible());
         w.hover(("tab", v.tabs.active_id()), cx);
     })

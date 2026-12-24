@@ -23,6 +23,7 @@ message SavedTabs {
 message ExpandedBranch {
   PathValue root = 1;
   repeated PathValue descendants = 2;
+  uint64 shortcut_id = 3; // 0 for system roots and legacy snapshots.
 }
 
 message WindowPlacement {

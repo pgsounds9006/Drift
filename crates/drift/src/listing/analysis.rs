@@ -6,8 +6,8 @@ use super::FolderSizes;
 use crate::{index::analysis::files, platform};
 pub(crate) use breakdown::{Breakdown, Entry, Metric, Node};
 use drift_core::v1::{
-    AnalysisResult, AnalyzeFolders, DirectoryError, FolderAnalysisEvent, FolderSize, ItemTarget,
-    folder_analysis_event::Update,
+    AnalysisPreview, AnalysisResult, AnalyzeFolders, DirectoryError, FolderAnalysisEvent,
+    FolderSize, ItemTarget, folder_analysis_event::Update,
 };
 use gpui_kit::{BackgroundExecutor, ScrollStrategy, Task, UniformListScrollHandle};
 use std::path::PathBuf;
@@ -47,6 +47,7 @@ enum State {
 pub(crate) struct Progress {
     pub visited: u64,
     pub completed: usize,
+    pub bytes: Option<u64>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -56,7 +57,7 @@ pub(crate) enum Interruption {
 }
 
 pub(crate) enum ScanUpdate {
-    Visited(u64, Option<FolderSizes>),
+    Visited(u64, Option<FolderSizes>, Option<AnalysisPreview>),
     Report(Result<FolderSize, DirectoryError>),
 }
 
@@ -281,8 +282,9 @@ impl Analysis {
         }
     }
 
-    pub fn begin(&mut self, request_id: u64, reports: Vec<Report>, task: Task<()>) {
-        self.request_id = request_id;
+    pub fn begin(&mut self, request: &AnalyzeFolders, reports: Vec<Report>, task: Task<()>) {
+        self.request_id = request.request_id;
+        self.tree.get_or_insert_with(|| Breakdown::start(request));
         self.reports = reports;
         self.state = State::Running {
             _task: task,
@@ -290,25 +292,45 @@ impl Analysis {
         };
     }
 
-    pub fn accept(&mut self, update: ScanUpdate) -> Option<FolderSizes> {
+    pub fn accept(&mut self, update: ScanUpdate) -> (Option<FolderSizes>, bool) {
         let State::Running { progress, .. } = &mut self.state else {
-            return None;
+            return (None, false);
         };
+        // A rescan leaves the previous complete observation interactive.
+        let live = self.tree.as_mut().filter(|tree| tree.live());
+        let target = progress.completed;
         match update {
-            ScanUpdate::Visited(visited, sizes) => {
+            ScanUpdate::Visited(visited, sizes, preview) => {
                 progress.visited = progress.visited.max(visited);
-                sizes
+                let changed = preview.is_some_and(|batch| {
+                    progress.bytes = batch.observed.map(|total| total.logical_bytes);
+                    live.is_some_and(|tree| tree.update(target, batch).is_some())
+                });
+                (sizes, changed)
             }
             ScanUpdate::Report(result) => {
-                self.reports[progress.completed].result = Some(result);
+                let changed = if let (Some(tree), Ok(size)) = (live, &result) {
+                    tree.report(target, size);
+                    true
+                } else {
+                    false
+                };
+                self.reports[target].result = Some(result);
                 progress.visited = 0;
                 progress.completed += 1;
-                None
+                progress.bytes = None;
+                (None, changed)
             }
         }
     }
 
     pub fn finish(&mut self, result: Result<Breakdown, Interruption>) {
+        let live = self.tree().is_some_and(Breakdown::live);
+        if live && result.is_err() {
+            self.tree = None;
+            self.sorting = None;
+            self.clear_selection();
+        }
         self.state = match result {
             Ok(mut tree) => {
                 self.reading = None;
@@ -316,11 +338,13 @@ impl Analysis {
                 if let Some(previous) = &self.tree {
                     tree.resume(previous);
                 }
-                self.tree_focus = self.compact_tree;
-                self.tree_scroll = Default::default();
-                self.list_scroll = Default::default();
                 self.tree = Some(tree);
-                self.reveal_scope();
+                if !live {
+                    self.tree_focus = self.compact_tree;
+                    self.tree_scroll = Default::default();
+                    self.list_scroll = Default::default();
+                    self.reveal_scope();
+                }
                 State::Finished
             }
             Err(Interruption::Failed) => {
@@ -372,7 +396,7 @@ impl Analysis {
                                     .await,
                             )
                         };
-                        if !publish(ScanUpdate::Visited(batch.visited, sizes)) {
+                        if !publish(ScanUpdate::Visited(batch.visited, sizes, batch.preview)) {
                             return Err(Interruption::Stopped);
                         }
                     }

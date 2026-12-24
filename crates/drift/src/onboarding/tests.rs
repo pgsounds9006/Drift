@@ -469,6 +469,7 @@ fn first_import_commits_before_the_demo_and_speeds_up_without_input(cx: &mut Tes
             .chain(paths.iter())
             .map(|p| platform::encode(p.as_os_str()))
             .collect(),
+        ..Default::default()
     };
     let live = cx.update(|cx| shell.read(cx).live.clone());
     let original = cx.update(|cx| live.read(cx).tabs.state().clone());
@@ -561,6 +562,7 @@ fn settings_import_keeps_existing_but_filters_fixed_and_duplicate_paths(cx: &mut
         folders: [DOWNLOADS, HOME]
             .map(|p| platform::encode(p.as_ref()))
             .into(),
+        ..Default::default()
     };
     fs::write(&file, expected.encode_to_vec()).unwrap();
     let (handle, shell) = open(cx, &file, &[HOME]);
@@ -580,6 +582,7 @@ fn settings_import_keeps_existing_but_filters_fixed_and_duplicate_paths(cx: &mut
                         folders: [WORK, HOME, r"r:\", r"D:\A", r"d:\a\", r"D:\B", DOWNLOADS]
                             .map(|folder| platform::encode(folder.as_ref()))
                             .into(),
+                        ..Default::default()
                     })
                 })
             };
@@ -662,7 +665,8 @@ fn only_new_manual_shortcuts_still_present_after_save_are_pinned(cx: &mut TestAp
             view.put_shortcut(r"D:\자료".as_ref(), 2, cx);
             view.put_shortcut(HOME.as_ref(), 3, cx);
             view.put_shortcut(r"D:\취소".as_ref(), 3, cx);
-            view.unpin(r"D:\취소".as_ref(), cx);
+            let id = view.tree.shortcut_state().last_id;
+            view.unpin(id, cx);
             // Flush every write before the scheduler processes the acknowledgements.
             drop(view.host.shortcuts.take());
         });
@@ -675,18 +679,32 @@ fn only_new_manual_shortcuts_still_present_after_save_are_pinned(cx: &mut TestAp
     assert_eq!(paths, [DOWNLOADS, r"D:\자료"]);
     assert_eq!(
         Store::new(file).load().unwrap().folders,
-        [DOWNLOADS, r"D:\자료", HOME].map(|p| platform::encode(p.as_ref()))
+        [HOME, DOWNLOADS, r"D:\자료", HOME].map(|p| platform::encode(p.as_ref()))
     );
 }
 
 #[gpui_kit::test]
 fn replay_unpins_only_on_the_copy_and_returns_to_the_original_slots(cx: &mut TestAppContext) {
+    use drift_core::v1::{LocationGroup, ShortcutNode};
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("shortcuts.pb");
+    // Downloads precedes a single section spanning four visible roots. The
+    // next slot after the section must still refer to Home.
     let saved = Shortcuts {
         folders: [DOWNLOADS, r"D:\A", r"D:\B", r"D:\C", r"D:\D", HOME, r"D:\E"]
             .map(|p| platform::encode(p.as_ref()))
             .into(),
+        layout: (1..=8)
+            .map(|id| ShortcutNode {
+                id,
+                parent: if (3..=6).contains(&id) { 2 } else { 0 },
+                group: (id == 2).then(|| LocationGroup {
+                    name: "Projects".into(),
+                    section: true,
+                    ..Default::default()
+                }),
+            })
+            .collect(),
     };
     fs::write(&file, saved.encode_to_vec()).unwrap();
     let (handle, shell) = open(cx, &file, &[HOME]);
@@ -711,7 +729,8 @@ fn replay_unpins_only_on_the_copy_and_returns_to_the_original_slots(cx: &mut Tes
                 let running = step(&shell, w, cx);
                 assert_eq!(live.read(cx).tree.snapshot(), saved);
                 let tree = &copy.read(cx).tree;
-                if tree.shortcut_count() < saved.folders.len() {
+                assert_eq!(tree.shortcut_state().children(2).count(), 4);
+                if tree.shortcut_count() < 4 {
                     let removed = if tree.pinned(HOME.as_ref()) {
                         DOWNLOADS
                     } else {
@@ -743,7 +762,7 @@ fn replay_unpins_only_on_the_copy_and_returns_to_the_original_slots(cx: &mut Tes
     assert_eq!(removals, [HOME, DOWNLOADS]);
     cx.update(|cx| {
         assert!(shell.read(cx).player.is_none());
-        assert_eq!(copy.read(cx).tree.snapshot(), saved);
+        assert_eq!(copy.read(cx).tree.snapshot().folders, saved.folders);
     });
     assert_eq!(fs::read(file).unwrap(), saved.encode_to_vec());
 }
@@ -754,6 +773,7 @@ fn upgrade_offers_only_missing_folders_once_and_preserves_the_workspace(cx: &mut
     let file = dir.path().join("shortcuts.pb");
     let saved = Shortcuts {
         folders: vec![platform::encode(r"D:\A".as_ref())],
+        ..Default::default()
     };
     fs::write(&file, saved.encode_to_vec()).unwrap();
     let (handle, shell) = open(cx, &file, &[HOME, WORK]);
@@ -794,6 +814,7 @@ fn upgrade_import_appends_to_existing_shortcuts_and_remembers_acceptance(cx: &mu
     let file = dir.path().join("shortcuts.pb");
     let mut saved = Shortcuts {
         folders: vec![platform::encode(r"D:\A".as_ref())],
+        ..Default::default()
     };
     fs::write(&file, saved.encode_to_vec()).unwrap();
     let (handle, shell) = open(cx, &file, &[HOME, WORK]);

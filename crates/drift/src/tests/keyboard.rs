@@ -623,8 +623,12 @@ fn number_ranges_swap_together_and_reload_with_matching_hints(cx: &mut TestAppCo
     let store = crate::shortcuts::Store::new(dir.path().join("shortcuts.pb"));
     let app = open_with_store(cx, &[LOCAL, r"C:\second"], Some(store));
     cx.update_window(app.window.into(), |_, w, cx| {
-        app.view
-            .update(cx, |v, cx| v.put_shortcut(r"C:\pinned".as_ref(), 0, cx));
+        app.view.update(cx, |v, cx| {
+            // The keymap has its own store. Keep shortcut saves off the
+            // deterministic executor while exercising nested shortcuts.
+            drop(v.host.shortcuts.take());
+            v.put_shortcut(r"C:\pinned".as_ref(), 0, cx);
+        });
         w.render_frame(cx);
         w.press("f1", cx);
         w.render_frame(cx);
@@ -686,6 +690,38 @@ fn number_ranges_swap_together_and_reload_with_matching_hints(cx: &mut TestAppCo
         w.press("alt-2", cx);
         assert_eq!(app.view.read(cx).path(), PathBuf::from(r"C:\second"));
         w.press("f6", cx);
+        assert_eq!(app.view.read(cx).tabs.active_id(), first);
+        // The exchanged modifier also owns each nested level and cancellation.
+        app.view
+            .update(cx, |v, cx| v.create_group(0, true, vec![1], w, cx));
+        w.press("escape", cx);
+        app.view
+            .update(cx, |v, cx| v.create_group(2, false, vec![1], w, cx));
+        w.press("escape", cx);
+        w.render_frame(cx);
+        w.click(("section-bar", 2_u64), cx);
+        w.change_modifiers(
+            gpui_kit::Modifiers {
+                control: true,
+                ..Default::default()
+            },
+            cx,
+        );
+        w.press("ctrl-1", cx);
+        w.render_frame(cx);
+        assert_eq!(
+            w.within(("location-group", 3_u64))
+                .find("location-key")
+                .label(),
+            Some("1")
+        );
+        w.press("ctrl-9", cx);
+        assert_eq!(app.view.read(cx).tree.number_parent, 2);
+        w.press("ctrl-1", cx);
+        w.render_frame(cx);
+        assert_eq!(w.within("toggle-2").find("location-key").label(), Some("1"));
+        w.change_modifiers(Default::default(), cx);
+        assert_eq!(app.view.read(cx).tree.number_parent, 0);
         assert_eq!(app.view.read(cx).tabs.active_id(), first);
         w.press("f1", cx);
         w.render_frame(cx);

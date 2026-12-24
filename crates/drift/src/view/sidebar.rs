@@ -1,4 +1,5 @@
 use super::*;
+mod sections;
 
 pub(super) const TREE_INDENT: f32 = 8.;
 
@@ -46,12 +47,17 @@ struct TreeRowState {
     modifiers: Modifiers,
 }
 
-fn insertion_slot(mark: crate::tree::Insertion, p: Palette) -> impl IntoElement {
+fn tree_indent(depth: usize, width: Pixels) -> Pixels {
+    let limit = (width - PANE_INSET * 2. - px(87.)).max(px(0.));
+    px(depth as f32 * TREE_INDENT).min(limit)
+}
+
+fn insertion_slot(mark: crate::tree::Insertion, width: Pixels, p: Palette) -> impl IntoElement {
     let height = mark.height.max(px(2.));
     div()
         .id("shortcut-slot")
         .absolute()
-        .left(PANE_INSET)
+        .left(PANE_INSET + tree_indent(mark.depth, width))
         .right(PANE_INSET)
         .top(PANE_INSET + mark.top + (mark.height - height))
         .h(height)
@@ -81,7 +87,7 @@ impl Explorer {
             return;
         }
         let id = entry.item().id.clone();
-        self.tree.toggle(&id, &self.host, cx);
+        self.toggle_location(&id, cx);
     }
 
     pub(super) fn sidebar(
@@ -114,6 +120,10 @@ impl Explorer {
                         let id = item.id.clone();
                         let hovered = id.clone();
                         let selected = state.selected_index() == Some(index);
+                        let marked = this
+                            .tree
+                            .shortcut_id(&id)
+                            .is_some_and(|id| this.tree.marked(id));
                         let reveal = (selected && focused && window.last_input_was_keyboard())
                             || window.last_input_was_touch();
                         let pointed = this.pointer.is_some_and(|at| {
@@ -124,11 +134,12 @@ impl Explorer {
                                     .visible_bounds(index)
                                     .is_some_and(|row| row.contains(&at))
                         });
-                        let has_children =
-                            entry.is_expanded() || this.tree.has_children(&id) == Some(true);
+                        let has_children = entry.is_expanded()
+                            || !item.children.is_empty()
+                            || this.tree.has_children(&id) == Some(true);
                         let row_state = TreeRowState {
                             has_children,
-                            selected: selected && focused,
+                            selected: marked || (selected && focused && !this.tree.has_marks()),
                             pointed: pointed && this.drag.shortcut().is_none(),
                             reveal: reveal || pointed,
                             modifiers: window.modifiers(),
@@ -150,18 +161,26 @@ impl Explorer {
                                     path_tooltip(full.clone(), window, cx)
                                 })
                             })
-                            .aria_selected(selected)
+                            .aria_selected(marked || (selected && !this.tree.has_marks()))
                             .when(has_children, |row| row.aria_expanded(entry.is_expanded()))
-                            .when(!entry.is_disabled(), |row| {
-                                row.on_hover(cx.listener(move |this, over: &bool, _, cx| {
-                                    this.hover_folder(&hovered, *over, cx);
-                                }))
-                                .on_click(cx.listener(
-                                    move |this, _, _, cx| {
-                                        this.tree.toggle(&id, &this.host, cx);
-                                    },
-                                ))
-                            })
+                            .when(
+                                !entry.is_disabled()
+                                    && this.tree.group_edit.as_ref().is_none_or(|edit| {
+                                        this.tree.shortcut_id(&id) != Some(edit.id)
+                                    }),
+                                |row| {
+                                    row.on_hover(cx.listener(move |this, over: &bool, _, cx| {
+                                        this.hover_folder(&hovered, *over, cx);
+                                    }))
+                                    .on_click(cx.listener(
+                                        move |this, event: &ClickEvent, _, cx| {
+                                            if !this.mark_location(&id, event, cx) {
+                                                this.toggle_location(&id, cx);
+                                            }
+                                        },
+                                    ))
+                                },
+                            )
                             .child(row)
                             .test_support()
                     })
@@ -175,28 +194,39 @@ impl Explorer {
             .role(Role::Tree)
             .aria_label(self.locale.text(text::LOCATIONS))
             .track_focus(&focus)
-            .key_context(base::tree_key_context())
-            .on_action(cx.listener(|this, _: &SelectUp, _, cx| this.tree.step(false, cx)))
-            .on_action(cx.listener(|this, _: &SelectDown, _, cx| this.tree.step(true, cx)))
-            .on_action(
-                cx.listener(|this, _: &SelectLeft, _, cx| this.toggle_selected(Some(false), cx)),
+            // A single-line input also propagates Enter to its parent. Never
+            // let confirming a name toggle the branch being edited.
+            .when(
+                self.tree.group_edit.is_none() && self.rename.edit().is_none(),
+                |tree| {
+                    tree.key_context(base::tree_key_context())
+                        .on_action(
+                            cx.listener(|this, _: &SelectUp, _, cx| this.tree.step(false, cx)),
+                        )
+                        .on_action(
+                            cx.listener(|this, _: &SelectDown, _, cx| this.tree.step(true, cx)),
+                        )
+                        .on_action(cx.listener(|this, _: &SelectLeft, _, cx| {
+                            this.toggle_selected(Some(false), cx)
+                        }))
+                        .on_action(cx.listener(|this, _: &SelectRight, _, cx| {
+                            this.toggle_selected(Some(true), cx)
+                        }))
+                        .on_action(cx.listener(|this, _: &Confirm, window, cx| {
+                            if this
+                                .tree
+                                .state
+                                .read(cx)
+                                .selected_item()
+                                .is_some_and(|item| item.id.as_ref() == crate::tree::TRASH)
+                            {
+                                this.dispatch(Intent::Navigate(Location::trash()), window, cx);
+                            } else {
+                                this.toggle_selected(None, cx);
+                            }
+                        }))
+                },
             )
-            .on_action(
-                cx.listener(|this, _: &SelectRight, _, cx| this.toggle_selected(Some(true), cx)),
-            )
-            .on_action(cx.listener(|this, _: &Confirm, window, cx| {
-                if this
-                    .tree
-                    .state
-                    .read(cx)
-                    .selected_item()
-                    .is_some_and(|item| item.id.as_ref() == crate::tree::TRASH)
-                {
-                    this.dispatch(Intent::Navigate(Location::trash()), window, cx);
-                } else {
-                    this.toggle_selected(None, cx);
-                }
-            }))
             .test_support()
             .relative()
             .on_drop(cx.listener(Self::drop_shortcut))
@@ -211,11 +241,35 @@ impl Explorer {
             .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                 focus.focus(window, cx)
             })
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                    // The pane's padding stays available even if the last row
+                    // fills the viewport and there's no space below Trash.
+                    let layout = &this.tree.layout;
+                    let viewport = layout.scroll.bounds();
+                    let y = event.position.y;
+                    if y < viewport.top()
+                        || y >= viewport.bottom()
+                        || layout
+                            .visible_bounds(this.tree.trash_row())
+                            .is_some_and(|row| y >= row.bottom())
+                    {
+                        cx.stop_propagation();
+                        this.location_menu(None, event.position, window, cx);
+                    }
+                }),
+            )
             .child(tree)
             .when(insertion.is_none(), |el| {
                 el.child(self.sticky_parents(p, width, cx))
             })
-            .when_some(insertion, |el, mark| el.child(insertion_slot(mark, p)))
+            .when_some(insertion, |el, mark| {
+                el.child(insertion_slot(mark, width, p))
+            })
+            .when(!self.tree.sections().is_empty(), |el| {
+                el.child(self.section_bars(insertion, p, cx))
+            })
             .vertical_scrollbar(&self.tree.layout.scroll)
     }
 
@@ -242,8 +296,13 @@ impl Explorer {
                         for index in parents {
                             let entry = state.entry(index)?;
                             let id = entry.item().id.clone();
-                            let selected = state.selected_index() == Some(index)
-                                && state.focus_handle(cx).is_focused(window);
+                            let selected = this
+                                .tree
+                                .shortcut_id(&id)
+                                .is_some_and(|id| this.tree.marked(id))
+                                || (state.selected_index() == Some(index)
+                                    && !this.tree.has_marks()
+                                    && state.focus_handle(cx).is_focused(window));
                             let reveal = (selected && window.last_input_was_keyboard())
                                 || window.last_input_was_touch();
                             let row_state = TreeRowState {
@@ -276,10 +335,14 @@ impl Explorer {
                                         )
                                         .h(this.tree.layout.height(index)),
                                     )
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.tree.toggle(&id, &this.host, cx);
-                                    })),
+                                    .on_click(cx.listener(
+                                        move |this, event: &ClickEvent, _, cx| {
+                                            cx.stop_propagation();
+                                            if !this.mark_location(&id, event, cx) {
+                                                this.toggle_location(&id, cx);
+                                            }
+                                        },
+                                    )),
                             );
                         }
                         Some(stack.into_any_element())
@@ -320,8 +383,7 @@ impl Explorer {
     ) -> Div {
         let item = entry.item();
         let slot = ICON_SIZE * p.zoom + ICON_GAP * 2.;
-        let max_indent = f32::from(width - PANE_INSET * 2.) - 87.;
-        let indent = px((entry.depth() as f32 * TREE_INDENT).min(max_indent));
+        let indent = tree_indent(entry.depth(), width);
         if item.id.as_ref() == crate::tree::TRASH {
             let name = horizontal()
                 .id("place-trash")
@@ -348,7 +410,11 @@ impl Explorer {
                 cx,
             ));
         }
+        let occurrence = self.tree.shortcut_id(&item.id);
         let Some(path) = self.tree.paths.get(&item.id) else {
+            if let Some(id) = occurrence {
+                return self.group_heading(id, entry, state, indent, p, cx);
+            }
             return horizontal().w_full().pl(indent).child(
                 status_text("tree-status-text", self.tree_label(item))
                     .ml(slot)
@@ -364,23 +430,8 @@ impl Explorer {
         .group(TREE_ROW)
         .pl(indent);
         let expanded = entry.is_expanded();
-        let control = keys::show_hints(state.modifiers);
-        let alt = keys::show_alt_hints(state.modifiers);
-        let hint = if entry.is_root() && (control || alt) {
-            self.tree
-                .numbered_locations()
-                .position(|id| id == &item.id)
-                .and_then(|index| {
-                    self.settings.keyboard.map.position_badge(
-                        Control::OpenCustomLocation,
-                        index as u32,
-                        control,
-                        alt,
-                    )
-                })
-        } else {
-            None
-        };
+        let hint = occurrence.and_then(|id| self.location_hint(id, state.modifiers));
+        let root = entry.is_root() || occurrence.is_some();
         let expandable = entry.is_folder();
         // A location hint owns the visual slot, including on hovered or expanded
         // roots. Keep the same toggle and label hit targets in both states.
@@ -393,8 +444,8 @@ impl Explorer {
                 && !expanded
                 && !cx.has_active_drag()
                 && self.drag.shortcut().is_none();
-            let hidden = (!entry.is_root()).then(|| self.tree.hidden.contains(&item.id));
-            let probe = if entry.is_root() || self.tree.placeholders.contains(&item.id) {
+            let hidden = (!root).then(|| self.tree.hidden.contains(&item.id));
+            let probe = if root || self.tree.placeholders.contains(&item.id) {
                 Probe::Folder
             } else {
                 Probe::Ordinary
@@ -442,13 +493,13 @@ impl Explorer {
         }
         let name = horizontal()
             .id(SharedString::from(format!("place-{}", item.id)))
-            .map(|el| self.shortcut_source(el, path, cx))
+            .map(|el| self.shortcut_source(el, path, occurrence, cx))
             .flex_1()
             .h_full()
             .pr(PANE_INSET)
             .children(plain)
             .map(|el| {
-                if entry.is_root() {
+                if root {
                     let full = path.to_string_lossy().into_owned();
                     el.aria_label(full).child(Caption::TreeRoot.folder(
                         path,
@@ -466,7 +517,7 @@ impl Explorer {
                 self.menu_for(
                     path.clone(),
                     Target::Place {
-                        root: entry.is_root(),
+                        root,
                         id: item.id.clone(),
                     },
                     cx,
@@ -485,6 +536,10 @@ impl Explorer {
     ) -> impl IntoElement + use<> {
         let middle = target.clone();
         name.on_click(cx.listener(move |this, click: &ClickEvent, window, cx| {
+            if this.mark_location(&id, click, cx) {
+                cx.stop_propagation();
+                return;
+            }
             // The first click navigates. The second bubbles to the same
             // tree toggle used by the arrow, in either expansion state.
             if click.click_count() == 2 {
@@ -493,6 +548,9 @@ impl Explorer {
             cx.stop_propagation();
             if click.click_count() == 1 {
                 this.dispatch(Intent::Navigate(target.clone()), window, cx);
+                if let Some(occurrence) = this.tree.shortcut_id(&id) {
+                    this.tree.mark(occurrence, false, false);
+                }
                 // Navigation normally focuses the contents. A click in the
                 // tree leaves subsequent keyboard input in that same pane.
                 this.tree.state.update(cx, |state, cx| {
