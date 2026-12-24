@@ -83,10 +83,13 @@ fn locations_history_and_settings_are_distinct_memory_snapshots(cx: &mut TestApp
     let app = open(cx, &[LOCAL]);
     scan(&app, vec![]);
     cx.run_until_parked();
-    cx.update(|cx| {
+    cx.update_window(app.window.into(), |_, window, cx| {
         app.view.update(cx, |v, cx| {
             let pin = std::path::Path::new(r"D:\SavedOnly");
             v.put_shortcut(pin, 0, cx);
+            v.put_shortcut(pin, 1, cx);
+            v.create_group(0, false, vec![1], window, cx);
+            v.update_group(3, |group| group.collapsed = true, cx);
             use drift_core::v1::RegistrationState;
             v.settings.values.ui_scale = Some(125);
             v.settings.launch.state = RegistrationState::Conflict.into();
@@ -96,7 +99,10 @@ fn locations_history_and_settings_are_distinct_memory_snapshots(cx: &mut TestApp
             else {
                 panic!()
             };
-            assert_eq!(saved.folders[0], crate::platform::encode(pin.as_os_str()));
+            assert_eq!(
+                saved.folders,
+                vec![crate::platform::encode(pin.as_os_str()); 2]
+            );
             let Outcome::History(history) = resource(v, Query::History(Default::default())) else {
                 panic!()
             };
@@ -129,7 +135,8 @@ fn locations_history_and_settings_are_distinct_memory_snapshots(cx: &mut TestApp
                     .any(|b| b.command == "copy" && b.chord.eq_ignore_ascii_case("ctrl+c"))
             );
         })
-    });
+    })
+    .unwrap();
     assert!(app.requests.is_empty() && app.searches.is_empty() && app.opened.is_empty());
 }
 

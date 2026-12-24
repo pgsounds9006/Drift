@@ -105,7 +105,9 @@ message ContextBinding {
 }
 
 message LocationsContext {
-  repeated PathValue folders = 1; // Visible Custom Locations in display order.
+  // Available registered folders in preorder, including duplicates and
+  // children of collapsed groups. Excludes group labels and system roots.
+  repeated PathValue folders = 1;
 }
 
 message HistoryContext {

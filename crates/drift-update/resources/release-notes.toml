@@ -1,5 +1,35 @@
 # Add one bilingual entry with each user-visible change. At release time
 # rename [unreleased] to ["x.y.z"]. Keep published entries unchanged.
+["0.13.1"]
+improvements = [
+  { ko = "공간 사용량 분석을 시작하면 트리와 표가 바로 표시됩니다. 확인된 폴더를 펼치고 이동하거나 열 제목을 눌러 정렬할 수 있습니다.", en = "Space analysis opens with the folder tree and table in place. Expand and browse discovered folders or click a column header to sort." },
+  { ko = "분석이 끝나도 보던 폴더와 트리 펼침 상태, 선택, 정렬을 유지합니다.", en = "When analysis finishes, the current folder, expanded branches, selection and sort order are preserved." },
+]
+fixes = [
+  { ko = "분석 중 폴더 이름 길이나 진행 아이콘에 따라 비중 막대와 크기·파일 수가 열 제목에서 어긋나던 문제를 고쳤습니다.", en = "Fixed misaligned share bars, sizes and file counts when folder names varied in length or progress icons appeared during analysis." },
+]
+
+["0.13.0"]
+features = [
+  { ko = "로케이션 빈 곳을 우클릭해 섹션이나 그룹을 만듭니다. 그룹은 중첩할 수 있습니다.", en = "Right-click empty space in Locations to create sections or groups. Groups can nest." },
+  { ko = "같은 단계에서 Ctrl+클릭이나 Shift+클릭으로 선택한 뒤 우클릭해 그룹으로 묶습니다. 최상위에서는 섹션으로도 묶을 수 있습니다.", en = "Ctrl-click or Shift-click items at the same level, then right-click to group them. Top-level items can also form a section." },
+  { ko = "섹션 막대에 마우스를 올리면 이름이 보입니다. 막대나 그룹 이름을 눌러 접고 펼칩니다.", en = "Hover over a section bar for its name. Click the bar or a group name to collapse or expand it." },
+  { ko = "막대나 그룹 이름을 끌면 내용도 함께 이동합니다. 빈 섹션과 그룹은 그대로 남습니다.", en = "Drag a section bar or group name to move its contents with it. Empty sections and groups stay in place." },
+  { ko = "섹션 막대나 그룹 이름을 우클릭해 이름을 바꾸거나 섹션 색을 고릅니다.", en = "Right-click a section bar or group name to rename it or choose a section color." },
+  { ko = "우클릭으로 최상위 그룹과 섹션을 서로 전환합니다. 해제해도 항목 순서는 유지됩니다.", en = "Right-click to switch between a top-level group and a section. Ungrouping keeps items in order." },
+  { ko = "Alt를 누른 채 섹션이나 그룹 번호를 누르면 그 안의 항목에 번호가 표시됩니다. 폴더 번호를 누르면 현재 탭에서 열립니다.", en = "Hold Alt and press a section or group number to see numbers for its contents. Press a folder number to open it in this tab." },
+]
+improvements = [
+  { ko = "같은 폴더를 로케이션에 여러 번 추가하고 각각 펼치거나 옮기거나 제거할 수 있습니다.", en = "Add a folder to Locations more than once. Expand, move or remove each entry independently." },
+  { ko = "Ctrl을 누른 채 등록한 폴더를 끌면 놓은 자리에 한 번 더 등록됩니다.", en = "Ctrl-drag a registered folder to add another entry where you drop it." },
+  { ko = "MCP의 로케이션 목록에는 중복 등록과 접힌 묶음의 폴더도 배치 순서대로 표시됩니다.", en = "MCP lists Locations in sidebar order, including duplicates and folders in collapsed sections and groups." },
+  { ko = "분석 탭에서도 일반 주소창에 전체 경로가 표시됩니다. 분석 범위 안의 상위 폴더 이름을 누르면 해당 폴더로 이동합니다.", en = "Analysis tabs now show the full path in the standard address bar. Click an ancestor within the analyzed folders to view it." },
+  { ko = "분석 탭에서 Ctrl+L로 경로를 입력하고 Enter를 누르면 해당 폴더로 이동합니다. 분석 결과에 없는 경로는 이전 주소로 돌아갑니다.", en = "In an analysis tab, press Ctrl+L, enter a folder path and press Enter to navigate. If the path is outside the results, the previous address is restored." },
+  { ko = "분석 탭의 주소창에서 Ctrl+Space를 누르면 분석한 하위 폴더가 표시됩니다. Tab으로 선택한 이름을 완성할 수 있습니다.", en = "Press Ctrl+Space in the analysis address bar to list analyzed subfolders, then Tab to complete the selected name." },
+  { ko = "공간 사용량 분석 중 하위 폴더별 크기와 비중을 큰 순서로 표시합니다. 회전 아이콘은 집계 중인 폴더를 뜻합니다.", en = "Space analysis shows subfolder sizes and shares as they arrive, largest first. A spinner marks folders still being scanned." },
+  { ko = "파일 목록에서 크기순으로 정렬하면 폴더 크기를 확인할 때마다 선택을 유지하며 순서를 갱신합니다.", en = "When the file list is sorted by size, folders move into order as sizes arrive and your selection stays intact." },
+]
+
 ["0.12.0"]
 features = [
   { ko = "설정 → 파일 색인 → 위치 추가(고정 디스크, 기본 없음)", en = "Settings → File index → Add location (fixed disks, default none)" },

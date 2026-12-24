@@ -130,16 +130,7 @@ impl Explorer {
             .is_focused(window);
         let bar = Self::title_field("path-bar", editing, p, cx);
 
-        // Keep the canonical URI in the editor. A changing scan or a new
-        // measurement must never replace a draft while the user is typing.
-        if !editing
-            && self.page.is_none()
-            && let Some(a) = listing.analysis()
-            && let Some(session) = self.tabs.active_tab().and_then(|tab| tab.analysis())
-        {
-            return self.analysis_address(a, session, bar, p, window, cx);
-        }
-
+        let analysis = listing.analysis().filter(|_| self.page.is_none());
         let address = div()
             .id("address")
             .h_full()
@@ -177,7 +168,7 @@ impl Explorer {
                 )
             })
             .child(bar_input(self.address.input()).id("path").aria_label(
-                if self.internal_address().is_some() {
+                if analysis.is_none() && self.internal_address().is_some() {
                     self.locale.text(text::ADDRESS_LABEL)
                 } else {
                     self.locale.text(text::PATH_LABEL)
@@ -203,15 +194,20 @@ impl Explorer {
                     .size_full(),
                 )
             });
-        bar.group("path-actions")
+        let field = bar
+            .group("path-actions")
             .child(address)
             // Keep the input width and scroll offset stable across hover and edit.
             .child(div().w(COPY_SIZE).flex_shrink_0())
             .when(!editing, |bar| {
                 bar.child(self.path_copy(p.design.input_padding, cx))
             })
-            .test_support()
-            .into_any_element()
+            .test_support();
+        if let Some(analysis) = analysis {
+            self.analysis_controls(analysis, field.into_any_element(), p, window, cx)
+        } else {
+            field.into_any_element()
+        }
     }
 
     pub(super) fn toolbar(

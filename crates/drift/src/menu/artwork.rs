@@ -48,6 +48,7 @@ impl RowIcon {
             },
             Command::Pin => IconName::Pin,
             Command::Unpin => IconName::PinOff,
+            Command::Wrap { .. } => IconName::Layers,
             Command::Refresh => IconName::RefreshCw,
             Command::Run(_) => return Self::Empty,
         })

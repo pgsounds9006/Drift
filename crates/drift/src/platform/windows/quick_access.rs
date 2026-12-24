@@ -75,6 +75,7 @@ pub(crate) async fn folders() -> Result<drift_core::v1::Shortcuts, ActionError> 
                 .iter()
                 .map(|p| super::encode(p.as_os_str()))
                 .collect(),
+            ..Default::default()
         })
     })
     .await

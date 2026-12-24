@@ -339,6 +339,7 @@ enum DragSource {
 
 enum PreviewItem {
     Virtual(gpui_kit::assets::IconName),
+    Group,
     Folder {
         moving: bool,
         image: Option<std::sync::Arc<RenderImage>>,
@@ -512,6 +513,17 @@ impl Explorer {
         cx: &mut Context<Self>,
     ) {
         self.type_ahead = TypeAhead::default();
+        if self.tree.number_parent != 0 {
+            self.tree.number_parent = 0;
+            cx.notify();
+        }
+        if event.button == MouseButton::Left
+            && !event.modifiers.control
+            && !event.modifiers.shift
+            && self.tree.clear_marks()
+        {
+            cx.notify();
+        }
         let MouseButton::Navigate(direction) = event.button else {
             return;
         };
@@ -536,6 +548,10 @@ impl Explorer {
     }
 
     fn rename_field(&self, input: &Entity<InputState>) -> Div {
+        self.name_field(input, "rename-input", text::RENAME_INPUT)
+    }
+
+    fn name_field(&self, input: &Entity<InputState>, id: &'static str, label: Message) -> Div {
         div()
             .flex_1()
             .min_w_0()
@@ -544,8 +560,8 @@ impl Explorer {
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .child(
                 Input::new(input)
-                    .id("rename-input")
-                    .aria_label(self.locale.text(text::RENAME_INPUT))
+                    .id(id)
+                    .aria_label(self.locale.text(label))
                     .small(),
             )
     }
@@ -669,6 +685,8 @@ impl Explorer {
 
 impl Render for Explorer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_location_focus(window, cx);
+        self.sync_analysis_address(window, cx);
         self.edit_created(window, cx);
         self.sync_area_scroll();
         let p = Palette::new(window.scale_factor(), &self.settings, cx);
@@ -678,7 +696,7 @@ impl Render for Explorer {
         let show_tree = self.tab_has_tree();
         if self.page.is_none() && show_tree {
             self.tree.request_hints(&self.host, cx);
-            self.tree.layout.measure(window);
+            self.tree.measure(window);
         }
         let pending = self.pending();
         self.feedback.update(pending, window, cx);
@@ -754,10 +772,16 @@ impl Render for Explorer {
                 root.on_drag_move(cx.listener(Self::move_pickup))
                     .child(self.area_input(cx))
                     .on_modifiers_changed(cx.listener(
-                        move |_, change: &ModifiersChangedEvent, _, cx| {
-                            if keys::show_hints(change.modifiers) != show_keys
+                        move |this, change: &ModifiersChangedEvent, _, cx| {
+                            // A complete Alt+number chord can arrive between
+                            // frames, leaving the rendered hint flags unchanged.
+                            if this.tree.number_parent != 0
+                                || this.tree.hide_location_hints
+                                || keys::show_hints(change.modifiers) != show_keys
                                 || keys::show_alt_hints(change.modifiers) != show_alt
                             {
+                                this.tree.number_parent = 0;
+                                this.tree.hide_location_hints = false;
                                 cx.notify();
                             }
                         },

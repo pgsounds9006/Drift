@@ -243,14 +243,92 @@ impl Explorer {
         }
     }
 
+    // A comparison scope is addressable without becoming a filesystem
+    // location for terminal, paste or other directory operations.
+    fn address_path(&self) -> Option<PathBuf> {
+        if self.page.is_none()
+            && let Some(a) = self.active().analysis()
+        {
+            if let Some(tree) = a.tree() {
+                return tree.scope.map(|id| tree.path(id));
+            }
+            if let [report] = a.reports() {
+                return Some(report.path.clone());
+            }
+            return None;
+        }
+        self.current_path()
+    }
+
+    fn address_text(&self) -> String {
+        if self.page.is_none()
+            && let Some(session) = self.tabs.active_tab().and_then(|t| t.analysis())
+        {
+            return self
+                .address_path()
+                .map(|path| path.to_string_lossy().into_owned())
+                .unwrap_or_else(|| self.analysis_title(session));
+        }
+        match self.internal_address() {
+            Some(uri) => uri.to_string(),
+            None => self
+                .current_path()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+        }
+    }
+
+    pub(crate) fn sync_analysis_address(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.page.is_some() || self.active().analysis().is_none() {
+            return;
+        }
+        let input = self.address.read(cx);
+        if input.focus_handle(cx).is_focused(window) {
+            return;
+        }
+        let text = self.address_text();
+        if input.value().as_ref() != text {
+            self.address.reset(text, window, cx);
+        }
+    }
+
+    fn enter_analysis_address(
+        &mut self,
+        path: Option<&Path>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let target = self
+            .active()
+            .analysis()
+            .and_then(|a| a.tree())
+            .and_then(|tree| tree.resolve(path?));
+        if let Some(node) = target {
+            self.analysis_scope(Some(node), false, cx);
+        } else if self.address.read(cx).value().as_ref() != self.address_text() {
+            self.notify(Notice::Error(text::ADDRESS_INVALID), cx);
+        }
+        self.reset_address(window, cx);
+        self.focus.focus(window, cx);
+        cx.notify();
+    }
+
     pub fn submit_address(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
-        match self.address.submit(
-            text,
-            self.current_path().as_deref(),
-            self.active().is_query_tab(),
-        ) {
-            Err(error) => self.notify(Notice::Error(error), cx),
+        let current = self.address_path();
+        let submitted = self
+            .address
+            .submit(text, current.as_deref(), self.active().is_query_tab());
+        let analysis = self.page.is_none() && self.active().analysis().is_some();
+        match submitted {
             Ok(Address::Internal(uri)) => self.open_internal(uri, window, cx),
+            Ok(Address::Folder(path) | Address::Probe(path)) if analysis => {
+                self.enter_analysis_address(Some(&path), window, cx)
+            }
+            Ok(Address::Current) if analysis => {
+                self.enter_analysis_address(current.as_deref(), window, cx)
+            }
+            Err(_) if analysis => self.enter_analysis_address(None, window, cx),
+            Err(error) => self.notify(Notice::Error(error), cx),
             Ok(Address::Current) if self.page.is_some() => self.show_page(None, window, cx),
             Ok(Address::Current) => self.dispatch(Action::Refresh(Empty {}), window, cx),
             Ok(Address::Folder(path)) => {
@@ -264,14 +342,23 @@ impl Explorer {
     }
 
     pub(super) fn reset_address(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let text = match self.internal_address() {
-            Some(uri) => uri.to_string(),
-            None => self
-                .current_path()
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_default(),
-        };
+        let text = self.address_text();
         self.address.reset(text, window, cx);
+    }
+
+    fn address_link(
+        &self,
+        input: &InputState,
+        position: Point<Pixels>,
+    ) -> Option<(PathBuf, Range<usize>)> {
+        let path = self.address_path()?;
+        let (target, range) = ancestor_at(&path, input, position)?;
+        if let Some(a) = self.active().analysis()
+            && !a.tree()?.contains_ancestor(&target)
+        {
+            return None;
+        }
+        Some((target.into_owned(), range))
     }
 
     pub fn address_move(
@@ -286,8 +373,8 @@ impl Explorer {
             && !input.focus_handle(cx).is_focused(window)
             && input.selected_range().is_empty()
         {
-            self.current_path()
-                .and_then(|path| ancestor_at(&path, input, event.position).map(|(_, range)| range))
+            self.address_link(input, event.position)
+                .map(|(_, range)| range)
         } else {
             None
         };
@@ -305,10 +392,13 @@ impl Explorer {
         }
         let input = self.address.read(cx);
         if self.page.is_none()
-            && let Some(path) = self.current_path()
-            && let Some((target, _)) = ancestor_at(&path, input, event.position())
+            && let Some((target, _)) = self.address_link(input, event.position())
         {
-            self.dispatch(Action::Navigate(location(&target)), window, cx);
+            if self.active().analysis().is_some() {
+                self.enter_analysis_address(Some(&target), window, cx);
+            } else {
+                self.dispatch(Action::Navigate(location(&target)), window, cx);
+            }
         } else {
             self.address.edit(window, cx);
         }
@@ -367,11 +457,20 @@ enum Candidates {
 
 impl Explorer {
     pub(super) fn complete_path(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let current = self.current_path();
+        let current = self.address_path();
         let active = self.tabs.active();
         self.address.complete(
             current.as_deref(),
             |parent| {
+                if self.page.is_none()
+                    && let Some(a) = active.analysis()
+                {
+                    return Candidates::Ready(
+                        a.tree()
+                            .map(|t| t.folder_choices(parent))
+                            .unwrap_or_default(),
+                    );
+                }
                 if current.as_deref() == Some(parent)
                     && active.pending.current()
                     && matches!(

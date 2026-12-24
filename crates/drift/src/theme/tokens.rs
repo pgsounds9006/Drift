@@ -1,6 +1,9 @@
 //! Shared dimensions in logical pixels. Row heights include the gap between highlights.
-use crate::settings::design;
-use gpui_kit::{Pixels, Rems, Styled, Window, px, rems};
+use crate::{
+    localization::{Message, text},
+    settings::design,
+};
+use gpui_kit::{Pixels, Rems, Rgba, Styled, Window, px, rems, rgb};
 
 pub(crate) const FONT_FAMILY: &str = "Segoe UI";
 pub(crate) const BODY_SIZE: Pixels = px(13.);
@@ -33,6 +36,21 @@ pub(crate) const USAGE_OUTLINE: u32 = 0xb0b0b0;
 pub(crate) const USAGE_OUTLINE_DARK: u32 = 0x858585;
 pub(crate) const USAGE_FILL: u32 = 0x0070cb;
 pub(crate) const USAGE_LOW_SPACE: u32 = 0xff0000;
+
+// The index is saved with the section. Light bars carry white numbers,
+// dark-mode bars carry black numbers, with at least 4.5:1 contrast.
+pub(crate) const SECTION_COLORS: [(Message, u32, u32); 5] = [
+    (text::SECTION_VIOLET, 0x6954cd, 0xa99afa),
+    (text::SECTION_TEAL, 0x078574, 0x49c9b3),
+    (text::SECTION_BLUE, 0x2870c9, 0x6daeff),
+    (text::SECTION_ORANGE, 0xb55d0f, 0xf8a956),
+    (text::SECTION_ROSE, 0xc4476a, 0xf481a2),
+];
+
+pub(crate) fn section_color(index: u32, dark_mode: bool) -> Rgba {
+    let (_, light, dark) = SECTION_COLORS[index as usize % SECTION_COLORS.len()];
+    rgb(if dark_mode { dark } else { light })
+}
 
 pub(crate) const DIVIDER_WIDTH: Pixels = px(1.);
 

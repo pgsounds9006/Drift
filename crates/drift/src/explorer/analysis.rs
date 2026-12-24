@@ -24,19 +24,7 @@ impl Explorer {
         cx.spawn(async move |view, cx| {
             let sizes = loading.await;
             let _ = view.update(cx, |this, cx| {
-                let mut sorted = Vec::new();
-                for (id, list) in this.tabs.entries() {
-                    if list.is_directory() && !sizes.for_parent(&list.folder_key).is_empty() {
-                        list.column_metrics.set(None);
-                        if list.sort.column == Column::Size {
-                            sorted.push(id);
-                        }
-                    }
-                }
-                this.folder_sizes.merge(sizes);
-                for id in sorted {
-                    this.resort(id, cx);
-                }
+                this.apply_measurements(sizes, cx);
                 cx.notify();
             });
         })
@@ -316,42 +304,55 @@ impl Explorer {
             force_rescan,
         };
         let events = (self.host.analyze)(request.clone());
+        let scan = request.clone();
         let task = cx.spawn(async move |view, cx| {
-            let result = Analysis::collect(
-                request,
-                events,
-                cx.background_executor().clone(),
-                |update| {
+            let result =
+                Analysis::collect(scan, events, cx.background_executor().clone(), |update| {
                     view.update(cx, |this, cx| {
                         let analysis = this.tabs.pending_analysis(tab, request_id)?;
-                        if let Some(sizes) = analysis.accept(update) {
-                            this.apply_measurements(sizes);
+                        let (sizes, changed) = analysis.accept(update);
+                        if changed {
+                            Self::order_analysis(tab, analysis, cx);
+                        }
+                        if let Some(sizes) = sizes {
+                            if let Some(cache) = &mut this.host.size_cache {
+                                cache.save(&sizes);
+                            }
+                            this.apply_measurements(sizes, cx);
                         }
                         cx.notify();
                         Some(())
                     })
                     .is_ok_and(|accepted| accepted.is_some())
-                },
-            )
-            .await;
+                })
+                .await;
             let _ = view.update(cx, |this, cx| {
                 this.end_analysis(tab, request_id, result, cx)
             });
         });
-        self.analysis_mut()
-            .unwrap()
-            .begin(request_id, reports, task);
+        self.analysis_mut().unwrap().begin(&request, reports, task);
     }
 
-    fn apply_measurements(&mut self, sizes: listing::FolderSizes) {
-        for (_, list) in self.tabs.entries() {
-            if !sizes.for_parent(&list.folder_key).is_empty() {
+    fn apply_measurements(&mut self, sizes: listing::FolderSizes, cx: &mut Context<Self>) {
+        let mut sorted = Vec::new();
+        for (id, list) in self.tabs.entries() {
+            if list.is_directory() && !sizes.for_parent(&list.folder_key).is_empty() {
                 list.column_metrics.set(None);
+                if list.sort.column == Column::Size {
+                    sorted.push(id);
+                }
             }
         }
-        if let Some(cache) = &mut self.host.size_cache {
-            cache.save(&sizes);
-        }
         self.folder_sizes.merge(sizes);
+        for id in sorted {
+            // While a sort is running, only replace its input snapshot. On
+            // completion the latest snapshot gets one follow-up sort.
+            let list = self.tabs.listing_mut(id).unwrap();
+            if list.sorting.is_some() {
+                list.capture_sizes(&self.folder_sizes);
+            } else {
+                self.resort(id, cx);
+            }
+        }
     }
 }

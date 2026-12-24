@@ -23,9 +23,8 @@ impl FolderTree {
             return;
         }
         self.hints.dirty = false;
-        let hosts: Vec<_> = self
-            .roots
-            .iter()
+        let hosts: HashSet<_> = self
+            .folder_roots()
             .filter_map(|r| platform::named_server(self.paths.get(&r.id)?))
             .map(str::to_owned)
             .collect();

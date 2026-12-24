@@ -1,11 +1,18 @@
 //! A folder outline and a one-level comparison over the same observation.
 //! Expanding the outline never changes the comparison or starts a file read.
-use crate::{index::analysis::files, listing::SizeStatus, platform};
-use drift_core::v1::{AnalysisResult, FolderSize, IndexOmission};
+use crate::{
+    index::analysis::files,
+    listing::{self, Row, Rows, SizeStatus, Sort},
+    platform,
+};
+use drift_core::v1::{
+    AnalysisNode, AnalysisPreview, AnalysisResult, AnalysisRoot, AnalyzeFolders, DirectoryEntry,
+    FolderSize, IndexOmission,
+};
 use std::{
     collections::{HashMap, HashSet},
     ffi::OsString,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
 };
 
@@ -32,8 +39,17 @@ pub(crate) enum Metric {
     Files,
 }
 
+// The view may already contain discovered paths while the scan is still
+// open. Only a checked AnalysisResult supplies a completion time.
+#[derive(Clone)]
+pub(crate) struct Observation {
+    pub request_id: u64,
+    pub roots: Vec<AnalysisRoot>,
+    pub finished_unix_ms: Option<i64>,
+}
+
 pub(crate) struct Breakdown {
-    pub result: Arc<AnalysisResult>,
+    pub result: Arc<Observation>,
     roots: Vec<Node>,
     children: HashMap<Node, Vec<Node>>,
     ordered: HashSet<Node>,
@@ -48,16 +64,54 @@ pub(crate) struct Breakdown {
     pub descending: bool,
 }
 
-fn size(result: &AnalysisResult, id: Node) -> &FolderSize {
+fn size(result: &Observation, id: Node) -> &FolderSize {
     result.roots[id.0].nodes[id.1].size.as_ref().unwrap()
 }
 
 fn bytes(size: &FolderSize) -> Option<u64> {
-    SizeStatus::from(size.coverage.as_ref()?).amount(size.subtree?.logical_bytes)
+    let bytes = size.subtree?.logical_bytes;
+    match &size.coverage {
+        Some(c) => SizeStatus::from(c).amount(bytes),
+        None => (bytes != 0).then_some(bytes),
+    }
 }
 
 impl Breakdown {
     pub(super) fn new(result: AnalysisResult) -> Self {
+        Self::from_observation(Observation {
+            request_id: result.request_id,
+            roots: result.roots,
+            finished_unix_ms: Some(result.finished_unix_ms),
+        })
+    }
+
+    pub(super) fn start(request: &AnalyzeFolders) -> Self {
+        let roots = request
+            .folders
+            .iter()
+            .map(|target| AnalysisRoot {
+                target: Some(target.clone()),
+                nodes: vec![AnalysisNode {
+                    size: Some(FolderSize::default()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+            .collect();
+        let mut tree = Self::from_observation(Observation {
+            request_id: request.request_id,
+            roots,
+            finished_unix_ms: None,
+        });
+        tree.rows = tree.order().sorted();
+        tree
+    }
+
+    pub fn live(&self) -> bool {
+        self.result.finished_unix_ms.is_none()
+    }
+
+    fn from_observation(result: Observation) -> Self {
         let mut children = HashMap::<Node, Vec<Node>>::new();
         let mut roots = Vec::new();
         for (i, root) in result.roots.iter().enumerate() {
@@ -90,11 +144,107 @@ impl Breakdown {
         view
     }
 
+    // All changes are replacements. Validate a batch before exposing any
+    // of its paths. In particular, never accept a path as a child name.
+    pub(super) fn update(&mut self, target: usize, batch: AnalysisPreview) -> Option<()> {
+        let (total, direct) = (batch.observed?, batch.direct?);
+        if direct.files > total.files || direct.logical_bytes > total.logical_bytes {
+            return None;
+        }
+        let mut next = self.result.roots.get(target)?.nodes.len();
+        let mut last = 0;
+        for row in &batch.branches {
+            let id = usize::try_from(row.folder_id).ok()?;
+            let observed = row.observed?;
+            if id <= last
+                || id > next
+                || row.parent_id >= row.folder_id
+                || observed.logical_bytes > total.logical_bytes
+                || observed.files > total.files
+            {
+                return None;
+            }
+            if id == next {
+                let name = platform::decode(row.name.as_ref()?)?;
+                if Path::new(&name).file_name() != Some(name.as_os_str()) {
+                    return None;
+                }
+                next += 1;
+            } else if self.result.roots[target].nodes[id].parent_id != row.parent_id {
+                return None;
+            }
+            last = id;
+        }
+        let nodes = &mut Arc::make_mut(&mut self.result).roots[target].nodes;
+        let root = nodes[0].size.as_mut()?;
+        root.direct = Some(direct);
+        root.subtree = Some(total);
+        for row in batch.branches {
+            let id = row.folder_id as usize;
+            let parent = Node(target, row.parent_id as usize);
+            if id == nodes.len() {
+                self.children
+                    .entry(parent)
+                    .or_default()
+                    .push(Node(target, id));
+                nodes.push(AnalysisNode {
+                    parent_id: row.parent_id,
+                    size: Some(FolderSize {
+                        folder_id: row.folder_id,
+                        name: row.name,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                });
+            }
+            let size = nodes[id].size.as_mut()?;
+            size.subtree = row.observed;
+            size.direct = row.direct.or(size.direct);
+            size.coverage = row.coverage;
+            self.ordered.remove(&parent);
+        }
+        self.refresh_outline();
+        Some(())
+    }
+
+    pub(super) fn report(&mut self, target: usize, size: &FolderSize) {
+        Arc::make_mut(&mut self.result).roots[target].nodes[0].size = Some(size.clone());
+        self.refresh_outline();
+    }
+
+    fn refresh_outline(&mut self) {
+        Self::order_branches(&self.result, &mut self.roots);
+        self.rebuild_tree();
+    }
+
     // Node numbers are local to one scan. Walk names within the same target
     // and stop at the closest remaining ancestor if the old path disappeared.
     pub(super) fn resume(&mut self, previous: &Self) {
         self.metric = previous.metric;
         self.descending = previous.descending;
+        if previous.live() {
+            // Track by native path even if the final result numbers nodes differently.
+            let lookup = |id: Node| self.resolve_in(Node(id.0, 0), &previous.path(id));
+            let expanded = previous
+                .expanded
+                .iter()
+                .copied()
+                .filter_map(lookup)
+                .collect();
+            let scope = previous.scope.and_then(lookup).or(self.scope);
+            let selected = match previous.selected {
+                Some(Entry::Folder(id)) => lookup(id)
+                    .filter(|&id| self.parent(id) == scope)
+                    .map(Entry::Folder),
+                Some(Entry::Direct) if scope.is_some() => Some(Entry::Direct),
+                _ => None,
+            };
+            self.scope = scope;
+            self.selected = selected;
+            self.expanded = expanded;
+            self.rebuild_tree();
+            return;
+        }
         if let Some(mut id) = previous.scope {
             let mut names = Vec::new();
             while let Some(parent) = previous.parent(id) {
@@ -147,6 +297,65 @@ impl Breakdown {
         name(&self.result, id)
     }
 
+    pub fn contains_ancestor(&self, path: &Path) -> bool {
+        self.scope
+            .is_some_and(|id| path.starts_with(self.path(Node(id.0, 0))))
+    }
+
+    // Stay in the current root for overlapping selections. Never probe the
+    // source to resolve an address that is absent from this observation.
+    pub fn resolve(&self, path: &Path) -> Option<Node> {
+        let current = self.scope.map(|id| Node(id.0, 0));
+        current
+            .into_iter()
+            .chain(self.roots.iter().copied().filter(|id| Some(*id) != current))
+            .find_map(|root| self.resolve_in(root, path))
+    }
+
+    fn resolve_in(&self, root: Node, path: &Path) -> Option<Node> {
+        let mut parts = path.components();
+        for base in self.path(root).components() {
+            if !platform::same_component(base.as_os_str(), parts.next()?.as_os_str()) {
+                return None;
+            }
+        }
+        let mut node = root;
+        for part in parts {
+            let name = part.as_os_str();
+            let children = self.children.get(&node)?;
+            node = children
+                .iter()
+                .copied()
+                .find(|&id| self.name(id) == name)
+                .or_else(|| {
+                    children
+                        .iter()
+                        .copied()
+                        .find(|&id| platform::same_component(&self.name(id), name))
+                })?;
+        }
+        Some(node)
+    }
+
+    pub fn folder_choices(&self, parent: &Path) -> Rows {
+        let children = self.resolve(parent).and_then(|id| self.children.get(&id));
+        let rows = children
+            .into_iter()
+            .flatten()
+            .map(|&id| {
+                Arc::new(Row::new(
+                    self.name(id),
+                    DirectoryEntry {
+                        ordinal: id.1 as u64,
+                        directory: true,
+                        ..Default::default()
+                    },
+                ))
+            })
+            .collect();
+        listing::sorted(Arc::new(rows), Sort::default())
+    }
+
     pub fn can_expand(&self, id: Node) -> bool {
         self.children.contains_key(&id)
     }
@@ -187,7 +396,7 @@ impl Breakdown {
         true
     }
 
-    fn order_branches(result: &AnalysisResult, nodes: &mut [Node]) {
+    fn order_branches(result: &Observation, nodes: &mut [Node]) {
         nodes.sort_unstable_by_key(|&id| (std::cmp::Reverse(bytes(size(result, id))), id));
     }
 
@@ -262,11 +471,11 @@ impl Breakdown {
         let folder = self.size(self.scope?);
         let total = folder.subtree?.logical_bytes;
         if total == 0
+            || total == u64::MAX
             || folder
                 .coverage
-                .as_ref()?
-                .omissions
-                .contains(&(IndexOmission::Overflow as i32))
+                .as_ref()
+                .is_some_and(|c| c.omissions.contains(&(IndexOmission::Overflow as i32)))
         {
             return None;
         }
@@ -283,7 +492,7 @@ impl Breakdown {
     }
 }
 
-fn name(result: &AnalysisResult, id: Node) -> OsString {
+fn name(result: &Observation, id: Node) -> OsString {
     if id.1 == 0 {
         let path = platform::decode(
             result.roots[id.0]
@@ -301,7 +510,7 @@ fn name(result: &AnalysisResult, id: Node) -> OsString {
 }
 
 fn amount(
-    result: &AnalysisResult,
+    result: &Observation,
     scope: Option<Node>,
     files: &[files::File],
     item: Entry,
@@ -311,16 +520,21 @@ fn amount(
         Entry::File(i) => files[i].bytes,
         Entry::Direct => {
             let folder = size(result, scope?);
-            SizeStatus::from(folder.coverage.as_ref()?).amount(folder.direct?.logical_bytes)
+            let bytes = folder.direct?.logical_bytes;
+            folder
+                .coverage
+                .as_ref()
+                .map_or(Some(bytes), |c| SizeStatus::from(c).amount(bytes))
         }
     }
 }
 
-fn count(result: &AnalysisResult, scope: Option<Node>, item: Entry) -> Option<u64> {
+fn count(result: &Observation, scope: Option<Node>, item: Entry) -> Option<u64> {
     match item {
         Entry::Folder(id) => {
             let folder = size(result, id);
-            bytes(folder).map(|_| folder.subtree.unwrap().files)
+            let files = folder.subtree?.files;
+            (files != 0 || bytes(folder).is_some()).then_some(files)
         }
         Entry::File(_) => None,
         Entry::Direct => size(result, scope?).direct.map(|t| t.files),
@@ -329,7 +543,7 @@ fn count(result: &AnalysisResult, scope: Option<Node>, item: Entry) -> Option<u6
 
 // Only direct folder IDs are copied. A sort shares the observed tree and file records.
 pub(crate) struct Order {
-    result: Arc<AnalysisResult>,
+    result: Arc<Observation>,
     scope: Option<Node>,
     folders: Vec<Node>,
     files: Arc<Vec<files::File>>,
@@ -349,7 +563,7 @@ impl Order {
             rows.extend((0..self.files.len()).map(Entry::File));
         } else if self
             .scope
-            .is_some_and(|id| size(&self.result, id).direct.unwrap().files > 0)
+            .is_some_and(|id| size(&self.result, id).direct.is_some_and(|d| d.files > 0))
         {
             rows.push(Entry::Direct);
         }

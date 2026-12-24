@@ -2,8 +2,10 @@
 mod children;
 mod hints;
 mod layout;
+mod locations;
 mod restore;
 use layout::TreeLayout;
+pub(crate) use locations::{GroupEdit, SectionSpan};
 
 use std::{
     collections::{HashMap, HashSet},
@@ -39,6 +41,7 @@ pub fn shortcut(path: &Path) -> Shortcut {
     Shortcut {
         folder: Some(platform::encode(path.as_os_str())),
         key: platform::path_key(path),
+        ..Default::default()
     }
 }
 
@@ -59,6 +62,10 @@ pub struct FolderTree {
     restoring: HashMap<SharedString, Vec<PathBuf>>,
     hints: hints::Hints,
     shortcuts: ShortcutState,
+    locations: locations::Locations,
+    pub(crate) group_edit: Option<GroupEdit>,
+    pub(crate) number_parent: u64,
+    pub(crate) hide_location_hints: bool,
     checks: children::Checks,
     scans: HashMap<SharedString, Task<()>>,
     next_id: u64,
@@ -72,6 +79,9 @@ pub struct Insertion {
     pub row: usize,
     pub top: Pixels,
     pub height: Pixels,
+    pub depth: usize,
+    pub section: Option<u64>,
+    pub into: Option<u64>,
 }
 
 impl FolderTree {
@@ -151,13 +161,42 @@ impl FolderTree {
         self.queue_tree(cx);
     }
 
-    pub(crate) fn expanded_paths<'a>(&'a self, cx: &'a App) -> impl Iterator<Item = &'a Path> {
+    // Collapsing a location group hides its folders without closing them.
+    // Their watches and pending reads must keep updating the same occurrences.
+    fn expanded_folders<'a>(&'a self, cx: &'a App) -> impl Iterator<Item = &'a TreeItem> {
         let state = self.state.read(cx);
-        self.expanded.iter().filter_map(move |span| {
-            self.paths
-                .get(&state.entry(span.start)?.item().id)
-                .map(PathBuf::as_path)
-        })
+        let visible = self.expanded.iter().filter_map(move |span| {
+            let item = state.entry(span.start)?.item();
+            self.paths.contains_key(&item.id).then_some(item)
+        });
+        let mut hidden: Vec<_> = self
+            .locations
+            .collapsed
+            .iter()
+            .filter_map(|&row| state.entry(row).map(|entry| entry.item()))
+            .chain(&self.locations.covered)
+            .collect();
+        visible.chain(std::iter::from_fn(move || {
+            while let Some(item) = hidden.pop() {
+                let folder = self.paths.contains_key(&item.id);
+                if !folder || item.is_expanded() {
+                    hidden.extend(
+                        item.children
+                            .iter()
+                            .filter(|c| c.is_expanded() || !c.children.is_empty()),
+                    );
+                    if folder {
+                        return Some(item);
+                    }
+                }
+            }
+            None
+        }))
+    }
+
+    pub(crate) fn expanded_paths<'a>(&'a self, cx: &'a App) -> impl Iterator<Item = &'a Path> {
+        self.expanded_folders(cx)
+            .map(|item| self.paths[&item.id].as_path())
     }
 
     pub(crate) fn directory_changed(
@@ -191,12 +230,8 @@ impl FolderTree {
         if removed.is_empty() {
             return;
         }
-        let tree = self.state.read(cx);
         let branches: Vec<_> = self
-            .expanded
-            .iter()
-            .filter_map(|span| tree.entry(span.start))
-            .map(|entry| entry.item())
+            .expanded_folders(cx)
             .filter(|item| platform::path_key(&self.paths[&item.id]) == key)
             .filter(|item| {
                 self.scans.contains_key(&item.id)
@@ -227,14 +262,10 @@ impl FolderTree {
             self.checks.invalidate(key);
         }
         self.queue_tree(cx);
-        let tree = self.state.read(cx);
         let branches: Vec<_> = self
-            .expanded
-            .iter()
-            .filter_map(|span| tree.entry(span.start))
-            .map(|entry| &entry.item().id)
-            .filter(|id| changed.contains(&platform::path_key(&self.paths[*id])))
-            .cloned()
+            .expanded_folders(cx)
+            .filter(|item| changed.contains(&platform::path_key(&self.paths[&item.id])))
+            .map(|item| item.id.clone())
             .collect();
         for id in branches {
             self.scan_children(id, host, cx);
@@ -255,30 +286,33 @@ impl FolderTree {
             expanded: Vec::new(),
             restoring: Default::default(),
             hints: Default::default(),
-            shortcuts: ShortcutState::default(),
+            shortcuts: saved.into_state(|folder| {
+                platform::decode(folder)
+                    .map(|p| platform::path_key(Path::new(&p)))
+                    .unwrap_or_default()
+            }),
+            locations: Default::default(),
+            group_edit: None,
+            number_parent: 0,
+            hide_location_hints: false,
             checks: Default::default(),
             scans: HashMap::new(),
             next_id: 0,
             ui_scale: 1.,
             hide_paths: false,
         };
-        tree.shortcuts.entries = saved
-            .folders
-            .into_iter()
-            .map(|folder| Shortcut {
-                key: platform::decode(&folder)
-                    .map(|p| platform::path_key(Path::new(&p)))
-                    .unwrap_or_default(),
-                folder: Some(folder),
-            })
-            .collect();
         tree.replace_places(places, cx);
         tree
     }
 
     pub fn replace_places(&mut self, places: &Places, cx: &mut Context<Explorer>) {
         let mut state = std::mem::take(&mut self.shortcuts);
-        state.fixed_keys = places.fixed_keys();
+        let fixed = places.fixed_keys();
+        if state.fixed_keys != fixed {
+            self.clear_marks();
+            self.number_parent = 0;
+            state.fixed_keys = fixed;
+        }
         self.show_roots(places, state, cx);
     }
 
@@ -286,17 +320,12 @@ impl FolderTree {
         self.shortcuts.can_pin(&platform::path_key(path))
     }
 
-    // Both hints and navigation use displayed roots, never flattened tree rows
-    // or saved entries suppressed by a fixed location.
-    pub(crate) fn numbered_locations(&self) -> impl Iterator<Item = &SharedString> {
-        self.roots[self.shortcut_roots.clone()]
-            .iter()
-            .take(9)
-            .map(|root| &root.id)
+    pub(crate) fn numbered_locations(&self) -> impl Iterator<Item = &Shortcut> {
+        self.shortcuts.children(self.number_parent).take(9)
     }
 
     pub fn shortcut_count(&self) -> usize {
-        self.shortcut_roots.len()
+        self.shortcuts.children(0).count()
     }
 
     pub fn trash_row(&self) -> usize {
@@ -311,6 +340,7 @@ impl FolderTree {
                 .is_some_and(|row| row.contains(&at))
     }
 
+    #[cfg(any(feature = "onboarding", test))]
     pub fn pinned(&self, path: &Path) -> bool {
         self.shortcuts.pinned(&platform::path_key(path))
     }
@@ -338,77 +368,18 @@ impl FolderTree {
         let state = result.state.expect("every edit returns its state");
         if matches!(
             outcome,
-            ShortcutOutcome::Added | ShortcutOutcome::Moved | ShortcutOutcome::Removed
+            ShortcutOutcome::Added
+                | ShortcutOutcome::Moved
+                | ShortcutOutcome::Removed
+                | ShortcutOutcome::Updated
         ) {
+            self.clear_marks();
+            self.number_parent = 0;
             self.show_roots(places, state, cx);
         } else {
             self.shortcuts = state;
         }
         outcome
-    }
-
-    // Keep selection, expansion, descendants and in-flight scans with each root.
-    fn show_roots(&mut self, places: &Places, state: ShortcutState, cx: &mut Context<Explorer>) {
-        let mut roots: HashMap<_, _> = self
-            .roots
-            .drain(..)
-            .filter_map(|item| Some((platform::path_key(self.paths.get(&item.id)?), item)))
-            .collect();
-        let fixed = places
-            .iter()
-            .zip(&state.fixed_keys)
-            .map(|((path, name), key)| (key, path.to_owned(), name));
-        let shortcuts = state.visible().filter_map(|entry| {
-            let path = platform::decode(entry.folder.as_ref()?)?;
-            Some((&entry.key, PathBuf::from(path), None))
-        });
-        for (key, path, name) in fixed {
-            let item = self.folder(path, name, roots.remove(key));
-            self.roots.push(item);
-        }
-        let start = self.roots.len();
-        for (key, path, name) in shortcuts {
-            let item = self.folder(path, name, roots.remove(key));
-            self.roots.push(item);
-        }
-        self.shortcut_roots = start..self.roots.len();
-        self.roots
-            .push(TreeItem::new(TRASH, text::TRASH_TITLE.id()));
-        self.hints.dirty = true;
-        self.discard(roots.into_values().collect());
-        self.shortcuts = state;
-        self.publish(cx);
-    }
-
-    // Root gaps include the entire expanded branch. A nested row never
-    // becomes a drop target for a physical move.
-    pub fn aim(&self, drag: &mut ShortcutDrag, at: Point<Pixels>) -> Option<Insertion> {
-        let count = self.shortcut_count() as u64;
-        let _ = drag.aim(count, None);
-        let viewport = self.layout.scroll.bounds();
-        if !viewport.contains(&at) {
-            return None;
-        }
-        let offset = self.layout.scroll.offset().y;
-        let gap = self
-            .layout
-            .gap_at(at.y - viewport.top() - offset)?
-            .clamp(self.shortcut_roots.start, self.shortcut_roots.end);
-        let (row, edge) = self.layout.root_gap(gap)?;
-        let candidate = (gap - self.shortcut_roots.start) as u64;
-        let preview = drag.aim(count, Some(candidate));
-        if !preview.changes_order() {
-            return None;
-        }
-        let top = (edge + offset).clamp(px(0.), viewport.size.height);
-        // A gap before a row fits in its upper half, so pointing at the
-        // opening never moves the target to the other side of that row.
-        let height = ROW_HEIGHT * 0.5 - ROW_GAP;
-        Some(Insertion {
-            row,
-            top,
-            height: (height * self.ui_scale).min(viewport.size.height - top),
-        })
     }
 
     // Identity belongs to this occurrence in the tree. A pinned folder may
@@ -457,6 +428,7 @@ impl FolderTree {
                 sizes[row].height = Caption::tree_height(path, self.hide_paths) * self.ui_scale;
             }
         }
+        self.index_locations(&root_rows, &mut sizes);
         self.layout.replace(sizes, root_rows);
     }
 
@@ -483,14 +455,15 @@ impl FolderTree {
         self.layout.sticky_rows(&self.expanded)
     }
 
-    pub fn select(&self, index: usize, cx: &mut Context<Explorer>) {
+    pub fn select(&mut self, index: usize, cx: &mut Context<Explorer>) {
+        self.clear_marks();
         self.state
             .update(cx, |tree, cx| tree.set_selected_index(Some(index), cx));
         self.layout.reveal(index, &self.expanded, false);
         cx.notify();
     }
 
-    pub fn step(&self, forward: bool, cx: &mut Context<Explorer>) {
+    pub fn step(&mut self, forward: bool, cx: &mut Context<Explorer>) {
         let count = self.layout.sizes.len();
         let tree = self.state.read(cx);
         let mut index =
@@ -510,6 +483,9 @@ impl FolderTree {
     }
 
     pub fn toggle(&mut self, id: &SharedString, host: &Host, cx: &mut Context<Explorer>) {
+        if !self.paths.contains_key(id) {
+            return;
+        }
         let tree = self.state.read(cx);
         let Some(index) = tree.index_of(id) else {
             return;
@@ -532,13 +508,13 @@ impl FolderTree {
     }
 
     fn collapse(&mut self, id: &SharedString, cx: &mut Context<Explorer>) {
-        let Some(item) = find(&mut self.roots, id) else {
+        let Some(item) = self.find_branch(id) else {
             return;
         };
-        self.scans.remove(id);
-        self.restoring.remove(id);
         let removed = std::mem::take(&mut item.children);
         item.clone().expanded(false);
+        self.scans.remove(id);
+        self.restoring.remove(id);
         self.discard(removed);
         self.publish(cx);
     }
@@ -556,7 +532,7 @@ impl FolderTree {
     }
 
     fn expand(&mut self, id: SharedString, host: &Host, cx: &mut Context<Explorer>) {
-        let Some(item) = find(&mut self.roots, &id) else {
+        let Some(item) = self.find_branch(&id) else {
             return;
         };
         item.clone().expanded(true);
@@ -600,7 +576,7 @@ impl FolderTree {
         if self.scans.remove(id).is_none() {
             return;
         }
-        let Some(item) = find(&mut self.roots, id) else {
+        let Some(item) = self.find_branch(id) else {
             return;
         };
         // Keep surviving siblings and their expanded subtrees by original
@@ -643,7 +619,7 @@ impl FolderTree {
             Err(_) => vec![status(id, text::TREE_READ_ERROR)],
         };
         self.discard(previous.into_values().collect());
-        if let Some(item) = find(&mut self.roots, id) {
+        if let Some(item) = self.find_branch(id) {
             item.children = children;
             if item.children.is_empty() {
                 *item = item.clone().expanded(false).folder(false);
@@ -651,6 +627,10 @@ impl FolderTree {
             self.publish(cx);
             self.resume_children(id, host, cx);
         }
+    }
+
+    fn find_branch(&mut self, id: &SharedString) -> Option<&mut TreeItem> {
+        find(&mut self.roots, id).or_else(|| find(&mut self.locations.covered, id))
     }
 }
 

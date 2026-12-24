@@ -181,6 +181,8 @@ impl Explorer {
     ) {
         self.add_menu = Default::default();
         self.recent.cancel_clear();
+        self.tree.number_parent = 0;
+        self.tree.hide_location_hints = false;
         self.type_ahead = Default::default();
         self.menu_session = None;
         self.gesture.cancel();
@@ -303,6 +305,8 @@ impl Explorer {
     ) {
         self.add_menu = Default::default();
         self.rename.cancel();
+        self.tree.number_parent = 0;
+        self.tree.clear_marks();
         self.page = None;
         self.return_focus = None;
         self.settings_controls(None, window, cx);
@@ -318,6 +322,34 @@ impl Explorer {
     }
 
     pub fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(edit) = &self.tree.group_edit {
+            if event.keystroke.key == "escape" && !edit.input.read(cx).is_composing() {
+                self.finish_group_name(false, true, window, cx);
+                cx.stop_propagation();
+            }
+            return;
+        }
+        if event.keystroke.key == "escape"
+            && self.menu_session.is_none()
+            && !cx.has_active_drag()
+            && (self.tree.number_parent != 0 || self.location_numbers_visible(window))
+        {
+            self.tree.number_parent = 0;
+            self.tree.hide_location_hints = true;
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+        if event.keystroke.key == "escape"
+            && self.menu_session.is_none()
+            && !cx.has_active_drag()
+            && self.tree.state.read(cx).focus_handle(cx).is_focused(window)
+            && self.tree.clear_marks()
+        {
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
         if self.page == Some(InternalPage::Shortcuts) && self.keyboard_editor_key(event, window, cx)
         {
             return;

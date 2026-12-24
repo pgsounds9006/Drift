@@ -53,6 +53,7 @@ impl Workspace {
                     ShortcutEdit {
                         target: Some(folder.clone()),
                         operation: Some(Operation::Ensure(Empty {})),
+                        ..Default::default()
                     },
                     &live.host.places,
                     cx,

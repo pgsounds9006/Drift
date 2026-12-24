@@ -124,13 +124,24 @@ impl Explorer {
             Key::NewTab => self.new_tab(window, cx),
             Key::CloseTab => self.dispatch(Action::CloseTab(self.tabs.active_id()), window, cx),
             Key::OpenCustomLocation => {
-                let Some(path) = position
+                self.tree.hide_location_hints = false;
+                let Some(item) = position
                     .and_then(|i| self.tree.numbered_locations().nth(i as usize))
-                    .and_then(|id| self.tree.paths.get(id))
+                    .cloned()
                 else {
                     return false;
                 };
-                self.dispatch(Action::Navigate(location(path)), window, cx)
+                if let Some(group) = item.group {
+                    self.tree.clear_marks();
+                    if group.collapsed {
+                        self.update_group(item.id, |g| g.collapsed = false, cx);
+                    }
+                    self.tree.number_parent = item.id;
+                    self.tree.reveal_shortcut(item.id, cx);
+                } else if let Some(folder) = item.folder {
+                    self.tree.number_parent = 0;
+                    self.dispatch(Action::Navigate(folder.into()), window, cx);
+                }
             }
             Key::ActivateTab => {
                 let Some(tab) = position.and_then(|i| self.tabs.ordered().get(i as usize)) else {

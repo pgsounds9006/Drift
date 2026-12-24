@@ -4,10 +4,25 @@ package drift.v1;
 import "drift/v1/path.proto";
 import "drift/v1/empty.proto";
 
-// A single ordered list shared by all tabs. System roots, expansion state
-// and the active selection belong to the host and are not saved here.
+// Keep the original path stream readable by older clients. Layout is preorder:
+// each non-group consumes the next folder. Without layout, the folders are
+// root children with occurrence IDs 1..N, in order.
 message Shortcuts {
   repeated PathValue folders = 1;
+  repeated ShortcutNode layout = 2;
+}
+
+message ShortcutNode {
+  uint64 id = 1;
+  uint64 parent = 2; // 0 is the user locations root.
+  LocationGroup group = 3;
+}
+
+message LocationGroup {
+  string name = 1;
+  bool section = 2; // Root only. Expanded sections have no heading row.
+  uint32 color = 3; // Section palette index. Groups don't display a color.
+  bool collapsed = 4;
 }
 
 // The host derives opaque equality keys using its own path rules, without IO.
@@ -16,11 +31,15 @@ message Shortcuts {
 message Shortcut {
   PathValue folder = 1;
   bytes key = 2;
+  uint64 id = 3; // 0 for a new path, nonzero for one registered occurrence.
+  uint64 parent = 4;
+  LocationGroup group = 5;
 }
 
 message ShortcutState {
   repeated Shortcut entries = 1;
   repeated bytes fixed_keys = 2; // System roots cannot be pinned.
+  uint64 last_id = 3;
 }
 
 // A drag captures the original folder at pickup. An absent gap means that
@@ -28,20 +47,29 @@ message ShortcutState {
 message ShortcutDrag {
   Shortcut source = 1;
   optional uint64 gap = 2;
-  // For previews only. Recheck the key against the actual list on commit.
+  // For previews only. Recheck the occurrence against the list on commit.
   optional uint64 source_index = 3;
+  uint64 parent = 4;
 }
 
-// One visible entry per available, non-fixed key, in first occurrence order.
-// put inserts or moves at a gap in that list BEFORE the edit (0..count).
-// remove forgets all occurrences of the target key.
+message CreateLocationGroup {
+  LocationGroup group = 1;
+  repeated uint64 members = 2; // Siblings. Empty creates a persistent empty group.
+}
+
+// Gaps are between available direct children of parent BEFORE the edit.
+// A path alone always adds. Moving/removing requires the exact occurrence.
 message ShortcutEdit {
   Shortcut target = 1;
   oneof operation {
     uint64 put = 2;
     Empty remove = 3;
     Empty ensure = 4; // append only if missing, preserving all existing positions
+    CreateLocationGroup create = 6;
+    LocationGroup update = 7;
+    Empty ungroup = 8;
   }
+  uint64 parent = 5;
 }
 
 enum ShortcutOutcome {
@@ -52,9 +80,10 @@ enum ShortcutOutcome {
   SHORTCUT_OUTCOME_UNCHANGED = 4;
   SHORTCUT_OUTCOME_INVALID_EDIT = 5;
   SHORTCUT_OUTCOME_FIXED = 6;
+  SHORTCUT_OUTCOME_UPDATED = 7;
 }
 
-// Only added, moved and removed require the host to save a new snapshot.
+// Added, moved, removed and updated require a new snapshot.
 message ShortcutTransition {
   ShortcutState state = 1;
   ShortcutOutcome outcome = 2;

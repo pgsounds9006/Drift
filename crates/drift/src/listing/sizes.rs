@@ -214,7 +214,7 @@ impl super::Listing {
         }
     }
 
-    // Keep the comparator stable until the next explicit sort or scan.
+    // Each sort and its incoming directory batches use one immutable size snapshot.
     pub(crate) fn capture_sizes(&mut self, sizes: &FolderSizes) {
         self.size_order = if self.sort.column == Column::Size {
             sizes.for_parent(&self.folder_key)
