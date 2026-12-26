@@ -76,13 +76,24 @@ impl MenuPage {
             return false;
         }
         let mut tokens = HashSet::with_capacity(self.items.len());
+        let mut slots = HashSet::new();
         self.items.iter().all(|item| {
-            (!item.provisional || self.is_pending())
-                && item.choice.is_some_and(|choice| {
-                    choice.request_id == request_id
-                        && choice.token != 0
-                        && tokens.insert(choice.token)
-                })
+            let Some(choice) = item.choice else {
+                return false;
+            };
+            if choice.request_id != request_id
+                || choice.token == 0
+                || !tokens.insert(choice.token)
+                || (item.provisional && !self.is_pending())
+            {
+                return false;
+            }
+            match item.preview_slot {
+                0 => true,
+                slot if item.submenu || !slots.insert(slot) => false,
+                slot if item.provisional => !item.enabled && choice.token == slot,
+                slot => item.enabled && choice.token != slot,
+            }
         })
     }
 }

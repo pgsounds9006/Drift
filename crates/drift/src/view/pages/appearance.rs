@@ -229,25 +229,27 @@ impl Explorer {
     ) -> P {
         let selected = self.settings.design_section;
         let section = design::SECTIONS[selected].0;
-        let sections = horizontal().w_full().flex_wrap().gap(TIGHT_GAP).children(
-            design::SECTIONS
-                .iter()
-                .enumerate()
-                .map(|(index, &(name, _))| {
-                    Button::new(name.id())
-                        .small()
-                        .ghost()
-                        .selected(index == selected)
-                        .label(self.locale.text(name))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            if this.settings.design_section != index {
-                                this.settings.design_section = index;
-                                this.mount_design(window, cx);
-                                cx.notify();
-                            }
-                        }))
-                }),
-        );
+        let sections = horizontal()
+            .w_full()
+            .flex_wrap()
+            .gap(TIGHT_GAP)
+            .mt(INSET)
+            .children(
+                design::SECTIONS
+                    .iter()
+                    .enumerate()
+                    .map(|(index, &(name, _))| {
+                        tab_button(name.id(), self.locale.text(name), index == selected).on_click(
+                            cx.listener(move |this, _, window, cx| {
+                                if this.settings.design_section != index {
+                                    this.settings.design_section = index;
+                                    this.mount_design(window, cx);
+                                    cx.notify();
+                                }
+                            }),
+                        )
+                    }),
+            );
         let content = content.child(sections).when(
             section == text::SETTINGS_ROWS || section == text::SETTINGS_DRIVES,
             |content| content.child(self.design_sample(section, p)),

@@ -38,6 +38,7 @@ assets::icon_assets!(
         Trash,
         RotateCcwClock,
         List,
+        MouseRight,
         Database,
         ListX,
         Undo2,

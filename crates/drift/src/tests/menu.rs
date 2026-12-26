@@ -1,5 +1,583 @@
 use super::*;
 
+fn menu_click(app: &Fixture, cx: &mut TestAppContext, label: &str) {
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        let origin = w.find("popup-menu").bounds().origin;
+        let at = w.find_by_label(label).bounds().center();
+        w.click_at("popup-menu", at - origin, cx);
+        w.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+fn settings_discover_hide_and_restore_commands_without_affecting_shortcuts(
+    cx: &mut TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = || crate::shortcuts::Store::new(dir.path().join("shortcuts.pb"));
+    let app = open_with_store(cx, &[LOCAL], Some(store()));
+    scan(&app, vec![entry(1, "example.txt")]);
+    cx.run_until_parked();
+    let locale = cx.update(|cx| app.view.read(cx).locale);
+    let show = |cx: &mut TestAppContext| {
+        cx.update_window(app.window.into(), |_, w, cx| {
+            w.render_frame(cx);
+            w.right_click(("entry-name", 1_u64), cx);
+        })
+        .unwrap();
+        let (request, tx) = app.menus.try_recv().unwrap();
+        let mut extra = page(request.request_id, "External editor", true);
+        extra.items[0].visibility_key = "test:editor".into();
+        extra.items[0].settings_label = "External editor".into();
+        extra.items[0].icon = Some(drift_core::v1::menu_item::Icon::Deferred(Default::default()));
+        tx.try_send(extra).unwrap();
+        cx.run_until_parked();
+    };
+    let settings = |cx: &mut TestAppContext| {
+        cx.update_window(app.window.into(), |_, w, cx| {
+            w.render_frame(cx);
+            w.click("settings", cx);
+            w.render_frame(cx);
+            w.click("drift://settings/context-menu", cx);
+            w.render_frame(cx);
+            assert_eq!(
+                w.find("drift://settings/context-menu").selected(),
+                Some(true)
+            );
+        })
+        .unwrap();
+        cx.run_until_parked();
+    };
+    settings(cx);
+    cx.update_window(app.window.into(), |_, w, cx| {
+        assert!(app.menus.is_empty());
+        assert_eq!(w.find("menu-tab-builtins").selected(), Some(true));
+        assert_eq!(w.find("menu-tab-extensions").selected(), Some(false));
+        assert!(w.try_find_by_label("External editor").is_none());
+        assert_eq!(
+            w.find_by_label(locale.text(text::MENU_OPEN_WITH)).checked(),
+            Some(true)
+        );
+        w.press("escape", cx);
+    })
+    .unwrap();
+    show(cx);
+    keys(&app, cx, &["escape"]);
+    settings(cx);
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.click("menu-command:file-copy", cx);
+        w.render_frame(cx);
+        w.click("menu-search", cx);
+        w.input("EXTERNALx", cx);
+        w.press("backspace", cx);
+        w.render_frame(cx);
+        assert_eq!(
+            app.view.read(cx).page,
+            Some(drift_core::InternalPage::ContextMenu)
+        );
+        assert!(w.try_find("menu-command:file-copy").is_none());
+        w.press("escape", cx);
+        w.render_frame(cx);
+        assert_eq!(
+            app.view.read(cx).page,
+            Some(drift_core::InternalPage::ContextMenu)
+        );
+        w.click("menu-tab-extensions", cx);
+        w.render_frame(cx);
+        assert_eq!(w.find("menu-tab-builtins").selected(), Some(false));
+        assert_eq!(w.find("menu-tab-extensions").selected(), Some(true));
+        assert!(w.try_find("menu-command:file-copy").is_none());
+        let editor = w.find("menu-command:test:editor");
+        let bitmap = w.find("menu-bitmap");
+        assert!(editor.bounds().contains(&bitmap.bounds().center()));
+        w.click("menu-command:test:editor", cx);
+        app.view.update(cx, |view, _| view.settings.flush_config());
+    })
+    .unwrap();
+    cx.run_until_parked();
+    for theme in [
+        gpui_kit::WindowAppearance::Light,
+        gpui_kit::WindowAppearance::Dark,
+    ] {
+        cx.update_window(app.window.into(), |_, w, cx| {
+            crate::theme::apply(theme, None, cx);
+            w.render_frame(cx);
+            assert_eq!(w.find_by_label("External editor").checked(), Some(false));
+            for _ in 0..40 {
+                if w.find_by_label("External editor").focused() == Some(true) {
+                    break;
+                }
+                w.press("tab", cx);
+            }
+            w.press("space", cx);
+            assert_eq!(w.find_by_label("External editor").checked(), Some(true));
+            w.press("space", cx);
+            assert_eq!(w.find_by_label("External editor").checked(), Some(false));
+            app.view.update(cx, |view, _| view.settings.flush_config());
+        })
+        .unwrap();
+    }
+    assert!(app.invoked.is_empty() && app.commands.is_empty());
+    let saved = crate::settings::Settings::load(Some(&store()));
+    assert_eq!(
+        saved.values.hidden_menu_commands,
+        ["file-copy", "test:editor"]
+    );
+    let saved_extensions = saved.context_menu.extensions(locale);
+    assert_eq!(
+        saved_extensions
+            .iter()
+            .map(|extension| (extension.key, extension.label.as_str()))
+            .collect::<Vec<_>>(),
+        [("test:editor", "External editor")]
+    );
+    assert!(
+        saved
+            .context_menu
+            .extension_icon(&saved_extensions[0])
+            .image()
+            .is_some()
+    );
+    keys(&app, cx, &["escape", "ctrl-c"]);
+    assert_eq!(
+        app.commands.try_recv().unwrap().operation(),
+        Operation::Copy
+    );
+    show(cx);
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        assert!(w.try_find_by_label("External editor").is_none());
+        assert!(w.try_find_by_label(locale.text(text::FILE_COPY)).is_none());
+    })
+    .unwrap();
+    keys(&app, cx, &["escape"]);
+    settings(cx);
+    cx.update_window(app.window.into(), |_, w, cx| {
+        assert_eq!(w.find_by_label("External editor").checked(), Some(false));
+        w.click("reset-context-menu", cx);
+        app.view.update(cx, |view, _| view.settings.flush_config());
+        w.render_frame(cx);
+        assert_eq!(w.find_by_label("External editor").checked(), Some(true));
+        w.press("escape", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(
+        crate::settings::Settings::load(Some(&store()))
+            .values
+            .hidden_menu_commands
+            .is_empty()
+    );
+    show(cx);
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        w.find_by_label("External editor");
+        w.find_by_label(locale.text(text::FILE_COPY));
+        for label in ["더 보기", "메뉴 편집", "Show more", "Edit menu"] {
+            assert!(w.try_find_by_label(label).is_none());
+        }
+    })
+    .unwrap();
+    assert!(app.invoked.is_empty());
+    menu_click(&app, cx, "External editor");
+    assert_eq!(app.invoked.len(), 1);
+}
+
+#[gpui_kit::test]
+fn context_menu_settings_fit_a_narrow_window_at_every_scale(cx: &mut TestAppContext) {
+    let app = open(cx, &[LOCAL]);
+    cx.simulate_window_resize(app.window.into(), size(px(540.), px(560.)));
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        w.click("settings", cx);
+        const PAGE: &str = "drift://settings/context-menu";
+        w.click(PAGE, cx);
+        for lang in ["ko-KR", "en-US"] {
+            app.view
+                .update(cx, |view, cx| view.change_language(lang, w, cx));
+            for scale in crate::settings::SCALES {
+                app.view.update(cx, |view, cx| {
+                    view.settings.values.ui_scale = Some(scale);
+                    cx.notify();
+                });
+                w.render_frame(cx);
+                let left = w.find(PAGE).bounds().right();
+                let right = w.viewport_size().width;
+                let search = w.find("menu-search").bounds();
+                let reset = w.find("reset-context-menu").bounds();
+                assert!(
+                    search.right() <= reset.left() || search.bottom() <= reset.top(),
+                    "{lang} {scale}%: {search:?} overlaps {reset:?}"
+                );
+                let tabs = [
+                    w.find("menu-tab-builtins").bounds(),
+                    w.find("menu-tab-extensions").bounds(),
+                ];
+                assert_eq!(w.find("menu-tab-builtins").selected(), Some(true));
+                assert_eq!(w.find("menu-tab-extensions").selected(), Some(false));
+                assert!(tabs[0].right() <= tabs[1].left() || tabs[0].bottom() <= tabs[1].top());
+                for (id, bounds) in [
+                    ("menu-tab-builtins", tabs[0]),
+                    ("menu-tab-extensions", tabs[1]),
+                ] {
+                    let painted = bounds.scale(w.scale_factor());
+                    assert!(
+                        w.painted_quads().iter().any(|quad| {
+                            quad.bounds == painted
+                                && quad.border_widths.top.0 > 0.
+                                && quad.border_widths.left.0 > 0.
+                                && quad.border_widths.right.0 > 0.
+                                && quad.border_widths.bottom.0 > 0.
+                        }),
+                        "{lang} {scale}%: {id} has no border"
+                    );
+                }
+                let locale = app.view.read(cx).locale;
+                let zoom = scale as f32 / 100.;
+                let row_height = crate::theme::tokens::ROW_HEIGHT * zoom;
+                let rows: Vec<_> = crate::menu::builtins()
+                    .map(|message| {
+                        let label = locale.text(message);
+                        let checkbox = w.find_by_label(label);
+                        assert_eq!(checkbox.checked(), Some(true), "{}", message.id());
+                        let icon = w
+                            .find(format!("menu-icon:{}:{label}", message.id()))
+                            .bounds();
+                        assert!(icon.size.width > px(0.) && icon.size.height > px(0.));
+                        let bounds = checkbox.bounds();
+                        assert!(bounds.contains(&icon.center()));
+                        if (bounds.size.height - row_height).abs() <= px(0.5) {
+                            assert!(
+                                (icon.center().y - bounds.center().y).abs() <= px(1.),
+                                "{lang} {scale}% {}: icon {icon:?} is not centered in {bounds:?}",
+                                message.id()
+                            );
+                        }
+                        (bounds, icon)
+                    })
+                    .collect();
+                let icon_size = rows[0].1.size;
+                assert!(rows.iter().all(|(_, icon)| icon.size == icon_size));
+                for bounds in [search, reset, tabs[0], tabs[1]].into_iter().chain(
+                    rows.into_iter()
+                        .flat_map(|(checkbox, icon)| [checkbox, icon]),
+                ) {
+                    assert!(
+                        bounds.left() >= left
+                            && bounds.right() <= right
+                            && bounds.size.width > px(0.),
+                        "{lang} {scale}%: {bounds:?} outside {left:?}..{right:?}"
+                    );
+                }
+            }
+        }
+        assert!(app.menus.is_empty());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn discovery_keeps_only_confirmed_templates_and_merges_window_updates(cx: &mut TestAppContext) {
+    use crate::localization::Locale;
+    use drift_core::v1::{MenuBitmap, MenuCatalog};
+    use prost::Message;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = || {
+        Some(crate::shortcuts::Store::new(
+            dir.path().join("shortcuts.pb"),
+        ))
+    };
+    let first = open_with_store(cx, &[LOCAL], store());
+    let second = open_with_store(cx, &[LOCAL], store());
+    let archive = "classic-command:{filename}.zip 만들기";
+    let collect = |app: &Fixture, name: &str, key: &str, label: &str, cx: &mut TestAppContext| {
+        scan(app, vec![entry(1, name)]);
+        cx.run_until_parked();
+        cx.update_window(app.window.into(), |_, w, cx| {
+            w.render_frame(cx);
+            w.right_click(("entry-name", 1_u64), cx);
+        })
+        .unwrap();
+        let (query, send) = app.menus.try_recv().unwrap();
+        let command = |token, title: &str, key: &str, template: &str, provisional| MenuItem {
+            choice: Some(MenuChoice {
+                request_id: query.request_id,
+                token,
+            }),
+            label: title.into(),
+            settings_label: template.into(),
+            visibility_key: key.into(),
+            enabled: true,
+            provisional,
+            ..Default::default()
+        };
+        let mut first = command(1, &format!("Open {name}"), key, label, false);
+        first.icon = Some(drift_core::v1::menu_item::Icon::Bitmap(MenuBitmap {
+            width: 1,
+            height: 1,
+            rgba: vec![7, 8, 9, 255],
+        }));
+        let items = vec![
+            first,
+            command(2, "Unconfirmed", "test:preview", "Unconfirmed", true),
+            command(3, &format!("{LOCAL}\\{name}"), "test:path", "", false),
+            command(4, "Indistinguishable", "", "Indistinguishable", false),
+            command(5, "Indistinguishable", "", "Indistinguishable", false),
+        ];
+        send.try_send(MenuPage::progress(query.request_id, items))
+            .unwrap();
+        cx.run_until_parked();
+        // Dismissing before the final reply must not discard real commands.
+        keys(app, cx, &["escape"]);
+        assert!(send.is_closed());
+    };
+    collect(
+        &first,
+        "confidential.txt",
+        archive,
+        "{filename}.zip 만들기",
+        cx,
+    );
+    collect(
+        &second,
+        "private.txt",
+        "test:extract",
+        "Extract to {folder}",
+        cx,
+    );
+    cx.update_window(first.window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        w.press("ctrl-l", cx);
+        w.input("drift://settings/context-menu", cx);
+        w.press("enter", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(first.window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        let view = first.view.read(cx);
+        let catalog = &view.settings.context_menu;
+        let ko: Vec<_> = catalog
+            .extensions(Locale::from_preference("ko"))
+            .into_iter()
+            .map(|extension| (extension.key, extension.label))
+            .collect();
+        let en: Vec<_> = catalog
+            .extensions(Locale::english())
+            .into_iter()
+            .map(|extension| (extension.key, extension.label))
+            .collect();
+        assert_eq!(ko.len(), 3);
+        assert!(ko.contains(&(archive, "{파일명}.zip 만들기".into())));
+        assert!(ko.contains(&("test:extract", "Extract to {폴더명}".into())));
+        assert!(en.contains(&(archive, "{filename}.zip 만들기".into())));
+        assert!(en.contains(&("test:extract", "Extract to {folder name}".into())));
+        w.click("menu-tab-extensions", cx);
+        w.render_frame(cx);
+        assert_eq!(w.find_all("menu-bitmap").len(), 2);
+        assert_eq!(w.find_by_label("Indistinguishable").disabled(), Some(true));
+        assert!(first.menus.is_empty() && second.menus.is_empty());
+        assert!(first.invoked.is_empty() && second.invoked.is_empty());
+    })
+    .unwrap();
+    let bytes = std::fs::read(dir.path().join("menu-commands.pb")).unwrap();
+    let catalog = MenuCatalog::decode(bytes.as_slice()).unwrap();
+    assert_eq!(catalog.entries.len(), 3);
+    assert_eq!(
+        catalog
+            .entries
+            .iter()
+            .filter(|entry| {
+                entry
+                    .icon
+                    .as_ref()
+                    .is_some_and(|icon| icon.valid() && icon.rgba == [7, 8, 9, 255])
+            })
+            .count(),
+        2
+    );
+    for text in [
+        LOCAL,
+        "private",
+        "confidential",
+        "Unconfirmed",
+        "test:preview",
+        "test:path",
+    ] {
+        assert!(!String::from_utf8_lossy(&bytes).contains(text));
+    }
+    let config = std::fs::read_to_string(dir.path().join("config.toml")).unwrap_or_default();
+    assert!(!config.contains("context_menu"));
+}
+
+#[gpui_kit::test]
+fn cached_rows_keep_position_and_choice_across_delayed_replacement(cx: &mut TestAppContext) {
+    let app = open(cx, &[LOCAL]);
+    scan(&app, vec![entry(1, "sample.txt")]);
+    let (send, replies) = async_channel::unbounded();
+    let (invoke, invoked) = async_channel::unbounded();
+    cx.update(|cx| {
+        app.view.update(cx, |view, _| {
+            view.host.menu = Box::new(move |request, _| {
+                let id = request.request_id;
+                let (tx, additional) = async_channel::bounded(1);
+                send.try_send((id, tx)).unwrap();
+                let mut rows = page(id, "Cached tools", true).items;
+                rows[0].provisional = true;
+                rows[0].visibility_key = "test:preview".into();
+                rows[0].settings_label = "Cached tools".into();
+                Ok(MenuContent {
+                    immediate: MenuPage::finished(id, vec![], None),
+                    actions: std::sync::Arc::new(TestActions(invoke.clone())),
+                    sections: vec![Section {
+                        preview: MenuPage::progress(id, rows),
+                        additional,
+                    }],
+                })
+            });
+        })
+    });
+    cx.run_until_parked();
+    for early in [true, false] {
+        let before = cx
+            .update_window(app.window.into(), |_, w, cx| {
+                w.render_frame(cx);
+                w.right_click(("entry-name", 1_u64), cx);
+                w.render_frame(cx);
+                (
+                    w.find("popup-menu").bounds(),
+                    w.find_by_label("Cached tools").bounds(),
+                )
+            })
+            .unwrap();
+        let (id, tx) = replies.try_recv().unwrap();
+        if !early {
+            let mut replacement = page(id, "Changed command", true);
+            replacement.items[0].choice.as_mut().unwrap().token = 42;
+            replacement.items[0].visibility_key = "test:actual".into();
+            replacement.items[0].settings_label = "Changed command".into();
+            tx.try_send(replacement).unwrap();
+            cx.run_until_parked();
+            cx.update_window(app.window.into(), |_, w, cx| {
+                w.render_frame(cx);
+                assert_eq!(w.find("popup-menu").bounds(), before.0);
+                assert_eq!(w.find_by_label("Cached tools").bounds(), before.1);
+                assert!(w.try_find_by_label("Changed command").is_none());
+            })
+            .unwrap();
+        }
+        menu_click(&app, cx, "Cached tools");
+        assert_eq!(
+            invoked.try_recv().unwrap(),
+            MenuChoice {
+                request_id: id,
+                token: 1
+            }
+        );
+        assert!(invoked.is_empty() && tx.is_closed());
+        cx.update(|cx| {
+            let view = app.view.read(cx);
+            let known: Vec<_> = view
+                .settings
+                .context_menu
+                .extensions(view.locale)
+                .into_iter()
+                .map(|extension| (extension.key, extension.label))
+                .collect();
+            if early {
+                assert!(known.is_empty());
+            } else {
+                assert_eq!(known, [("test:actual", "Changed command".to_owned())]);
+            }
+        });
+    }
+}
+
+#[gpui_kit::test]
+fn a_preview_without_a_native_id_waits_for_a_new_live_button_in_place(cx: &mut TestAppContext) {
+    let app = open(cx, &[LOCAL]);
+    scan(&app, vec![entry(1, "sample.txt")]);
+    let (send, replies) = async_channel::unbounded();
+    let (invoke, invoked) = async_channel::unbounded();
+    cx.update(|cx| {
+        app.view.update(cx, |view, _| {
+            view.host.menu = Box::new(move |request, _| {
+                let id = request.request_id;
+                let (tx, additional) = async_channel::bounded(1);
+                send.try_send((id, tx)).unwrap();
+                let mut rows = page(id, "Native command", false).items;
+                rows[0].provisional = true;
+                rows[0].preview_slot = 1;
+                Ok(MenuContent {
+                    immediate: MenuPage::finished(id, vec![], None),
+                    actions: std::sync::Arc::new(TestActions(invoke.clone())),
+                    sections: vec![Section {
+                        preview: MenuPage::progress(id, rows),
+                        additional,
+                    }],
+                })
+            });
+        })
+    });
+    cx.run_until_parked();
+    for keyboard in [false, true] {
+        let before = cx
+            .update_window(app.window.into(), |_, w, cx| {
+                w.render_frame(cx);
+                w.right_click(("entry-name", 1_u64), cx);
+                w.render_frame(cx);
+                let button = w.find_by_label("Native command");
+                assert_eq!(button.disabled(), Some(true));
+                (w.find("popup-menu").bounds(), button.bounds())
+            })
+            .unwrap();
+        menu_click(&app, cx, "Native command");
+        assert!(invoked.is_empty());
+        let (id, tx) = replies.try_recv().unwrap();
+        let mut result = page(id, "Native command", true);
+        result.items[0].choice.as_mut().unwrap().token = 27;
+        result.items[0].preview_slot = 1;
+        tx.try_send(result).unwrap();
+        cx.run_until_parked();
+        cx.update_window(app.window.into(), |_, w, cx| {
+            w.render_frame(cx);
+            assert_eq!(w.find("popup-menu").bounds(), before.0);
+            let button = w.find_by_label("Native command");
+            assert_eq!(button.bounds(), before.1);
+            assert_ne!(button.disabled(), Some(true));
+            if keyboard {
+                for _ in 0..10 {
+                    if w.find_by_label("Native command").focused() == Some(true) {
+                        break;
+                    }
+                    w.press("tab", cx);
+                }
+                assert_eq!(w.find_by_label("Native command").focused(), Some(true));
+                w.press("enter", cx);
+            }
+        })
+        .unwrap();
+        if !keyboard {
+            assert!(invoked.is_empty());
+            menu_click(&app, cx, "Native command");
+        } else {
+            cx.run_until_parked();
+        }
+        assert_eq!(
+            invoked.try_recv().unwrap(),
+            MenuChoice {
+                request_id: id,
+                token: 27
+            }
+        );
+        assert!(invoked.is_empty());
+    }
+}
+
 #[gpui_kit::test]
 fn keyboard_and_context_menu_share_the_selection_in_display_order(cx: &mut TestAppContext) {
     let app = open(cx, &[LOCAL]);
@@ -366,7 +944,7 @@ fn popup_keeps_partial_results_and_wraps_text_beyond_the_display(cx: &mut TestAp
     cx.run_until_parked();
     cx.update_window(app.window.into(), |_, window, cx| {
         window.render_frame(cx);
-        window.find_by_label("먼저 준비된 명령");
+        assert!(window.try_find_by_label("먼저 준비된 명령").is_none());
         assert!(
             app.view
                 .read(cx)

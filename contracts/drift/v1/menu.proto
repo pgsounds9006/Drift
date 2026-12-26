@@ -61,9 +61,31 @@ message MenuItem {
     // the slot empty and never changes command availability.
     Empty deferred = 9;
   }
-  // Unconfirmed rows are removed when a provider times out. Confirmation
-  // alone does not change the rendered row or its popup-scoped choice.
+  // A preview needs verification against this request's native menu.
   bool provisional = 10;
+  // Opaque user preference, never an execution token. Empty when ambiguous.
+  string visibility_key = 11;
+  // Safe title for settings, with target names replaced by placeholders.
+  // Empty for built-ins and rows that must not be recorded.
+  string settings_label = 12;
+  // Layout only. A disabled preview may reserve space for a live command
+  // with the same presentation. Only the live row's own choice can be used.
+  uint64 preview_slot = 13;
+}
+
+// Observed top-level commands. Separate from both user preferences and the
+// preview cache: no request tokens, paths, resource locations or execution
+// resources. Only artwork the provider already copied into pixels is kept.
+message MenuCatalog {
+  message Entry {
+    // Empty for an indistinguishable set of commands shown as read-only.
+    string key = 1;
+    string label = 2;
+    // Presentation only. Confirmed rows or their background icon lookup copy
+    // pixels here; resource locations are never retained.
+    MenuBitmap icon = 3;
+  }
+  repeated Entry entries = 1;
 }
 
 // Each snapshot replaces this provider's previous page for the same request.

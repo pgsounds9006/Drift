@@ -34,6 +34,7 @@ mod packaged;
 mod provider;
 mod query;
 mod session;
+mod visibility;
 use super::sta;
 
 use cache::{Cache, Source};
@@ -91,38 +92,35 @@ fn provider(
     cache: Arc<Cache>,
 ) -> impl Fn(MenuRequest, Locale) -> Result<MenuContent, ActionError> {
     let modern = Provider::packaged(cache.clone());
-    let classic = Provider::classic(cache);
+    let classic = Provider::classic(cache.clone());
     move |request, locale| {
         let query = Arc::new(Query::from_request(&request)?);
         let kind = query.kind;
-        let actions = Arc::new(Commands::new(
-            request.request_id,
-            query.single_path().map(Path::to_owned),
-        ));
+        let actions = Arc::new(Commands::new(request.request_id, &query));
         let mut immediate = MenuPage::finished(actions.id, vec![], None);
         if kind == MenuKind::File {
             immediate
                 .items
-                .push(actions.local(locale.text(text::MENU_OPEN_WITH), ShellAction::OpenWith));
+                .push(actions.local(locale, ShellAction::OpenWith));
         }
         if kind != MenuKind::Selection {
             immediate
                 .items
-                .push(actions.local(locale.text(text::MENU_PROPERTIES), ShellAction::Properties));
+                .push(actions.local(locale, ShellAction::Properties));
         }
         let mut at = POINT::default();
         // SAFETY: at is writable for this call. Failure leaves the default position.
         let _ = unsafe { GetCursorPos(&mut at) };
         // Classic needs a common parent. Cross-folder clipboard commands
         // are already in the immediate group and use the same item port.
-        let key = cache::Category::new(&query, locale);
+        let preview = cache.preview(&query, locale);
         let sections = std::iter::once(&modern)
             .chain((!query.spans_folders()).then_some(&classic))
             .map(|provider| {
                 provider.load(
                     hwnd.map(|hwnd| Invocation { hwnd, at }),
                     query.clone(),
-                    &key,
+                    &preview,
                     &actions,
                 )
             })

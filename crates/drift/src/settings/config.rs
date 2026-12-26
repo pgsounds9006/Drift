@@ -52,6 +52,7 @@ fn preferences(doc: &Table) -> Result<Preferences, ActionError> {
     let interaction = group("interaction")?;
     let appearance = group("appearance")?;
     let tabs = group("tabs")?;
+    let menu = group("context_menu")?;
     macro_rules! read {
         ($section:ident, $key:literal, $field:ident) => {
             if let Some(value) = $section.get($key) {
@@ -60,6 +61,9 @@ fn preferences(doc: &Table) -> Result<Preferences, ActionError> {
         };
     }
     read!(general, "language", ui_language);
+    read!(menu, "hidden", hidden_menu_commands);
+    prefs.hidden_menu_commands.sort_unstable();
+    prefs.hidden_menu_commands.dedup();
     read!(general, "folders_first", folders_first);
     read!(general, "hide_tree_paths", hide_tree_paths);
     read!(general, "show_navigation_buttons", show_navigation_buttons);
@@ -180,6 +184,14 @@ fn fields(p: &Preferences) -> Result<Table, ActionError> {
         p.always_show_close_buttons.into(),
     );
     sections.insert("tabs".into(), Value::Table(tabs));
+    let mut menu = Table::new();
+    if !p.hidden_menu_commands.is_empty() {
+        menu.insert(
+            "hidden".into(),
+            Value::try_from(&p.hidden_menu_commands).map_err(|_| BAD)?,
+        );
+    }
+    sections.insert("context_menu".into(), Value::Table(menu));
     sections.insert(
         "design".into(),
         Value::try_from(p.design.unwrap_or_default()).map_err(|_| BAD)?,
@@ -221,6 +233,13 @@ fn patch(
                 Value::String(v) => toml_edit::Value::from(v.as_str()),
                 Value::Boolean(v) => (*v).into(),
                 Value::Integer(v) => (*v).into(),
+                Value::Array(items) => {
+                    let mut array = toml_edit::Array::new();
+                    for item in items {
+                        array.push(item.as_str().ok_or(BAD)?);
+                    }
+                    array.into()
+                }
                 _ => return Err(BAD),
             };
             if let Some(original) = dest.get_mut(key).and_then(Item::as_value_mut) {
@@ -337,6 +356,26 @@ pub(super) fn load(path: &Path, seed: Option<String>) -> Result<Loaded, String> 
 mod tests {
     use super::*;
     use drift_core::v1::preferences::{Design, FileColumns};
+
+    #[test]
+    fn menu_visibility_preserves_other_preferences_and_shortcuts() {
+        let raw = b"# notes\n[context_menu]\nhidden = ['menu-properties', 'file-copy', 'file-copy'] # keep\n[keybindings]\ncopy = ['Ctrl+K']\n";
+        let mut prefs = preferences(&table(text(raw).unwrap()).unwrap()).unwrap();
+        assert_eq!(prefs.hidden_menu_commands, ["file-copy", "menu-properties"]);
+        prefs.hidden_menu_commands = vec!["classic-command:\"{filename}.zip\" 만들기".into()];
+        let encoded = encode(&prefs, Some(raw)).unwrap();
+        let written = text(&encoded).unwrap();
+        assert!(written.contains("# notes"));
+        assert!(written.contains("# keep"));
+        assert!(written.contains("copy = ['Ctrl+K']"));
+        assert_eq!(preferences(&table(written).unwrap()).unwrap(), prefs);
+        prefs.hidden_menu_commands.clear();
+        let reset = encode(&prefs, Some(&encoded)).unwrap();
+        assert_eq!(
+            preferences(&table(text(&reset).unwrap()).unwrap()).unwrap(),
+            prefs
+        );
+    }
 
     #[test]
     fn drag_width_preserves_explicit_zero_and_existing_navigation_preferences() {

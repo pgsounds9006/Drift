@@ -18,6 +18,10 @@ message MenuPreview {
   string language = 4;
   repeated MenuHint classic = 5;
   repeated MenuHint packaged = 6;
+  // A filtered or legacy list cannot determine a popup's fixed layout.
+  // A complete list may be empty.
+  bool classic_complete = 7;
+  bool packaged_complete = 8;
 }
 
 message MenuHint {

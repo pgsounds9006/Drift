@@ -6,6 +6,7 @@ use std::fmt;
 pub enum InternalPage {
     Settings,
     Files,
+    ContextMenu,
     Appearance,
     Navigation,
     Index,
@@ -15,9 +16,10 @@ pub enum InternalPage {
 }
 
 impl InternalPage {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 9] = [
         Self::Settings,
         Self::Files,
+        Self::ContextMenu,
         Self::Appearance,
         Self::Navigation,
         Self::Index,
@@ -30,6 +32,7 @@ impl InternalPage {
         match self {
             Self::Settings => "drift://settings",
             Self::Files => "drift://settings/files",
+            Self::ContextMenu => "drift://settings/context-menu",
             Self::Appearance => "drift://settings/appearance",
             Self::Index => "drift://settings/index",
             Self::Navigation => "drift://settings/navigation",

@@ -19,17 +19,42 @@ use image::RgbaImage;
 use super::{Command, MenuActions};
 use crate::{
     explorer::FileAction,
+    localization::{Message, text},
     theme::tokens::{ICON_SIZE, scaled},
 };
 
+// The popup and the settings page draw the same artwork in the same slot.
 #[derive(Clone)]
-pub(super) enum RowIcon {
+pub(crate) enum RowIcon {
     Symbol(IconName),
     Pixels(Rc<OnceCell<Arc<RenderImage>>>),
     Empty,
 }
 
 impl RowIcon {
+    // Pixels a provider already copied, decoded once by the caller that keeps them.
+    pub(crate) fn bitmap(bitmap: MenuBitmap) -> Self {
+        let slot = Rc::new(OnceCell::new());
+        match render_image(bitmap) {
+            Some(image) => {
+                let _ = slot.set(image);
+                Self::Pixels(slot)
+            }
+            None => Self::Empty,
+        }
+    }
+
+    pub(super) fn shell(symbol: MenuSymbol) -> Self {
+        self::symbol(symbol.into()).map_or(Self::Empty, Self::Symbol)
+    }
+
+    pub(crate) fn image(&self) -> Option<Arc<RenderImage>> {
+        match self {
+            Self::Pixels(image) => image.get().cloned(),
+            _ => None,
+        }
+    }
+
     pub(super) fn local(command: Command, kind: MenuKind) -> Self {
         Self::Symbol(match command {
             Command::Open if kind == MenuKind::Folder => IconName::FolderOpen,
@@ -99,7 +124,7 @@ impl RowIcon {
         let slot = div().size(scaled(ICON_SIZE)).flex_shrink_0();
         match self {
             Self::Symbol(name) => slot.child(Icon::new(*name).size_full()),
-            Self::Pixels(image) => slot.when_some(image.get(), |slot, image| {
+            Self::Pixels(_) => slot.when_some(self.image(), |slot, image| {
                 slot.child(
                     div()
                         .id("menu-bitmap")
@@ -113,6 +138,48 @@ impl RowIcon {
             }),
             _ => slot,
         }
+    }
+}
+
+// Settings uses the same local icon mapping as the popup. Commands whose icon
+// depends on the clicked item use their most common menu form here.
+pub(super) fn builtin_icon(message: Message) -> RowIcon {
+    if let Some(action) = FileAction::ALL
+        .into_iter()
+        .find(|action| action.binding().0 == message)
+    {
+        return RowIcon::local(Command::File(action), MenuKind::File);
+    }
+    if message == text::MENU_NEW_FOLDER {
+        RowIcon::local(Command::NewFolder, MenuKind::Background)
+    } else if message == text::MENU_OPEN {
+        RowIcon::local(Command::Open, MenuKind::File)
+    } else if message == text::MENU_OPEN_TAB {
+        RowIcon::local(Command::OpenTab, MenuKind::Folder)
+    } else if message == text::MENU_OPEN_WITH {
+        RowIcon::shell(MenuSymbol::OpenWith)
+    } else if message == text::MENU_REVEAL {
+        RowIcon::local(Command::Reveal, MenuKind::File)
+    } else if message == text::MENU_REFRESH {
+        RowIcon::local(Command::Refresh, MenuKind::Background)
+    } else if message == text::MENU_ANALYZE || message == text::MENU_ANALYZE_HERE {
+        RowIcon::local(Command::Analyze, MenuKind::Folder)
+    } else if message == text::MENU_PIN {
+        RowIcon::local(Command::Pin, MenuKind::Folder)
+    } else if message == text::MENU_UNPIN {
+        RowIcon::local(Command::Unpin, MenuKind::Folder)
+    } else if message == text::WRAP_SECTION || message == text::WRAP_GROUP {
+        RowIcon::local(
+            Command::Wrap {
+                id: 0,
+                section: false,
+            },
+            MenuKind::Folder,
+        )
+    } else if message == text::MENU_PROPERTIES {
+        RowIcon::shell(MenuSymbol::Properties)
+    } else {
+        RowIcon::Empty
     }
 }
 
@@ -206,6 +273,13 @@ mod tests {
                     .unwrap()
                     .is_some(),
                 "{name:?}"
+            );
+        }
+        for message in crate::menu::builtins() {
+            assert!(
+                !matches!(builtin_icon(message), RowIcon::Empty),
+                "missing icon for {}",
+                message.id()
             );
         }
     }

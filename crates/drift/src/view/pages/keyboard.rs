@@ -44,18 +44,9 @@ impl Explorer {
             return content;
         };
         let disabled = keyboard.saving || keyboard.error.is_some() || keyboard.path.is_none();
-        let input = editor.input.read(cx);
-        let label = self.locale.text(text::KEYBOARD_SEARCH);
-        let query = input.value().trim().to_lowercase();
-        let search = input_bar(
-            "key-search-bar",
-            input.focus_handle(cx).is_focused(window),
-            p,
-        )
-        .min_w(px(164.))
-        .flex_1()
-        .child(icon(IconName::Search).text_color(p.dim))
-        .child(bar_input(&editor.input).id("key-search").aria_label(label));
+        let Some((search, query)) = self.command_search("key-search", p, window, cx) else {
+            return content;
+        };
         let mut rows = Slot::groups(&keyboard.map);
         let customized = rows.iter().any(|(slot, keys)| slot.customized(keys));
         content = content.child(

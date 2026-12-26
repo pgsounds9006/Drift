@@ -522,6 +522,69 @@ fn deep_group_drop_uses_the_same_indent_limit_as_its_children(cx: &mut TestAppCo
 }
 
 #[gpui_kit::test]
+fn location_menus_share_visibility_without_hiding_section_colors(cx: &mut TestAppContext) {
+    let app = open(cx, &[LOCAL]);
+    cx.update_window(app.window.into(), |_, w, cx| {
+        let locale = app.view.read(cx).locale;
+        app.view.update(cx, |view, cx| {
+            view.put_shortcut(r"C:\A".as_ref(), 0, cx);
+            view.put_shortcut(r"C:\B".as_ref(), 1, cx);
+            view.set_menu_visible(text::WRAP_GROUP.id(), false, cx);
+            view.set_menu_visible(text::WRAP_SECTION.id(), false, cx);
+            view.set_menu_visible(text::FILE_RENAME.id(), false, cx);
+        });
+        w.render_frame(cx);
+        let ctrl = gpui_kit::Modifiers {
+            control: true,
+            ..Default::default()
+        };
+        for id in ["place-2", "place-3"] {
+            w.click_with_options(id, ClickOptions::new().with_modifiers(ctrl), cx);
+        }
+        w.right_click("place-2", cx);
+        w.render_frame(cx);
+        let empty = w
+            .within("popup-menu")
+            .find_by_label(locale.text(text::MENU_UNAVAILABLE));
+        assert_eq!(empty.disabled(), Some(true));
+    })
+    .unwrap();
+    keys(&app, cx, &["escape"]);
+    cx.update_window(app.window.into(), |_, w, cx| {
+        let locale = app.view.read(cx).locale;
+        app.view.update(cx, |view, cx| {
+            view.set_menu_visible(text::WRAP_SECTION.id(), true, cx)
+        });
+        w.render_frame(cx);
+        assert!(app.view.read(cx).menu_session.is_none());
+        assert_eq!(app.view.read(cx).tree.members_for(1), [1, 2]);
+        w.right_click("place-2", cx);
+        w.render_frame(cx);
+        let menu = w.within("popup-menu");
+        assert!(
+            menu.try_find_by_label(locale.text(text::WRAP_GROUP))
+                .is_none()
+        );
+        choose(&app, text::WRAP_SECTION, w, cx);
+    })
+    .unwrap();
+    name_group(&app, "Plans", cx);
+    cx.update_window(app.window.into(), |_, w, cx| {
+        let locale = app.view.read(cx).locale;
+        w.right_click(("section-bar", 3_u64), cx);
+        w.render_frame(cx);
+        let menu = w.within("popup-menu");
+        assert!(
+            menu.try_find_by_label(locale.text(text::FILE_RENAME))
+                .is_none()
+        );
+        menu.find_by_label(locale.text(text::SECTION_COLOR));
+        assert!(app.menus.is_empty());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn group_menus_respect_the_depth_of_collapsed_descendants(cx: &mut TestAppContext) {
     let app = open(cx, &[LOCAL]);
     cx.simulate_window_resize(app.window.into(), size(px(800.), px(1080.)));

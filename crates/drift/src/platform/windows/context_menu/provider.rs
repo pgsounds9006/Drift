@@ -37,18 +37,18 @@ struct Request {
 }
 
 impl Request {
-    fn save(&self, source: Source, hints: Vec<Hint>) {
+    fn save(&self, source: Source, hints: Vec<Hint>, complete: bool) {
         if self.updates.is_closed() {
             return;
         }
         if let Some(path) = self.query.single_path() {
-            self.cache.save(self.key.clone(), source, path, hints);
+            self.cache.save(&self.key, source, path, hints, complete);
         } else {
             self.cache.remember_selection(&self.key, source, hints);
         }
     }
 
-    async fn classic(self, route: Route) {
+    async fn classic(mut self, route: Route) {
         let Route { send, receive } = route;
         // An explicit preview click is queued before its popup is dismissed.
         if self.updates.is_closed() && receive.is_empty() {
@@ -65,17 +65,10 @@ impl Request {
         {
             let hints = session.hints();
             let mut rows = actions.rows(&hints, Some(0), &send);
-            for (hint, item) in hints.iter().zip(&mut rows) {
-                if hint.identity.is_some()
-                    && let Some((_, old)) = self.preview.iter().find(|(old, _)| old.unchanged(hint))
-                    && hints.iter().filter(|h| h.identity == hint.identity).count() == 1
-                {
-                    item.choice = old.choice;
-                }
-            }
+            match_classic_rows(&mut self.preview, &hints, &mut rows);
             let page = MenuPage::finished(self.id, rows, session.failure);
             if page.failure().is_none() {
-                self.save(Source::Classic, hints);
+                self.save(Source::Classic, hints, true);
             }
             let _ = self.updates.try_send(page);
         }
@@ -111,6 +104,25 @@ impl Request {
             if let Err(error) = pool.submit(move || work.load(index, id, route)) {
                 batch.publish(index, Err(error));
             }
+        }
+    }
+}
+
+fn match_classic_rows(preview: &mut Vec<(Hint, MenuItem)>, hints: &[Hint], rows: &mut [MenuItem]) {
+    for (hint, item) in hints.iter().zip(rows) {
+        let Some(index) = preview.iter().position(|(old, _)| old.same_row(hint)) else {
+            continue;
+        };
+        let (_, old) = preview.swap_remove(index);
+        if old.preview_slot != 0 {
+            // No native identity: keep the new live choice. Only its place in
+            // the layout is reusable, never a click on the disabled preview.
+            item.preview_slot = old.preview_slot;
+        } else if old.enabled
+            && hint.identity.is_some()
+            && hints.iter().filter(|h| h.identity == hint.identity).count() == 1
+        {
+            item.choice = old.choice;
         }
     }
 }
@@ -232,6 +244,7 @@ impl Batch {
                     .flatten()
                     .map(|(h, _)| h.clone())
                     .collect(),
+                false,
             );
         }
         if !pending {
@@ -242,7 +255,8 @@ impl Batch {
                 .map(|(hint, _)| hint)
                 .collect();
             hints.append(&mut state.unverified);
-            self.request.save(Source::Packaged, hints);
+            self.request
+                .save(Source::Packaged, hints, state.failure.is_none());
         }
         // Even under backpressure the last page contains every confirmed row.
         let page = if pending {
@@ -275,7 +289,7 @@ impl Provider {
         &self,
         place: Option<Invocation>,
         query: Arc<Query>,
-        key: &Category,
+        snapshot: &cache::Preview,
         actions: &Arc<Commands>,
     ) -> Section {
         let id = actions.id;
@@ -293,9 +307,9 @@ impl Provider {
         } else {
             Source::Classic
         };
-        let cached = self.cache.get(key, source);
+        let cached = snapshot.rows(source);
         let mut request = Request {
-            key: key.clone(),
+            key: snapshot.key.clone(),
             preview: Vec::new(),
             place,
             query,
@@ -324,7 +338,7 @@ impl Provider {
                 .submit(move || request.packaged(catalog, pool, routes))
         } else {
             let route = Route::new();
-            preview.items = actions.rows(&cached, None, &route.send);
+            preview.items = actions.rows(cached, None, &route.send);
             request.preview = cached
                 .iter()
                 .cloned()
@@ -359,12 +373,13 @@ mod tests {
         let cache = Cache::new(None);
         let providers = [
             ("packaged", Provider::packaged(cache.clone())),
-            ("classic", Provider::classic(cache)),
+            ("classic", Provider::classic(cache.clone())),
         ];
         let mut prior = HashMap::new();
-        for id in 1..=6 {
+        for id in 1..=7 {
             let ext = if id == 2 { "TXT" } else { "txt" };
-            let path = dir.path().join(format!("drift-menu-probe-{id}.{ext}"));
+            let file = if id == 7 { 1 } else { id };
+            let path = dir.path().join(format!("drift-menu-probe-{file}.{ext}"));
             std::fs::write(&path, []).unwrap();
             let query = Arc::new(match id {
                 4 => Query {
@@ -383,9 +398,10 @@ mod tests {
                 _ => Query::from_items(&[crate::filesystem::item_target(&path, false)], false)
                     .unwrap(),
             });
-            let actions = Arc::new(Commands::new(id, query.single_path().map(Path::to_owned)));
+            let actions = Arc::new(Commands::new(id, &query));
             let (tx, rx) = std::sync::mpsc::channel();
             let start = Instant::now();
+            let preview = cache.preview(&query, Locale::english());
             for &(name, ref provider) in &providers {
                 let section = provider.load(
                     Some(Invocation {
@@ -393,7 +409,7 @@ mod tests {
                         at: POINT::default(),
                     }),
                     query.clone(),
-                    &Category::new(&query, Locale::english()),
+                    &preview,
                     &actions,
                 );
                 assert!(section.preview.items.iter().all(|item| item.provisional
@@ -419,6 +435,22 @@ mod tests {
                                 .iter()
                                 .all(|i| i.choice.is_some_and(|c| c.request_id == id))
                         );
+                        for item in &page.items {
+                            assert!(!item.settings_label.contains("drift-menu-probe-"));
+                            assert!(!item.visibility_key.contains("drift-menu-probe-"));
+                            if item.preview_slot != 0 {
+                                let old = section
+                                    .preview
+                                    .items
+                                    .iter()
+                                    .find(|old| old.preview_slot == item.preview_slot)
+                                    .unwrap();
+                                assert!(!old.enabled && old.provisional);
+                                assert!(item.enabled && !item.provisional);
+                                assert_eq!(item.label, old.label);
+                                assert_ne!(item.choice, old.choice);
+                            }
+                        }
                         rows = Some(page.items.len());
                     }
                     assert!(finished);
@@ -435,10 +467,15 @@ mod tests {
             for _ in &providers {
                 let (name, preview, first, rows, total) =
                     rx.recv_timeout(Duration::from_secs(10)).unwrap();
-                if id == 5 {
-                    prior.insert(name, rows.unwrap());
-                } else if id == 6 {
-                    assert_eq!(preview, prior[name], "reopening the same selection: {name}");
+                if id == 1 || id == 5 {
+                    prior.insert((id, name), rows.unwrap());
+                } else if id == 6 || id == 7 {
+                    let original = if id == 6 { 5 } else { 1 };
+                    assert_eq!(
+                        preview,
+                        prior[&(original, name)],
+                        "reopening the same target: {name}"
+                    );
                 }
                 eprintln!(
                     "pass {id} {name} preview={preview} rows={} first={:?} total={total:?}",
@@ -448,6 +485,69 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn only_fresh_choices_can_use_a_slot_without_a_unique_verb() {
+        use crate::menu::MenuActions;
+        let query = Query {
+            kind: MenuKind::File,
+            extended: false,
+            items: vec![(r"C:\private\example.txt".into(), MenuKind::File)],
+        };
+        let commands = Commands::new(17, &query);
+        let route = Route::new();
+        let item = |title: &str, verb: Option<&str>| Hint {
+            identity: verb.map(|v| Identity::Classic(v.into())),
+            label: title.into(),
+            enabled: true,
+            ..Default::default()
+        };
+        let hints = [
+            item("example.zip 만들기", None),
+            item("Tool A", Some("tool")),
+            item("Tool B", Some("tool")),
+            item("Edit", Some("edit")),
+        ];
+        let cached = commands.rows(&hints, None, &route.send);
+        assert!(MenuPage::progress(17, cached.clone()).valid_for(17));
+        for row in &cached[..3] {
+            assert!(!row.enabled && row.provisional);
+            assert_eq!(
+                commands.invoke(row.choice.unwrap()).unwrap_err(),
+                ActionError::Disabled
+            );
+            assert_eq!(row.preview_slot, row.choice.unwrap().token);
+        }
+        assert!(route.receive.is_empty());
+        assert!(cached[3].enabled && cached[3].preview_slot == 0);
+        assert_ne!(cached[1].visibility_key, cached[2].visibility_key);
+        let mut preview = hints.iter().cloned().zip(cached.iter().cloned()).collect();
+        let actual = [
+            hints[2].clone(),
+            item("other.zip 만들기", None),
+            Hint {
+                checked: true,
+                ..hints[1].clone()
+            },
+            hints[0].clone(),
+            hints[3].clone(),
+        ];
+        let mut live = commands.rows(&actual, Some(0), &route.send);
+        match_classic_rows(&mut preview, &actual, &mut live);
+        assert!(MenuPage::finished(17, live.clone(), None).valid_for(17));
+        assert_eq!(live[0].preview_slot, cached[2].preview_slot);
+        assert_eq!(live[1].preview_slot, 0);
+        assert_eq!(live[2].preview_slot, 0);
+        assert_eq!(live[3].preview_slot, cached[0].preview_slot);
+        assert_ne!(live[3].choice, cached[0].choice);
+        assert_eq!(live[4].choice, cached[3].choice);
+        let _reply = commands.invoke(live[3].choice.unwrap()).unwrap();
+        assert!(matches!(
+            route.receive.try_recv(),
+            Ok(Job::Invoke(session::Target::Live(3), _))
+        ));
+        assert!(route.receive.is_empty());
+    }
+
     #[test]
     fn packaged_updates_keep_unanswered_rows_and_confirm_matching_choices() {
         let query = Arc::new(
@@ -518,10 +618,16 @@ mod tests {
         assert!(!last.is_pending());
         assert_eq!(last.failure(), Some(ActionError::Unavailable));
         assert_eq!(last.items, [row(2, 2, false).1, row(4, 9, false).1]);
-        let hints = batch
-            .request
-            .cache
-            .get(&batch.request.key, Source::Packaged);
+        let request = &batch.request;
+        request.cache.save(
+            &request.key,
+            Source::Classic,
+            request.query.single_path().unwrap(),
+            vec![],
+            true,
+        );
+        let snapshot = request.cache.preview(&request.query, Locale::english());
+        let hints = snapshot.rows(Source::Packaged);
         let names: Vec<_> = hints.iter().map(|hint| hint.label.as_str()).collect();
         assert_eq!(names, ["Command 2", "Command 4", "Command 3"]);
     }

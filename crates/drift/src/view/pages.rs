@@ -1,5 +1,6 @@
 use super::*;
 mod appearance;
+mod context_menu;
 mod index;
 mod keyboard;
 use gpui_kit::component::{
@@ -11,9 +12,10 @@ use gpui_kit::component::{
 };
 
 // Stable URI names and the visible settings navigation evolve independently.
-pub(super) const CATEGORIES: [InternalPage; 7] = [
+pub(super) const CATEGORIES: [InternalPage; 8] = [
     InternalPage::Settings,
     InternalPage::Files,
+    InternalPage::ContextMenu,
     InternalPage::Navigation,
     InternalPage::Index,
     InternalPage::Appearance,
@@ -34,6 +36,7 @@ pub(super) fn label(
         InternalPage::Settings => (text::SETTINGS_GENERAL, IconName::Settings2),
         InternalPage::Index => (text::SETTINGS_INDEX, IconName::Database),
         InternalPage::Files => (text::SETTINGS_FILES, IconName::List),
+        InternalPage::ContextMenu => (text::SETTINGS_CONTEXT_MENU, IconName::MouseRight),
         InternalPage::Appearance => (text::SETTINGS_APPEARANCE, IconName::Palette),
         InternalPage::Navigation => (text::SETTINGS_NAVIGATION, IconName::PanelLeft),
         InternalPage::Shortcuts => (text::SETTINGS_SHORTCUTS, IconName::BookOpen),
@@ -63,6 +66,14 @@ fn heading(title: &'static str) -> Div {
 
 fn row(title: impl Into<SharedString>, control: impl IntoElement, p: Palette) -> AnyElement {
     annotated_row(title.into(), None, control, p)
+}
+
+fn tab_button(id: impl Into<ElementId>, label: impl Into<SharedString>, selected: bool) -> Button {
+    Button::new(id)
+        .small()
+        .label(label)
+        .selected(selected)
+        .aria_selected(selected)
 }
 
 fn annotated_row(
@@ -157,6 +168,31 @@ fn slider_row(
 }
 
 impl Explorer {
+    fn command_search(
+        &self,
+        id: &'static str,
+        p: Palette,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Option<(Stateful<Div>, String)> {
+        let search = self.settings.command_search.as_ref()?;
+        let input = search.input.read(cx);
+        let bar = input_bar(
+            "command-search-bar",
+            input.focus_handle(cx).is_focused(window),
+            p,
+        )
+        .min_w(px(164.))
+        .flex_1()
+        .child(icon(IconName::Search).text_color(p.dim))
+        .child(
+            bar_input(&search.input)
+                .id(id)
+                .aria_label(self.locale.text(search.label)),
+        );
+        Some((bar, input.value().trim().to_lowercase()))
+    }
+
     // The displayed choice and the value sent to the handler share one entry.
     fn choice_row<T: Copy + Eq + 'static, const N: usize>(
         &self,
@@ -274,6 +310,7 @@ impl Explorer {
             InternalPage::Settings => self.general_settings(content, p, cx),
             InternalPage::Index => self.index_settings(content, p, cx),
             InternalPage::Files => self.file_list_settings(content, p, cx),
+            InternalPage::ContextMenu => self.context_menu_settings(content, p, window, cx),
             InternalPage::Appearance => self.appearance_settings(content, p, window, cx),
             InternalPage::Navigation => self.navigation_settings(content, p, cx),
             InternalPage::Shortcuts => self.keyboard_settings(content, p, window, cx),
