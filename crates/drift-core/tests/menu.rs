@@ -59,3 +59,30 @@ fn a_page_must_identify_its_phase_and_bind_every_choice_to_the_popup() {
         assert!(!partial(vec![live.clone(), invalid]).valid_for(3));
     }
 }
+
+#[test]
+fn a_reserved_row_must_have_a_fresh_choice_before_it_becomes_clickable() {
+    let mut placeholder = MenuItem {
+        choice: Some(MenuChoice {
+            request_id: 7,
+            token: 1,
+        }),
+        provisional: true,
+        preview_slot: 1,
+        ..Default::default()
+    };
+    let progress = |item| MenuPage::progress(7, vec![item]).valid_for(7);
+    assert!(progress(placeholder.clone()));
+    placeholder.enabled = true;
+    assert!(!progress(placeholder.clone()));
+    placeholder.provisional = false;
+    assert!(!progress(placeholder.clone()));
+    let mut live = placeholder;
+    live.choice.as_mut().unwrap().token = 2;
+    assert!(MenuPage::finished(7, vec![live.clone()], None).valid_for(7));
+    let mut duplicate = live.clone();
+    duplicate.choice.as_mut().unwrap().token = 3;
+    assert!(!MenuPage::finished(7, vec![live.clone(), duplicate], None).valid_for(7));
+    live.submenu = true;
+    assert!(!progress(live));
+}

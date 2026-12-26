@@ -29,11 +29,17 @@ pub(super) struct Category {
     pub extension: Option<OsString>,
     pub extended: bool,
     pub language: String,
-    // Only exact multi-selection previews hold names, and only in memory.
+    // Exact targets are memory-only, including single files and folders.
     selection: Arc<[(OsString, MenuKind)]>,
 }
 
 impl Category {
+    fn exact(&self, path: &Path) -> Self {
+        Self {
+            selection: vec![(path.as_os_str().to_owned(), self.kind)].into(),
+            ..self.clone()
+        }
+    }
     pub(super) fn new(query: &Query, locale: Locale) -> Self {
         let extension = if query.kind == MenuKind::File {
             query
@@ -80,18 +86,52 @@ impl Category {
     }
 }
 
-// Unread and confirmed empty are different during asynchronous startup.
-type Pages = [Option<Arc<[Hint]>>; 2];
+// None is unread. A live result, even if empty or specific to another
+// target, must not be overwritten by a late disk restore.
+#[derive(Clone)]
+enum Page {
+    Ready(Arc<[Hint]>),
+    NeedsTarget,
+}
+
+impl Page {
+    fn unchanged(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::NeedsTarget, Self::NeedsTarget) => true,
+            (Self::Ready(a), Self::Ready(b)) => {
+                a.len() == b.len() && a.iter().zip(b.iter()).all(|(a, b)| a.unchanged(b))
+            }
+            _ => false,
+        }
+    }
+}
+
+type Pages = [Option<Page>; 2];
 type Memory = Mutex<LruCache<Category, Pages>>;
+
+pub(super) struct Preview {
+    pub(super) key: Category,
+    pages: Pages,
+}
+
+impl Preview {
+    pub(super) fn rows(&self, source: Source) -> &[Hint] {
+        match &self.pages[source as usize] {
+            Some(Page::Ready(rows)) => rows,
+            _ => &[],
+        }
+    }
+}
 
 struct Update {
     key: Category,
     source: Source,
-    hints: Arc<[Hint]>,
+    page: Page,
 }
 
 pub(super) struct Cache {
     memory: Arc<Memory>,
+    targets: Memory,
     disk: Option<(async_channel::Sender<Update>, storage::CacheWorker)>,
 }
 
@@ -130,50 +170,85 @@ impl Cache {
             .ok()?;
             Some((send, worker))
         });
-        Arc::new(Self { memory, disk })
+        Arc::new(Self {
+            memory,
+            disk,
+            targets: Mutex::new(LruCache::new(NonZeroUsize::new(LIMIT).unwrap())),
+        })
     }
 
-    pub(super) fn get(&self, key: &Category, source: Source) -> Arc<[Hint]> {
-        self.memory
-            .lock()
-            .unwrap()
-            .get(key)
-            .and_then(|pages| pages[source as usize].clone())
-            .unwrap_or_default()
+    // Read both sources before starting either worker. One visible preview
+    // fixes the entire popup layout, so a partial pair would lose commands.
+    pub(super) fn preview(&self, query: &Query, locale: Locale) -> Preview {
+        self.lookup(Category::new(query, locale), query.single_path())
     }
 
-    pub(super) fn save(&self, key: Category, source: Source, path: &Path, hints: Vec<Hint>) {
-        if key.kind == MenuKind::Selection {
-            return;
+    fn lookup(&self, key: Category, path: Option<&Path>) -> Preview {
+        let mut pages = path
+            .and_then(|path| self.targets.lock().unwrap().get(&key.exact(path)).cloned())
+            .unwrap_or_default();
+        if pages.iter().any(Option::is_none)
+            && let Some(shared) = self.memory.lock().unwrap().get(&key)
+        {
+            for (slot, fallback) in pages.iter_mut().zip(shared) {
+                if slot.is_none() {
+                    *slot = fallback.clone();
+                }
+            }
         }
-        let hints: Arc<[Hint]> = hints.into_iter().filter(|h| h.reusable(path)).collect();
-        if self.remember(&key, source, &hints)
+        if path.is_some() && !pages.iter().all(|p| matches!(p, Some(Page::Ready(_)))) {
+            pages = Pages::default();
+        }
+        Preview { key, pages }
+    }
+
+    pub(super) fn save(
+        &self,
+        key: &Category,
+        source: Source,
+        path: &Path,
+        hints: Vec<Hint>,
+        complete: bool,
+    ) {
+        debug_assert_ne!(key.kind, MenuKind::Selection);
+        let hints: Arc<[Hint]> = hints.into();
+        if complete {
+            self.targets
+                .lock()
+                .unwrap()
+                .get_or_insert_mut(key.exact(path), Pages::default)[source as usize] =
+                Some(Page::Ready(hints.clone()));
+        }
+        let page = if hints.iter().all(|hint| hint.reusable(path)) {
+            Page::Ready(hints)
+        } else {
+            Page::NeedsTarget
+        };
+        if self.remember(key, source, &page)
             && let Some((send, _)) = &self.disk
         {
-            let _ = send.try_send(Update { key, source, hints });
+            let _ = send.try_send(Update {
+                key: key.clone(),
+                source,
+                page,
+            });
         }
     }
 
     pub(super) fn remember_selection(&self, key: &Category, source: Source, hints: Vec<Hint>) {
         debug_assert_eq!(key.kind, MenuKind::Selection);
         if !key.selection.is_empty() {
-            self.remember(key, source, &hints.into());
+            self.remember(key, source, &Page::Ready(hints.into()));
         }
     }
 
-    fn remember(&self, key: &Category, source: Source, hints: &Arc<[Hint]>) -> bool {
+    fn remember(&self, key: &Category, source: Source, page: &Page) -> bool {
         let mut memory = self.memory.lock().unwrap();
         let previous = &mut memory.get_or_insert_mut(key.clone(), Pages::default)[source as usize];
-        if let Some(previous) = previous
-            && previous.len() == hints.len()
-            && previous
-                .iter()
-                .zip(hints.iter())
-                .all(|(a, b)| a.unchanged(b))
-        {
+        if previous.as_ref().is_some_and(|old| old.unchanged(page)) {
             return false;
         }
-        *previous = Some(hints.clone());
+        *previous = Some(page.clone());
         true
     }
 }
@@ -204,8 +279,8 @@ fn restore(memory: &Memory, cache: MenuPreviewCache) {
             language: entry.language,
         };
         let pages = [
-            restore_rows(entry.classic, Source::Classic),
-            restore_rows(entry.packaged, Source::Packaged),
+            restore_rows(entry.classic, Source::Classic, entry.classic_complete),
+            restore_rows(entry.packaged, Source::Packaged, entry.packaged_complete),
         ];
         let mut memory = memory.lock().unwrap();
         if let Some(live) = memory.peek_mut(&key) {
@@ -220,12 +295,16 @@ fn restore(memory: &Memory, cache: MenuPreviewCache) {
     }
 }
 
-fn restore_rows(rows: Vec<MenuHint>, source: Source) -> Arc<[Hint]> {
+fn restore_rows(rows: Vec<MenuHint>, source: Source, complete: bool) -> Page {
+    if !complete {
+        return Page::NeedsTarget;
+    }
     let mut seen = HashSet::new();
-    rows.into_iter()
-        .filter_map(|h| decode(h, source))
-        .filter(|h| seen.insert(h.identity.clone()))
-        .collect()
+    let rows = rows
+        .into_iter()
+        .map(|h| decode(h, source).filter(|h| seen.insert(h.identity.clone())))
+        .collect::<Option<Arc<[_]>>>();
+    rows.map_or(Page::NeedsTarget, Page::Ready)
 }
 
 fn safe_label(s: &str) -> bool {
@@ -290,7 +369,7 @@ fn decode(hint: MenuHint, source: Source) -> Option<Hint> {
 }
 
 fn apply_update(cache: &mut MenuPreviewCache, update: Update) -> bool {
-    let Update { key, source, hints } = update;
+    let Update { key, source, page } = update;
     if key.extension.as_ref().is_some_and(|s| s.to_str().is_none()) {
         return false;
     }
@@ -304,29 +383,26 @@ fn apply_update(cache: &mut MenuPreviewCache, update: Update) -> bool {
             language: key.language,
             ..Default::default()
         });
-    let target = match source {
-        Source::Classic => &mut entry.classic,
-        Source::Packaged => &mut entry.packaged,
+    let (target, complete) = match source {
+        Source::Classic => (&mut entry.classic, &mut entry.classic_complete),
+        Source::Packaged => (&mut entry.packaged, &mut entry.packaged_complete),
     };
-    // An ambiguous identity cannot be rebound safely in a later popup.
-    let mut unique = HashSet::new();
-    let duplicates: HashSet<_> = hints
-        .iter()
-        .filter_map(|h| h.identity.as_ref())
-        .filter(|id| !unique.insert(*id))
-        .collect();
-    let next: Vec<_> = hints
-        .iter()
-        .filter(|h| {
-            h.identity
-                .as_ref()
-                .is_some_and(|id| !duplicates.contains(id))
-        })
-        .filter_map(encode)
-        .collect();
-    let changed = *target != next;
-    *target = next;
-    if !entry.classic.is_empty() || !entry.packaged.is_empty() {
+    // Losing even one anonymous or duplicate row would leave a partial layout.
+    let next = match page {
+        Page::NeedsTarget => None,
+        Page::Ready(hints) => {
+            let mut unique = HashSet::new();
+            hints
+                .iter()
+                .map(|h| encode(h).filter(|_| unique.insert(&h.identity)))
+                .collect::<Option<Vec<_>>>()
+        }
+    };
+    let changed =
+        *complete != next.is_some() || target.as_slice() != next.as_deref().unwrap_or_default();
+    *complete = next.is_some();
+    *target = next.unwrap_or_default();
+    if entry.classic_complete || entry.packaged_complete {
         cache.entries.insert(0, entry);
     }
     cache.entries.truncate(LIMIT);
@@ -364,6 +440,63 @@ mod tests {
     }
 
     #[test]
+    fn an_incomplete_shared_preview_cannot_freeze_either_provider() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("menu.pb");
+        let cache = Cache::new(Some(file.clone()));
+        let a = Path::new(r"C:\work\source.txt");
+        let b = Path::new(r"C:\work\other.txt");
+        let key = key("txt");
+        let named = Hint {
+            label: "source.zip 만들기".into(),
+            identity: Some(Identity::Classic("archive".into())),
+            ..Default::default()
+        };
+        let shared = Hint {
+            label: "Edit".into(),
+            identity: Some(Identity::Classic("edit".into())),
+            ..Default::default()
+        };
+        let modern = Hint {
+            identity: Some(Identity::Packaged(GUID::from_u128(8))),
+            label: "Tools".into(),
+            ..Default::default()
+        };
+        cache.save(&key, Source::Packaged, a, vec![modern], true);
+        let hints = vec![named, shared.clone()];
+        cache.save(&key, Source::Classic, a, hints, true);
+        let check = |cache: &Cache| {
+            let preview = cache.lookup(key.clone(), Some(b));
+            for source in [Source::Classic, Source::Packaged] {
+                assert!(preview.rows(source).is_empty());
+            }
+        };
+        check(&cache);
+        assert_eq!(
+            cache.lookup(key.clone(), Some(a)).rows(Source::Classic)[0].label,
+            "source.zip 만들기"
+        );
+        drop(cache);
+        smol::block_on(storage::cache_writes(Some(&file)));
+        assert!(!String::from_utf8_lossy(&std::fs::read(&file).unwrap()).contains("source"));
+        let restored = Cache::new(None);
+        restore(&restored.memory, read(&file));
+        check(&restored);
+        restored.save(&key, Source::Classic, a, vec![shared.clone()], true);
+        let preview = restored.lookup(key.clone(), Some(b));
+        assert_eq!(preview.rows(Source::Classic)[0].label, "Edit");
+        assert_eq!(preview.rows(Source::Packaged)[0].label, "Tools");
+        restored.save(&key, Source::Classic, b, vec![], true);
+        restored.save(&key, Source::Classic, a, vec![shared], true);
+        assert!(
+            restored
+                .lookup(key, Some(b))
+                .rows(Source::Classic)
+                .is_empty()
+        );
+    }
+
+    #[test]
     fn restart_recovers_both_providers_without_targets_or_executable_state() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("menu-v1.pb");
@@ -381,23 +514,14 @@ mod tests {
             ..Default::default()
         };
         cache.save(
-            key("txt"),
+            &key("txt"),
             Source::Classic,
             path,
-            vec![
-                command.clone(),
-                Hint {
-                    label: "proposal.zip".into(),
-                    ..command.clone()
-                },
-                Hint {
-                    identity: None,
-                    ..command.clone()
-                },
-            ],
+            vec![command.clone()],
+            true,
         );
         cache.save(
-            key("txt"),
+            &key("txt"),
             Source::Packaged,
             path,
             vec![Hint {
@@ -406,6 +530,7 @@ mod tests {
                 submenu: true,
                 ..command
             }],
+            true,
         );
         drop(cache);
         smol::block_on(storage::cache_writes(Some(&file)));
@@ -415,31 +540,51 @@ mod tests {
         // The live Classic query may finish before disk restoration. A
         // confirmed empty result supersedes only its own provider.
         let early = Cache::new(None);
-        early.save(key("txt"), Source::Classic, path, vec![]);
+        early.save(&key("txt"), Source::Classic, path, vec![], true);
         restore(&early.memory, read(&file));
-        assert!(early.get(&key("txt"), Source::Classic).is_empty());
-        assert_eq!(early.get(&key("txt"), Source::Packaged).len(), 1);
+        let live = early.lookup(key("txt"), Some(Path::new("other.txt")));
+        assert!(live.rows(Source::Classic).is_empty());
+        assert_eq!(live.rows(Source::Packaged).len(), 1);
         restore(&reopened.memory, read(&file));
-        let classic = reopened.get(&key("txt"), Source::Classic);
+        let preview = reopened.lookup(key("txt"), Some(path));
+        let classic = preview.rows(Source::Classic);
         assert_eq!(classic.len(), 1);
         assert_eq!(classic[0].label, "편집");
         assert!(classic[0].icon.is_none());
-        let packaged = reopened.get(&key("txt"), Source::Packaged);
+        let packaged = preview.rows(Source::Packaged);
         assert_eq!(packaged.len(), 1);
         assert!(packaged[0].submenu);
         assert_eq!(
             packaged[0].identity,
             Some(Identity::Packaged(GUID::from_u128(8)))
         );
+        // An anonymous row can reserve a slot in memory. Dropping just
+        // that row on disk must not promote its siblings to a full preview.
+        let mut disk = read(&file);
+        let anonymous = Hint {
+            identity: None,
+            label: "Extra".into(),
+            ..Default::default()
+        };
+        let update = Update {
+            key: key("txt"),
+            source: Source::Classic,
+            page: Page::Ready(vec![classic[0].clone(), anonymous].into()),
+        };
+        assert!(apply_update(&mut disk, update));
+        let cold = Cache::new(None);
+        restore(&cold.memory, disk);
+        let partial = cold.lookup(key("txt"), Some(path));
+        assert!(partial.rows(Source::Classic).is_empty());
+        assert!(partial.rows(Source::Packaged).is_empty());
+        let english = Category {
+            language: "en".into(),
+            ..key("txt")
+        };
         assert!(
             reopened
-                .get(
-                    &Category {
-                        language: "en".into(),
-                        ..key("txt")
-                    },
-                    Source::Classic
-                )
+                .lookup(english, Some(path))
+                .rows(Source::Classic)
                 .is_empty()
         );
     }
@@ -476,7 +621,9 @@ mod tests {
             ..Default::default()
         };
         cache.remember_selection(&selected, Source::Classic, vec![command]);
-        assert_eq!(cache.get(&same, Source::Classic)[0].label, "a.txt target");
+        let preview = cache.lookup(same.clone(), None);
+        assert_eq!(preview.rows(Source::Classic)[0].label, "a.txt target");
+        assert!(preview.rows(Source::Packaged).is_empty());
         for other in [
             make(r"C:\other\b.txt", MenuKind::File, false, false),
             make(path, MenuKind::Folder, false, false),
@@ -487,9 +634,8 @@ mod tests {
             },
             key("txt"),
         ] {
-            assert!(cache.get(&other, Source::Classic).is_empty());
+            assert!(cache.lookup(other, None).rows(Source::Classic).is_empty());
         }
-        assert!(cache.get(&same, Source::Packaged).is_empty());
         drop(cache);
         smol::block_on(storage::cache_writes(Some(&file)));
         assert!(!file.exists());
@@ -500,21 +646,27 @@ mod tests {
         let cache = Cache::new(None);
         let add = |n: usize| {
             cache.save(
-                key(&n.to_string()),
+                &key(&n.to_string()),
                 Source::Classic,
                 Path::new("report.txt"),
                 vec![Hint {
                     label: "Edit".into(),
                     ..Default::default()
                 }],
+                true,
             )
         };
         for n in 0..LIMIT {
             add(n);
         }
-        assert_eq!(cache.get(&key("0"), Source::Classic).len(), 1);
+        assert_eq!(cache.lookup(key("0"), None).rows(Source::Classic).len(), 1);
         add(LIMIT);
-        assert_eq!(cache.get(&key("0"), Source::Classic).len(), 1);
-        assert!(cache.get(&key("1"), Source::Classic).is_empty());
+        assert_eq!(cache.lookup(key("0"), None).rows(Source::Classic).len(), 1);
+        assert!(
+            cache
+                .lookup(key("1"), None)
+                .rows(Source::Classic)
+                .is_empty()
+        );
     }
 }

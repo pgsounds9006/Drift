@@ -7,6 +7,7 @@ use std::collections::HashMap;
 #[derive(Clone)]
 enum Binding {
     Local(ShellAction),
+    PreviewOnly,
     Remote {
         target: Target,
         send: async_channel::Sender<Job>,
@@ -16,14 +17,16 @@ enum Binding {
 pub(super) struct Commands {
     pub(super) id: u64,
     path: Option<PathBuf>,
+    names: visibility::Names,
     bindings: Mutex<Vec<Binding>>,
 }
 
 impl Commands {
-    pub(super) fn new(id: u64, path: Option<PathBuf>) -> Self {
+    pub(super) fn new(id: u64, query: &Query) -> Self {
         Self {
             id,
-            path,
+            path: query.single_path().map(Path::to_owned),
+            names: visibility::Names::new(query),
             bindings: Mutex::default(),
         }
     }
@@ -45,16 +48,17 @@ impl Commands {
         self.bindings.lock().unwrap().get(index).cloned()
     }
 
-    pub(super) fn local(&self, label: &str, action: ShellAction) -> MenuItem {
-        let symbol = match action {
-            ShellAction::OpenWith => MenuSymbol::OpenWith,
-            ShellAction::Properties => MenuSymbol::Properties,
-            ShellAction::Open => MenuSymbol::Unspecified,
+    pub(super) fn local(&self, locale: Locale, action: ShellAction) -> MenuItem {
+        let (label, symbol) = match action {
+            ShellAction::OpenWith => (text::MENU_OPEN_WITH, MenuSymbol::OpenWith),
+            ShellAction::Properties => (text::MENU_PROPERTIES, MenuSymbol::Properties),
+            ShellAction::Open => (text::MENU_OPEN, MenuSymbol::Unspecified),
         };
         MenuItem {
             icon: Some(menu_item::Icon::Symbol(symbol.into())),
             choice: Some(self.register(Binding::Local(action))),
-            label: label.into(),
+            visibility_key: label.id().into(),
+            label: locale.text(label).into(),
             enabled: true,
             ..Default::default()
         }
@@ -66,19 +70,41 @@ impl Commands {
         index: Option<usize>,
         send: &async_channel::Sender<Job>,
     ) -> MenuItem {
-        let target = match index {
-            Some(n) => Target::Live(n),
-            None => Target::Predicted(hint.clone()),
-        };
-        MenuItem {
-            choice: Some(self.register(Binding::Remote {
-                target,
+        self.row(hint, index, false, send)
+    }
+
+    fn row(
+        &self,
+        hint: &Hint,
+        index: Option<usize>,
+        ambiguous: bool,
+        send: &async_channel::Sender<Job>,
+    ) -> MenuItem {
+        let preview_only =
+            index.is_none() && (ambiguous || (hint.identity.is_none() && !hint.submenu));
+        let binding = if preview_only {
+            Binding::PreviewOnly
+        } else {
+            Binding::Remote {
+                target: index.map_or_else(|| Target::Predicted(hint.clone()), Target::Live),
                 send: send.clone(),
                 icon: hint.icon.clone(),
-            })),
+            }
+        };
+        let choice = self.register(binding);
+        let (visibility_key, settings_label) = self.names.describe(hint);
+        MenuItem {
+            choice: Some(choice),
+            preview_slot: if preview_only && hint.enabled && !hint.submenu {
+                choice.token
+            } else {
+                0
+            },
             icon: hint.icon.as_ref().and_then(|icon| icon.preview()),
             label: hint.label.clone(),
-            enabled: hint.enabled && (index.is_some() || hint.identity.is_some()),
+            enabled: hint.enabled && !preview_only,
+            visibility_key,
+            settings_label,
             checked: hint.checked,
             submenu: hint.submenu,
             separator_before: hint.separator,
@@ -92,15 +118,29 @@ impl Commands {
         offset: Option<usize>,
         send: &async_channel::Sender<Job>,
     ) -> Vec<MenuItem> {
-        hints
+        let mut rows: Vec<_> = hints
             .iter()
             .enumerate()
             .map(|(i, hint)| {
-                let mut item = self.item(hint, offset.map(|n| n + i), send);
+                let ambiguous = offset.is_none()
+                    && hints
+                        .iter()
+                        .filter(|other| {
+                            if hint.identity.is_some() {
+                                other.identity == hint.identity
+                            } else {
+                                other.submenu && other.label == hint.label
+                            }
+                        })
+                        .count()
+                        > 1;
+                let mut item = self.row(hint, offset.map(|n| n + i), ambiguous, send);
                 item.separator_before = i != 0 && (hint.separator || hints[i - 1].after);
                 item
             })
-            .collect()
+            .collect();
+        visibility::disambiguate(&mut rows);
+        rows
     }
 }
 
@@ -116,6 +156,7 @@ impl MenuActions for Commands {
 
     fn invoke(&self, choice: MenuChoice) -> Result<OpenReply, ActionError> {
         match self.binding(choice).ok_or(ActionError::ExpiredChoice)? {
+            Binding::PreviewOnly => Err(ActionError::Disabled),
             Binding::Local(action) => {
                 run_shell(action, self.path.clone().ok_or(ActionError::InvalidInput)?)
             }
@@ -146,7 +187,7 @@ impl MenuActions for Commands {
                 ActionError::ExpiredChoice
             }
             Some(Binding::Local(_)) => ActionError::NoSubmenu,
-            None => ActionError::ExpiredChoice,
+            None | Some(Binding::PreviewOnly) => ActionError::ExpiredChoice,
         };
         let _ = tx.try_send(MenuPage::failed(choice.request_id, failure));
         rx
@@ -176,13 +217,15 @@ impl Hint {
     // An unchanged preview can keep its original choice. A click still goes
     // through resolve_prediction on this popup's fresh session.
     pub(super) fn unchanged(&self, actual: &Self) -> bool {
+        self.separator == actual.separator && self.after == actual.after && self.same_row(actual)
+    }
+
+    pub(super) fn same_row(&self, actual: &Self) -> bool {
         self.identity == actual.identity
             && self.label == actual.label
             && self.enabled == actual.enabled
             && self.checked == actual.checked
             && self.submenu == actual.submenu
-            && self.separator == actual.separator
-            && self.after == actual.after
             && match (self.icon.as_deref(), actual.icon.as_deref()) {
                 (None, None) => true,
                 (Some(icons::Artwork::Bitmap(a)), Some(icons::Artwork::Bitmap(b))) => a == b,
@@ -240,7 +283,8 @@ fn resolve_prediction<'a>(hints: impl Iterator<Item = &'a Hint>, wanted: &Hint) 
         .enumerate()
         .filter(|(_, h)| h.identity.as_ref() == Some(id));
     let (i, actual) = matches.next()?;
-    (matches.next().is_none()
+    (wanted.enabled
+        && matches.next().is_none()
         && actual.enabled
         && actual.label == wanted.label
         && actual.submenu == wanted.submenu
@@ -296,7 +340,7 @@ impl Session {
             match job {
                 Job::Invoke(target, reply) => {
                     let result = self
-                        .resolve(target)
+                        .resolve(target, false)
                         .map(|i| self.invoke(place.owner(), place.at, i))
                         .unwrap_or_else(ActionResult::failed);
                     let _ = reply.try_send(result);
@@ -307,7 +351,7 @@ impl Session {
                         && let Some(actions) = actions.upgrade()
                     {
                         let result = self
-                            .resolve(target)
+                            .resolve(target, true)
                             .and_then(|i| self.expand(i, &actions, &send))
                             .unwrap_or_else(|e| MenuPage::failed(actions.id, e));
                         let _ = reply.try_send(result);
@@ -317,9 +361,22 @@ impl Session {
         }
     }
 
-    fn resolve(&self, target: Target) -> Result<usize, ActionError> {
+    fn resolve(&self, target: Target, expanding: bool) -> Result<usize, ActionError> {
         let index = match target {
             Target::Live(i) => Some(i),
+            Target::Predicted(_) if self.failure.is_some() => None,
+            // A caption can locate a submenu for inspection only. Children
+            // receive fresh live choices. Never dispatch a leaf by caption.
+            Target::Predicted(hint) if expanding && hint.submenu && hint.identity.is_none() => {
+                let mut matches = self.slots[..self.roots]
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, slot)| slot.hint.submenu && slot.hint.label == hint.label);
+                matches.next().and_then(|(i, slot)| {
+                    (hint.enabled && matches.next().is_none() && slot.hint.checked == hint.checked)
+                        .then_some(i)
+                })
+            }
             Target::Predicted(hint) => {
                 resolve_prediction(self.slots[..self.roots].iter().map(|s| &s.hint), &hint)
             }
@@ -446,11 +503,7 @@ mod tests {
 
     #[test]
     fn stale_choices_fail_before_dispatch_for_both_operations() {
-        let actions = Arc::new(Commands {
-            id: 2,
-            path: None,
-            bindings: Mutex::default(),
-        });
+        let actions = Arc::new(commands(2));
         let mut choice = actions.register(Binding::Local(ShellAction::Properties));
         choice.request_id = 1;
         assert_eq!(
@@ -461,6 +514,17 @@ mod tests {
             actions.expand(choice).recv_blocking().unwrap(),
             MenuPage::failed(1, ActionError::ExpiredChoice),
         );
+    }
+
+    fn commands(id: u64) -> Commands {
+        Commands::new(
+            id,
+            &Query {
+                kind: MenuKind::File,
+                extended: false,
+                items: vec![(r"C:\work\sample.txt".into(), MenuKind::File)],
+            },
+        )
     }
 
     fn hint() -> Hint {
@@ -518,5 +582,53 @@ mod tests {
         };
         assert!(!name.reusable(Path::new(r"C:\자료\검토.txt")));
         assert_eq!(caption("기획 && 검토(&N)\tAlt+N"), "기획 & 검토");
+    }
+
+    #[test]
+    fn queued_click_survives_popup_close_and_only_resolves_a_verified_live_verb() {
+        let commands = commands(9);
+        let (send, jobs) = async_channel::unbounded();
+        let original = hint();
+        let choice = commands.item(&original, None, &send).choice.unwrap();
+        let reply = commands.invoke(choice).unwrap();
+        drop(commands);
+        drop(send);
+        let Job::Invoke(Target::Predicted(wanted), finish) = jobs.try_recv().unwrap() else {
+            panic!("preview must queue a prediction");
+        };
+        assert!(jobs.is_empty() && reply.is_empty());
+        let other = Hint {
+            identity: Some(Identity::Classic("different".into())),
+            ..hint()
+        };
+        assert_eq!(
+            resolve_prediction([&other, &original].into_iter(), &wanted),
+            Some(1)
+        );
+        assert_eq!(resolve_prediction([&other].into_iter(), &wanted), None);
+        finish
+            .try_send(ActionResult::failed(ActionError::ExpiredChoice))
+            .unwrap();
+        assert_eq!(
+            reply.recv_blocking().unwrap().failure(),
+            Some(ActionError::ExpiredChoice)
+        );
+    }
+
+    #[test]
+    fn anonymous_submenus_can_be_inspected_but_not_invoked_and_duplicate_verbs_are_locked() {
+        let commands = commands(11);
+        let (send, _jobs) = async_channel::unbounded();
+        let branch = Hint {
+            identity: None,
+            submenu: true,
+            ..hint()
+        };
+        let rows = commands.rows(&[branch.clone(), hint(), hint()], None, &send);
+        assert!(rows[0].enabled);
+        assert!(!rows[0].visibility_key.is_empty());
+        assert!(rows[1..].iter().all(|row| row.visibility_key.is_empty()));
+        assert!(rows[1..].iter().all(|row| !row.enabled));
+        assert_eq!(resolve_prediction([&branch].into_iter(), &branch), None);
     }
 }

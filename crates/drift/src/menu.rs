@@ -3,12 +3,12 @@ mod artwork;
 mod layout;
 mod locations;
 mod render;
-use artwork::RowIcon;
+pub(crate) use artwork::RowIcon;
 use layout::{MenuSize, Wrap};
 #[cfg(feature = "onboarding")]
 pub(crate) use render::removal_demo;
 use std::{
-    cell::{Cell, RefCell},
+    cell::{Cell, OnceCell, RefCell},
     path::PathBuf,
     rc::Rc,
     sync::Arc,
@@ -96,6 +96,38 @@ enum Command {
     Run(MenuChoice),
 }
 
+pub(crate) fn builtin_icon(message: Message) -> RowIcon {
+    artwork::builtin_icon(message)
+}
+
+// Loading and editing preferences both keep the keys sorted. An ambiguous
+// shell command has no key and must always remain visible.
+pub(crate) fn command_visible(hidden: &[String], key: &str) -> bool {
+    key.is_empty() || hidden.binary_search_by(|id| id.as_str().cmp(key)).is_err()
+}
+
+// Shared by settings and the popup. Stable message IDs survive language changes.
+pub(crate) fn builtins() -> impl Iterator<Item = Message> {
+    FileAction::ALL
+        .into_iter()
+        .map(|action| action.binding().0)
+        .chain([
+            text::MENU_NEW_FOLDER,
+            text::MENU_OPEN,
+            text::MENU_OPEN_TAB,
+            text::MENU_OPEN_WITH,
+            text::MENU_REVEAL,
+            text::MENU_REFRESH,
+            text::MENU_ANALYZE,
+            text::MENU_ANALYZE_HERE,
+            text::MENU_PIN,
+            text::MENU_UNPIN,
+            text::WRAP_SECTION,
+            text::WRAP_GROUP,
+            text::MENU_PROPERTIES,
+        ])
+}
+
 fn local_actions(
     kind: MenuKind,
     pinned: Option<bool>,
@@ -148,7 +180,7 @@ pub struct MenuSession {
     return_focus: FocusHandle,
     _dismiss: Subscription,
     _load: Vec<Task<()>>,
-    contents: Rc<RefCell<Contents>>,
+    contents: Contents,
 }
 
 impl MenuSession {
@@ -160,7 +192,7 @@ impl MenuSession {
 
     #[cfg(test)]
     pub(crate) fn measurement(&self) -> (usize, bool, bool) {
-        let content = self.contents.borrow();
+        let content = &self.contents;
         (
             content
                 .groups
@@ -174,7 +206,7 @@ impl MenuSession {
     }
 
     pub fn is_loading(&self) -> bool {
-        self.contents.borrow().loading()
+        self.contents.loading()
     }
 }
 
@@ -192,9 +224,42 @@ struct Selection {
     kind: MenuKind,
     actions: Option<Arc<dyn MenuActions>>,
     icons: Rc<RefCell<std::collections::HashMap<u64, RowIcon>>>,
+    // Disabled layout slots can acquire a new button when a real row arrives.
+    // The original choice never becomes executable.
+    live_slots: Rc<OnceCell<Vec<MenuItem>>>,
 }
 
 impl Selection {
+    fn listen(
+        &self,
+        index: usize,
+        additional: async_channel::Receiver<MenuPage>,
+        window: &mut Window,
+        cx: &mut Context<Explorer>,
+    ) -> Task<()> {
+        let selection = self.clone();
+        let timeout = cx.background_executor().timer(LOOKUP_LIMIT);
+        cx.spawn_in(window, async move |view, cx| {
+            let mut deadline = std::pin::pin!(timeout);
+            loop {
+                let page = match select(std::pin::pin!(additional.recv()), deadline.as_mut()).await
+                {
+                    Either::Left((Ok(page), _)) if page.valid_for(selection.menu.as_u64()) => {
+                        Some(page)
+                    }
+                    _ => None,
+                };
+                let finished = page.as_ref().is_none_or(|page| !page.is_pending());
+                let received = view.update_in(cx, |view, window, cx| {
+                    view.receive_menu_page(&selection, index, page, window, cx)
+                });
+                if finished || received.is_err() {
+                    break;
+                }
+            }
+        })
+    }
+
     fn run(&self, command: Command, window: &mut Window, cx: &mut App) {
         let _ = self.owner.update(cx, |this, cx| {
             if !this
@@ -287,6 +352,7 @@ struct Contents {
     pending: usize,
     previewed: bool,
     failed: bool,
+    hidden: Vec<String>,
 }
 
 impl Contents {
@@ -297,33 +363,24 @@ impl Contents {
     fn status(&self) -> Option<Message> {
         if self.loading() {
             Some(text::MENU_LOADING_MORE)
-        } else if self.failed {
+        } else if self.failed && !self.previewed {
             Some(text::MENU_PARTIAL)
         } else {
             None
         }
     }
 
-    // PopupMenu::rebuild resets keyboard selection and closes submenus.
-    // A confirmation with an unchanged popup token needs no layout update.
-    fn update(&mut self, index: usize, page: MenuPage) -> bool {
-        let previous = self.status();
+    fn update(&mut self, index: usize, page: MenuPage) {
         if !page.is_pending() {
             self.pending -= 1;
         }
         self.failed |= page.failure().is_some();
-        let group = &mut self.groups[index];
-        for (old, new) in group.items.iter_mut().zip(&page.items) {
-            old.provisional = new.provisional;
-        }
-        let changed = group.items != page.items;
-        *group = page;
-        changed || self.status() != previous
+        self.groups[index] = page;
     }
 
     // The transport cannot report success. On interruption keep the last
     // visible confirmations and retire only the unresolved hints.
-    fn interrupt(&mut self, index: usize) -> bool {
+    fn interrupt(&mut self, index: usize) {
         let page = &self.groups[index];
         let failed = MenuPage::finished(
             page.request_id,
@@ -334,29 +391,47 @@ impl Contents {
                 .collect(),
             Some(ActionError::Interrupted),
         );
-        self.update(index, failed)
+        self.update(index, failed);
     }
 
-    fn rows(&self, request_id: u64) -> Vec<MenuItem> {
+    // Discovery and display share the same top-level rows. Deduplicate before
+    // filtering so hiding a command cannot expose a second provider's copy.
+    fn provider_rows(&self, index: usize) -> impl Iterator<Item = &MenuItem> {
         // The app and Shell can use different languages. A command already
         // promoted to the toolbar may arrive as either a leaf or a submenu.
+        self.groups[index].items.iter().filter(move |item| {
+            !self.toolbar.iter().any(|action| {
+                Locale::all()
+                    .any(|locale| item.label.eq_ignore_ascii_case(locale.text(action.label)))
+            }) && !self.groups[..index]
+                .iter()
+                .flat_map(|group| &group.items)
+                .any(|other| {
+                    (!other.provisional || item.provisional)
+                        && ((!item.visibility_key.is_empty()
+                            && item.visibility_key == other.visibility_key)
+                            || (item.label == other.label && item.submenu == other.submenu))
+                })
+        })
+    }
+
+    fn has_preview(&self) -> bool {
+        (1..self.groups.len()).any(|index| {
+            self.provider_rows(index)
+                .any(|row| command_visible(&self.hidden, &row.visibility_key))
+        })
+    }
+
+    fn rows(&self) -> Vec<MenuItem> {
         let mut rows: Vec<MenuItem> = Vec::new();
-        // Prefer an earlier provider for matching presentations. Never use text to invoke.
-        for (index, page) in self.groups.iter().enumerate() {
-            if page.request_id != request_id {
-                continue;
-            }
+        let count = if self.loading() {
+            self.groups.len().min(1)
+        } else {
+            self.groups.len()
+        };
+        for index in 0..count {
             let previous = rows.len();
-            for item in &page.items {
-                if self.toolbar.iter().any(|action| {
-                    Locale::all()
-                        .any(|locale| item.label.eq_ignore_ascii_case(locale.text(action.label)))
-                }) || rows[..previous]
-                    .iter()
-                    .any(|other| item.label == other.label && item.submenu == other.submenu)
-                {
-                    continue;
-                }
+            for item in self.provider_rows(index) {
                 let mut row = item.clone();
                 row.separator_before |= index != 0 && rows.len() == previous;
                 rows.push(row);
@@ -367,6 +442,62 @@ impl Contents {
 }
 
 impl Explorer {
+    fn receive_menu_page(
+        &mut self,
+        selection: &Selection,
+        index: usize,
+        page: Option<MenuPage>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session) = self
+            .menu_session
+            .as_mut()
+            .filter(|s| s.view.entity_id() == selection.menu)
+        else {
+            return;
+        };
+        let contents = &mut session.contents;
+        match page {
+            Some(page) => contents.update(index, page),
+            None => contents.interrupt(index),
+        }
+        // A different provider may still be busy when the user closes the
+        // menu. Remember confirmations independently of the display schedule.
+        self.settings.context_menu.observe(
+            contents.provider_rows(index),
+            selection.actions.as_ref(),
+            cx,
+        );
+        if contents.pending != 0 {
+            return;
+        }
+
+        if contents.previewed {
+            // Repainting a reserved button preserves the keyboard selection
+            // and all open submenus. Never rebuild a popup showing a preview.
+            let slots: Vec<_> = (1..contents.groups.len())
+                .flat_map(|index| contents.provider_rows(index))
+                .filter(|row| {
+                    row.preview_slot != 0
+                        && !row.provisional
+                        && command_visible(&contents.hidden, &row.visibility_key)
+                })
+                .cloned()
+                .collect();
+            if !slots.is_empty() && selection.live_slots.set(slots).is_ok() {
+                session.view.update(cx, |_, cx| cx.notify());
+            }
+        } else {
+            session.view.update(cx, |menu, cx| {
+                menu.rebuild(window, cx, |menu, window, cx| {
+                    contents.render(selection, menu, window, cx)
+                });
+            });
+            cx.notify();
+        }
+    }
+
     fn close_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(session) = self.menu_session.take() {
             if session.focus.contains_focused(window, cx) || window.focused(cx).is_none() {
@@ -590,19 +721,28 @@ impl Explorer {
                 kind,
                 actions,
                 icons: Default::default(),
+                live_slots: Default::default(),
             };
-            let previewed = groups.iter().skip(1).any(|page| !page.items.is_empty());
-            let contents = Rc::new(RefCell::new(Contents {
-                previewed,
+            let mut contents = Contents {
+                previewed: false,
                 toolbar,
                 first,
                 groups,
                 pending: replies.len(),
                 failed,
-            }));
+                hidden: this.settings.values.hidden_menu_commands.clone(),
+            };
+            contents.previewed = contents.has_preview();
+            if !contents.groups.is_empty() {
+                this.settings.context_menu.observe(
+                    contents.provider_rows(0),
+                    selection.actions.as_ref(),
+                    cx,
+                );
+            }
             popup.update(cx, |menu, cx| {
                 menu.rebuild(window, cx, |menu, window, cx| {
-                    contents.borrow().render(&selection, menu, window, cx)
+                    contents.render(&selection, menu, window, cx)
                 })
             });
             let dismiss = cx.subscribe_in(
@@ -616,49 +756,7 @@ impl Explorer {
             );
             let load = replies
                 .into_iter()
-                .map(|(index, additional)| {
-                    let weak = popup.downgrade();
-                    let selection = selection.clone();
-                    let contents = contents.clone();
-                    let timeout = cx.background_executor().timer(LOOKUP_LIMIT);
-                    cx.spawn_in(window, async move |view, cx| {
-                        let mut deadline = std::pin::pin!(timeout);
-                        loop {
-                            let page =
-                                match select(std::pin::pin!(additional.recv()), deadline.as_mut())
-                                    .await
-                                {
-                                    Either::Left((Ok(page), _)) if page.valid_for(id.as_u64()) => {
-                                        Some(page)
-                                    }
-                                    _ => None,
-                                };
-                            let finished = page.as_ref().is_none_or(|page| !page.is_pending());
-                            let Ok(changed) = weak.update_in(cx, |menu, window, cx| {
-                                let mut contents = contents.borrow_mut();
-                                let redraw = match page {
-                                    Some(page) => contents.update(index, page),
-                                    None => contents.interrupt(index),
-                                };
-                                if !redraw {
-                                    return false;
-                                }
-                                menu.rebuild(window, cx, |menu, window, cx| {
-                                    contents.render(&selection, menu, window, cx)
-                                });
-                                true
-                            }) else {
-                                break;
-                            };
-                            if changed {
-                                let _ = view.update(cx, |_, cx| cx.notify());
-                            }
-                            if finished {
-                                break;
-                            }
-                        }
-                    })
-                })
+                .map(|(index, additional)| selection.listen(index, additional, window, cx))
                 .collect();
             let focus = popup.read(cx).focus_handle(cx);
             focus.focus(window, cx);
@@ -678,7 +776,7 @@ impl Explorer {
 }
 
 #[test]
-fn cached_menu_avoids_loading_and_selection_reset_and_retires_unconfirmed_rows() {
+fn timeout_retires_unconfirmed_rows_only_from_the_live_list() {
     let item = |token, provisional| MenuItem {
         choice: Some(MenuChoice {
             request_id: 1,
@@ -697,13 +795,14 @@ fn cached_menu_avoids_loading_and_selection_reset_and_retires_unconfirmed_rows()
         pending: 1,
         previewed: true,
         failed: false,
+        ..Default::default()
     };
     assert_eq!(contents.status(), None);
     page.items[0].provisional = false;
-    assert!(!contents.update(0, page));
-    assert!(contents.interrupt(0));
+    contents.update(0, page);
+    contents.interrupt(0);
     assert_eq!(contents.groups[0].items, [item(1, false)]);
-    assert_eq!(contents.status(), Some(text::MENU_PARTIAL));
+    assert_eq!(contents.status(), None);
 }
 
 #[test]
@@ -733,10 +832,11 @@ fn toolbar_owns_new_folder_across_cached_and_live_menu_groups() {
         pending: 2,
         previewed: true,
         failed: false,
+        ..Default::default()
     };
     assert_eq!(
         contents
-            .rows(13)
+            .rows()
             .iter()
             .map(|r| r.label.as_str())
             .collect::<Vec<_>>(),
@@ -750,7 +850,7 @@ fn toolbar_owns_new_folder_across_cached_and_live_menu_groups() {
             command("새로 만들기", true, false),
         ]),
     );
-    let rows = contents.rows(13);
+    let rows = contents.rows();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].label, "새로 만들기");
     assert!(rows[0].submenu);

@@ -53,28 +53,7 @@ fn command_row(
 ) -> PopupMenuItem {
     let name = label.clone();
     PopupMenuItem::element(move |window, _cx| {
-        let height = wrap.map_or(ROW_HEIGHT * zoom(window), |w| w.height);
-        let row = div()
-            .flex()
-            .items_center()
-            .flex_1()
-            .min_w(px(0.))
-            .min_h(height)
-            // Match the kit's submenu icon-to-label gap.
-            .gap_x_1()
-            .cursor(if enabled {
-                CursorStyle::Arrow
-            } else {
-                CursorStyle::OperationNotAllowed
-            })
-            .child(icon.render(enabled))
-            .child(
-                layout::label()
-                    .flex_1()
-                    .min_w(px(0.))
-                    .when_some(wrap, |el, w| el.max_w(w.limit))
-                    .child(name.clone()),
-            );
+        let row = command_body(&name, enabled, &icon, wrap, window);
         match &hint {
             RowHint::None => row,
             RowHint::Shortcut(key) => {
@@ -103,7 +82,95 @@ fn command_row(
     .disabled(!enabled)
 }
 
+fn command_body(
+    label: &str,
+    enabled: bool,
+    icon: &RowIcon,
+    wrap: Option<Wrap>,
+    window: &Window,
+) -> gpui_kit::Div {
+    div()
+        .flex()
+        .items_center()
+        .flex_1()
+        .min_w(px(0.))
+        .min_h(wrap.map_or(ROW_HEIGHT * zoom(window), |w| w.height))
+        // Match the kit's submenu icon-to-label gap.
+        .gap_x_1()
+        .cursor(if enabled {
+            CursorStyle::Arrow
+        } else {
+            CursorStyle::OperationNotAllowed
+        })
+        .child(icon.render(enabled))
+        .child(
+            layout::label()
+                .flex_1()
+                .min_w(px(0.))
+                .when_some(wrap, |el, w| el.max_w(w.limit))
+                .child(label.to_owned()),
+        )
+}
+
 impl Selection {
+    // A cached leaf without a unique native ID has no click handler. Paint a
+    // fresh control in the same space once the provider supplies a live choice.
+    fn live_slot(
+        &self,
+        slot: u64,
+        label: String,
+        checked: bool,
+        icon: RowIcon,
+        wrap: Option<Wrap>,
+        menu_focus: FocusHandle,
+    ) -> PopupMenuItem {
+        let selection = self.clone();
+        PopupMenuItem::element(move |window, _| {
+            let choice = selection.live_slots.get().and_then(|rows| {
+                rows.iter()
+                    .find(|row| {
+                        row.preview_slot == slot && row.label == label && row.checked == checked
+                    })
+                    .and_then(|row| row.choice)
+            });
+            let menu_focus = menu_focus.clone();
+            Button::new(("menu-live", slot))
+                .ghost()
+                .w_full()
+                .p_0()
+                .h_auto()
+                .disabled(choice.is_none())
+                .tab_stop(choice.is_some())
+                .accessibility_label(label.clone())
+                .child(command_body(&label, choice.is_some(), &icon, wrap, window))
+                .when_some(choice, |button, choice| {
+                    let selection = selection.clone();
+                    let keyboard = selection.clone();
+                    let up = menu_focus.clone();
+                    let down = menu_focus;
+                    button
+                        .on_action(move |_: &SelectUp, window, cx| {
+                            up.focus(window, cx);
+                            cx.propagate();
+                        })
+                        .on_action(move |_: &SelectDown, window, cx| {
+                            down.focus(window, cx);
+                            cx.propagate();
+                        })
+                        .on_action(move |_: &Confirm, window, cx| {
+                            keyboard.run(Command::Run(choice), window, cx);
+                        })
+                        .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
+                            selection.run(Command::Run(choice), window, cx)
+                        })
+                })
+        })
+        .icon(Icon::empty().hidden().invisible())
+        .checked(checked)
+        .disabled(true)
+    }
+
     fn row(
         &self,
         label: String,
@@ -328,14 +395,19 @@ impl Selection {
                 } else {
                     RowIcon::provided(item, choice, self.actions.as_ref(), cx)
                 };
-                menu = menu.item(self.row(
-                    label,
-                    item.enabled,
-                    item.checked,
-                    Command::Run(choice),
-                    icon,
-                    wrap,
-                ));
+                let focus = menu.focus_handle(cx);
+                menu = menu.item(if item.provisional && item.preview_slot != 0 {
+                    self.live_slot(item.preview_slot, label, item.checked, icon, wrap, focus)
+                } else {
+                    self.row(
+                        label,
+                        item.enabled,
+                        item.checked,
+                        Command::Run(choice),
+                        icon,
+                        wrap,
+                    )
+                });
             }
         }
         menu
@@ -350,25 +422,53 @@ impl Contents {
         window: &mut Window,
         cx: &mut Context<PopupMenu>,
     ) -> PopupMenu {
-        let rows = self.rows(selection.menu.as_u64());
-        let labels = self
+        let mut rows = self.rows();
+        let toolbar: Vec<_> = self
+            .toolbar
+            .iter()
+            .copied()
+            .filter(|item| command_visible(&self.hidden, item.label.id()))
+            .collect();
+        let first: Vec<_> = self
             .first
+            .iter()
+            .copied()
+            .filter(|(name, _)| command_visible(&self.hidden, name.id()))
+            .collect();
+        let mut separator = false;
+        let mut preceded = !first.is_empty();
+        rows.retain_mut(|item| {
+            separator |= item.separator_before;
+            if !command_visible(&self.hidden, &item.visibility_key) {
+                return false;
+            }
+            item.separator_before = std::mem::take(&mut separator) && preceded;
+            preceded = true;
+            true
+        });
+        let labels = first
             .iter()
             .map(|(name, _)| selection.locale.text(*name))
             .chain(rows.iter().map(|i| i.label.as_str()));
-        let status = self.status().map(|message| selection.locale.text(message));
-        let toolbar_labels = self
-            .toolbar
+        let any = !toolbar.is_empty() || !first.is_empty() || !rows.is_empty();
+        let status = self
+            .status()
+            .or_else(|| (!any).then_some(text::MENU_UNAVAILABLE))
+            .map(|message| selection.locale.text(message));
+        let toolbar_labels = toolbar
             .iter()
             .map(|action| selection.locale.text(action.label));
         let toolbar_width = layout::toolbar_width(window, toolbar_labels);
         let size = MenuSize::root(window, cx, toolbar_width, labels.chain(status));
         let focus = menu.focus_handle(cx);
-        menu = size
-            .apply(menu)
-            .item(selection.toolbar(&self.toolbar, toolbar_width, focus))
-            .separator();
-        for &(message, command) in &self.first {
+        menu = size.apply(menu);
+        if !toolbar.is_empty() {
+            menu = menu.item(selection.toolbar(&toolbar, toolbar_width, focus));
+            if !first.is_empty() || !rows.is_empty() {
+                menu = menu.separator();
+            }
+        }
+        for &(message, command) in &first {
             let label = selection.locale.text(message);
             let enabled = match command {
                 Command::File(FileAction::Paste) => selection.can_paste,
@@ -384,18 +484,20 @@ impl Contents {
                 size.wrap(window, label),
             ));
         }
-        let menu = selection.append(menu, &rows, &size, window, cx);
+        menu = selection.append(menu, &rows, &size, window, cx);
         if let Some(label) = status {
-            menu.separator().item(command_row(
+            if any {
+                menu = menu.separator();
+            }
+            menu = menu.item(command_row(
                 label.into(),
                 false,
                 false,
                 RowIcon::Empty,
                 size.wrap(window, label),
                 RowHint::None,
-            ))
-        } else {
-            menu
+            ));
         }
+        menu
     }
 }

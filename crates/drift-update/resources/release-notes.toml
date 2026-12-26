@@ -1,5 +1,24 @@
 # Add one bilingual entry with each user-visible change. At release time
 # rename [unreleased] to ["x.y.z"]. Keep published entries unchanged.
+["0.14.0"]
+features = [
+  { ko = "설정 → 컨텍스트 메뉴를 다른 버튼과 같은 테두리가 있는 기본 명령·확장 명령 탭으로 나누고, 명령마다 우클릭 메뉴와 같은 아이콘을 행 가운데에 표시합니다.", en = "Settings → Context menu is split into bordered Built-in commands and Extension commands tabs, with each command centered in its row beside the same icon as the right-click menu." },
+  { ko = "설정 → 컨텍스트 메뉴에서 명령을 검색하고 체크를 해제하면 다음 우클릭부터 숨깁니다. 기본값은 모두 표시이며 단축키는 그대로 작동합니다.", en = "In Settings → Context menu, search for a command and uncheck it to hide it the next time you right-click. All commands are visible by default. Keyboard shortcuts still work." },
+  { ko = "파일·폴더·빈 공간을 우클릭하면 확인된 확장 명령이 설정 → 컨텍스트 메뉴에 추가됩니다. 파일명에 따라 달라지는 명령은 ‘{파일명}.zip 만들기’처럼 한 항목으로 표시됩니다.", en = "Right-click files, folders or empty space to add the extension commands found there to Settings → Context menu. Commands that vary by filename appear as a single entry, such as “Create {filename}.zip”." },
+  { ko = "설정 → 컨텍스트 메뉴 → 기본값 복원을 누르면 발견한 확장 명령 목록은 유지하고 숨긴 명령을 모두 다시 표시합니다.", en = "Choose Settings → Context menu → Restore defaults to show all hidden commands and keep the list of discovered extensions." },
+]
+improvements = [
+  { ko = "우클릭 메뉴 미리보기는 확장 응답이 와도 배치를 유지합니다. 새로 확인된 명령은 다음에 열 때 반영하고, 미리보기가 없으면 확장 명령을 모아 한 번에 표시합니다.", en = "Context menu previews keep their layout as extensions respond. Newly found commands appear the next time you open the menu. Without a preview, extension commands appear together." },
+  { ko = "미리 표시된 확장 명령을 클릭하면 현재 대상에서 확인한 뒤 실행합니다. 고유 식별자가 없는 실행 명령은 조회가 끝나고 활성화되면 선택할 수 있습니다.", en = "Click a previewed extension command to run it once verified for the current selection. Commands without a unique ID become selectable when the lookup confirms them." },
+]
+fixes = [
+  { ko = "다른 파일의 미리보기에서 압축 등 파일별 명령이 빠진 경우, 첫 우클릭에서 조회가 끝나면 해당 명령이 표시됩니다.", en = "If a shared preview omits file-specific commands such as creating an archive, they now appear in the first menu once the lookup finishes." },
+  { ko = "파일명과 앱 이름이 같아도 ‘Open with Code’ 같은 확장 명령의 이름과 숨김 설정을 유지합니다.", en = "Extension commands such as “Open with Code” keep their names and visibility when the filename matches the app name." },
+  { ko = "설정 → 컨텍스트 메뉴에서 숨긴 묶기 명령은 여러 로케이션을 우클릭해도 표시되지 않습니다.", en = "Grouping commands hidden in Settings → Context menu stay hidden when you right-click multiple locations." },
+  { ko = "이름 바꾸기를 숨기면 섹션과 그룹에서도 숨겨집니다. 섹션 색상은 계속 선택할 수 있습니다.", en = "Hiding Rename also hides it for sections and groups. Section color remains available." },
+  { ko = "설정 → 모양의 디자인 세부 설정 분류 버튼을 다른 설정 버튼과 같은 테두리와 선택 배경으로 표시합니다.", en = "Design section buttons in Settings → Appearance now show the same border and selected background as other settings buttons." },
+]
+
 ["0.13.1"]
 improvements = [
   { ko = "공간 사용량 분석을 시작하면 트리와 표가 바로 표시됩니다. 확인된 폴더를 펼치고 이동하거나 열 제목을 눌러 정렬할 수 있습니다.", en = "Space analysis opens with the folder tree and table in place. Expand and browse discovered folders or click a column header to sort." },

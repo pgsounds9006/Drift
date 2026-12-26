@@ -241,6 +241,21 @@ fn design_controls_preview_persist_and_reset_only_visual_overrides(cx: &mut Test
         assert!(w.try_find("settings-tab-tint").is_none());
         w.click("toggle-design", cx);
         w.render_frame(cx);
+        let section = w.find("settings-tab-area");
+        assert_eq!(section.selected(), Some(true));
+        let bounds = section.bounds();
+        assert!(w.find("toggle-design").bounds().bottom() < bounds.top());
+        let painted = bounds.scale(w.scale_factor());
+        assert!(
+            w.painted_quads().iter().any(|quad| {
+                quad.bounds == painted
+                    && quad.border_widths.top.0 > 0.
+                    && quad.border_widths.left.0 > 0.
+                    && quad.border_widths.right.0 > 0.
+                    && quad.border_widths.bottom.0 > 0.
+            }),
+            "design section button has no border"
+        );
         w.click("settings-tab-tint", cx);
     })
     .unwrap();

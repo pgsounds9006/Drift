@@ -5,10 +5,7 @@ use crate::{
     settings::config,
 };
 use drift_core::v1::{ActionError, ControlBinding, Keymap, control_binding::Command};
-use gpui_kit::{
-    AppContext, Context, Entity, Focusable, KeyDownEvent, Subscription, Window,
-    component::input::{InputEvent, InputState},
-};
+use gpui_kit::{Context, KeyDownEvent, Window};
 use std::{collections::BTreeMap, rc::Rc};
 use toml_edit::{Array, DocumentMut, Item, Table};
 
@@ -81,9 +78,8 @@ impl Slot {
     }
 }
 
+#[derive(Default)]
 pub(crate) struct Editor {
-    pub input: Entity<InputState>,
-    _subscription: Subscription,
     pub recording: Option<(Slot, usize)>,
     pub candidate: Option<(String, Keymap)>,
     pub problem: Option<(Slot, String)>,
@@ -92,10 +88,7 @@ pub(crate) struct Editor {
 
 impl Editor {
     pub fn cancel(&mut self) {
-        self.recording = None;
-        self.candidate = None;
-        self.problem = None;
-        self.reset_all = false;
+        *self = Self::default();
     }
 }
 
@@ -178,43 +171,6 @@ fn encode(source: Option<&[u8]>, before: &Keymap, next: &Keymap) -> Result<Vec<u
 }
 
 impl Explorer {
-    pub(crate) fn mount_keyboard(
-        &mut self,
-        visible: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let keyboard = &mut self.settings.keyboard;
-        if !visible {
-            keyboard.editor = None;
-        } else if keyboard.editor.is_none() {
-            let label = self.locale.text(text::KEYBOARD_SEARCH);
-            let input = cx.new(|cx| InputState::new(window, cx).placeholder(label));
-            crate::platform::redraw_on_change(&input, window, cx);
-            let subscription = cx.subscribe(&input, |this, _, event: &InputEvent, cx| {
-                if matches!(
-                    event,
-                    InputEvent::Focus | InputEvent::Change | InputEvent::Blur
-                ) {
-                    if matches!(event, InputEvent::Focus)
-                        && let Some(editor) = &mut this.settings.keyboard.editor
-                    {
-                        editor.cancel();
-                    }
-                    cx.notify();
-                }
-            });
-            keyboard.editor = Some(Editor {
-                input,
-                _subscription: subscription,
-                recording: None,
-                candidate: None,
-                problem: None,
-                reset_all: false,
-            });
-        }
-    }
-
     pub(crate) fn begin_binding(
         &mut self,
         target: Option<(Slot, usize)>,
@@ -250,14 +206,6 @@ impl Explorer {
         let stroke = &event.keystroke;
         let plain = stroke.modifiers == Default::default();
         let escape = plain && stroke.key == "escape";
-        let input = editor.input.read(cx);
-        if input.focus_handle(cx).is_focused(window) {
-            if escape && !input.is_composing() {
-                self.focus.focus(window, cx);
-                cx.stop_propagation();
-            }
-            return true;
-        }
         if editor.recording.is_none() && !editor.reset_all {
             return false;
         }

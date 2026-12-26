@@ -88,6 +88,7 @@ message Preferences {
   // Absent uses all visible columns. Zero ends at the name.
   optional uint32 drag_extra_width = 19;
   bool name_ellipsis_at_end = 20; // Default: keep both ends of long file and folder names.
+  repeated string hidden_menu_commands = 21;
 }
 
 // Decode this projection from the same legacy bytes as Preferences.

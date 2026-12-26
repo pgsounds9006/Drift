@@ -350,6 +350,19 @@ impl Explorer {
             cx.notify();
             return;
         }
+        if let Some(search) = &self.settings.command_search
+            && let input = search.input.read(cx)
+            && input.focus_handle(cx).is_focused(window)
+        {
+            if event.keystroke.key == "escape"
+                && event.keystroke.modifiers == Default::default()
+                && !input.is_composing()
+            {
+                self.focus.focus(window, cx);
+                cx.stop_propagation();
+            }
+            return;
+        }
         if self.page == Some(InternalPage::Shortcuts) && self.keyboard_editor_key(event, window, cx)
         {
             return;

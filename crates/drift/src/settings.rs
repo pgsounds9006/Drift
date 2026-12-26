@@ -1,5 +1,7 @@
 //! Persisted preferences. Page navigation belongs to the window.
 mod config;
+mod context_menu;
+pub(crate) use context_menu::MenuTab;
 pub(crate) mod design;
 mod folders;
 pub(crate) mod keyboard;
@@ -17,6 +19,7 @@ use gpui_kit::{
     component::{
         ActiveTheme,
         color_picker::{ColorPickerEvent, ColorPickerState},
+        input::{InputEvent, InputState},
         slider::{SliderEvent, SliderState},
     },
     rgb,
@@ -33,8 +36,18 @@ pub(crate) const SCALES: [u32; 5] = [80, 90, 100, 110, 125];
 pub(crate) const MAX_DRAG_EXTRA_WIDTH: u32 = 64;
 pub const DEFAULT_STRENGTH: u32 = 35;
 
+// Only the current settings page owns a search box. Switching pages drops
+// both the query and its subscription, including any ongoing IME composition.
+pub(crate) struct CommandSearch {
+    pub input: Entity<InputState>,
+    pub label: Message,
+    _subscription: Subscription,
+}
+
 #[derive(Default)]
 pub struct Settings {
+    pub(crate) context_menu: context_menu::ContextMenu,
+    pub(crate) command_search: Option<CommandSearch>,
     pub(crate) folders: folders::Folders,
     pub(crate) keyboard: keyboard::Keyboard,
     pub values: Preferences,
@@ -75,6 +88,7 @@ impl Settings {
             ..Self::default()
         };
         if let Some(shortcuts) = shortcuts {
+            settings.context_menu = context_menu::ContextMenu::load(shortcuts);
             settings.keyboard.path = Some(shortcuts.sibling_path(config::FILE));
             settings.read();
             match folders::Folders::load(shortcuts) {
@@ -189,8 +203,8 @@ impl Explorer {
         if self.settings.keyboard.saving {
             return;
         }
-        self.settings.keyboard.editor = None;
-        self.mount_keyboard(self.page == Some(InternalPage::Shortcuts), window, cx);
+        self.settings.command_search = None;
+        self.mount_command_search(self.page, window, cx);
         let before = self.settings.values.folders_first;
         if self.settings.read() {
             self.settings.configure_updates(cx);
@@ -286,6 +300,11 @@ impl Explorer {
         }
         self.locale = locale;
         locale.activate_components();
+        if let Some(search) = &self.settings.command_search {
+            search.input.update(cx, |input, cx| {
+                input.set_placeholder(locale.text(search.label), window, cx)
+            });
+        }
         for (_, listing) in self.tabs.entries() {
             if let Some(field) = &listing.field {
                 let placeholder = if listing.is_history() {
@@ -388,6 +407,56 @@ impl Explorer {
         }
     }
 
+    fn mount_command_search(
+        &mut self,
+        page: Option<InternalPage>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let label = match page {
+            Some(InternalPage::Shortcuts) => text::KEYBOARD_SEARCH,
+            Some(InternalPage::ContextMenu) => text::SETTINGS_MENU_SEARCH,
+            _ => {
+                self.settings.command_search = None;
+                self.settings.keyboard.editor = None;
+                return;
+            }
+        };
+        if self
+            .settings
+            .command_search
+            .as_ref()
+            .is_some_and(|s| s.label == label)
+        {
+            return;
+        }
+        self.settings.keyboard.editor =
+            (page == Some(InternalPage::Shortcuts)).then(keyboard::Editor::default);
+        if page == Some(InternalPage::ContextMenu) {
+            self.settings.context_menu.refresh(cx);
+        }
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder(self.locale.text(label)));
+        platform::redraw_on_change(&input, window, cx);
+        let subscription = cx.subscribe(&input, |this, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Focus)
+                && let Some(editor) = &mut this.settings.keyboard.editor
+            {
+                editor.cancel();
+            }
+            if matches!(
+                event,
+                InputEvent::Focus | InputEvent::Change | InputEvent::Blur
+            ) {
+                cx.notify();
+            }
+        });
+        self.settings.command_search = Some(CommandSearch {
+            input,
+            label,
+            _subscription: subscription,
+        });
+    }
+
     pub(crate) fn settings_controls(
         &mut self,
         page: Option<InternalPage>,
@@ -395,7 +464,7 @@ impl Explorer {
         cx: &mut Context<Self>,
     ) {
         self.watch_index_progress(cx);
-        self.mount_keyboard(page == Some(InternalPage::Shortcuts), window, cx);
+        self.mount_command_search(page, window, cx);
         if page == Some(InternalPage::Files) {
             if self.settings.drag_slider.is_none() {
                 self.mount_drag_slider(cx);

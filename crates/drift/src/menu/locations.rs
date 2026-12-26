@@ -24,7 +24,6 @@ impl Explorer {
     ) {
         let locale = self.locale;
         let mut actions = Vec::new();
-        let mut colors = None;
         let mut members = Vec::new();
         let mut can_wrap = false;
         if let Some(id) = target {
@@ -32,6 +31,7 @@ impl Explorer {
                 return;
             };
             let parent = item.parent;
+            let section = item.group.as_ref().is_some_and(|group| group.section);
             members = self.tree.members_for(id);
             let single = members.len() == 1;
             if single {
@@ -40,7 +40,7 @@ impl Explorer {
                 };
                 actions.push((text::FILE_RENAME, Action::Rename(id)));
                 if group.section {
-                    colors = Some((id, group.color));
+                    actions.push((text::SECTION_COLOR, Action::Color(id, group.color)));
                 }
                 if self.tree.shortcut_state().can_group(id, &[]) {
                     actions.push((
@@ -62,7 +62,7 @@ impl Explorer {
                     ));
                 }
             }
-            if !item.group.as_ref().is_some_and(|g| g.section) {
+            if !section {
                 can_wrap = self.tree.shortcut_state().can_group(parent, &members);
                 if parent == 0 {
                     actions.push((
@@ -82,7 +82,7 @@ impl Explorer {
                 ));
             }
             if single {
-                let label = if colors.is_some() {
+                let label = if section {
                     text::REMOVE_SECTION
                 } else {
                     text::REMOVE_GROUP
@@ -105,6 +105,8 @@ impl Explorer {
                 },
             ));
         }
+        let hidden = &self.settings.values.hidden_menu_commands;
+        actions.retain(|(label, _)| command_visible(hidden, label.id()));
         if members.len() <= 1 {
             self.tree.clear_marks();
             self.tree.select_shortcut(target, cx);
@@ -164,35 +166,35 @@ impl Explorer {
                     });
                 })
             };
+            if actions.is_empty() {
+                let label = locale.text(text::MENU_UNAVAILABLE);
+                return MenuSize::root(window, cx, px(0.), [label].into_iter())
+                    .apply(menu)
+                    .item(PopupMenuItem::new(label).disabled(true));
+            }
             let labels = actions.iter().map(|(label, _)| locale.text(*label));
             let mut menu = MenuSize::root(window, cx, px(0.), labels).apply(menu);
             for (label, action) in actions {
+                if let Action::Color(id, current) = action {
+                    let color_row = row.clone();
+                    menu = menu.submenu(locale.text(label), window, cx, move |menu, w, cx| {
+                        let labels = SECTION_COLORS.iter().map(|&(name, ..)| locale.text(name));
+                        let mut menu = MenuSize::child(w, cx, labels).apply(menu);
+                        for (index, (name, ..)) in SECTION_COLORS.into_iter().enumerate() {
+                            menu = menu.item(
+                                color_row(name, Action::Color(id, index as u32))
+                                    .checked(index == current as usize % SECTION_COLORS.len()),
+                            );
+                        }
+                        menu
+                    });
+                    continue;
+                }
                 if matches!(action, Action::Ungroup(_)) {
                     menu = menu.separator();
                 }
                 let disabled = matches!(action, Action::Wrap { .. }) && !can_wrap;
                 menu = menu.item(row(label, action).disabled(disabled));
-                if matches!(action, Action::Rename(_))
-                    && let Some((id, current)) = colors
-                {
-                    let color_row = row.clone();
-                    menu = menu.submenu(
-                        locale.text(text::SECTION_COLOR),
-                        window,
-                        cx,
-                        move |menu, w, cx| {
-                            let labels = SECTION_COLORS.iter().map(|&(name, ..)| locale.text(name));
-                            let mut menu = MenuSize::child(w, cx, labels).apply(menu);
-                            for (index, (name, ..)) in SECTION_COLORS.into_iter().enumerate() {
-                                menu = menu.item(
-                                    color_row(name, Action::Color(id, index as u32))
-                                        .checked(index == current as usize % SECTION_COLORS.len()),
-                                );
-                            }
-                            menu
-                        },
-                    );
-                }
             }
             menu
         });
