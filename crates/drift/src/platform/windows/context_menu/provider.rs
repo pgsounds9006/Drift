@@ -65,12 +65,26 @@ impl Request {
         {
             let hints = session.hints();
             let mut rows = actions.rows(&hints, Some(0), &send);
+            if session.failure.is_none() {
+                for (hint, old) in &self.preview {
+                    let index = if hint.identity.is_none() {
+                        scoped::unique(&hints, hint)
+                    } else {
+                        prediction::resolve_prediction(hints.iter(), hint)
+                    };
+                    actions.reconcile(old.choice, index.and_then(|i| rows[i].choice));
+                }
+            }
             match_classic_rows(&mut self.preview, &hints, &mut rows);
             let page = MenuPage::finished(self.id, rows, session.failure);
             if page.failure().is_none() {
-                self.save(Source::Classic, hints, true);
+                self.save(Source::Classic, hints.clone(), true);
             }
-            let _ = self.updates.try_send(page);
+            if self.updates.try_send(page).is_ok() && session.failure.is_none() {
+                self.cache
+                    .scoped
+                    .learn(&self.key, self.query.clone(), hints);
+            }
         }
         drop(send);
         let place = self.place;
@@ -118,10 +132,7 @@ fn match_classic_rows(preview: &mut Vec<(Hint, MenuItem)>, hints: &[Hint], rows:
             // No native identity: keep the new live choice. Only its place in
             // the layout is reusable, never a click on the disabled preview.
             item.preview_slot = old.preview_slot;
-        } else if old.enabled
-            && hint.identity.is_some()
-            && hints.iter().filter(|h| h.identity == hint.identity).count() == 1
-        {
+        } else if old.enabled && prediction::resolve_prediction(hints.iter(), hint).is_some() {
             item.choice = old.choice;
         }
     }
@@ -159,6 +170,8 @@ impl Batch {
                 state.rows[index] = Some((hint, item));
             } else if handlers.incomplete {
                 state.unverified.push(hint);
+            } else if let Some(actions) = request.actions.upgrade() {
+                actions.reconcile(item.choice, None);
             }
         }
         Self {
@@ -196,6 +209,16 @@ impl Batch {
         state.remaining -= 1;
         let previous = state.rows[index].take();
         let changed = previous.is_some() || matches!(result, Ok(Some(_)));
+        if let Some((old, preview)) = &previous
+            && let Ok(actual) = &result
+            && let Some(actions) = self.request.actions.upgrade()
+        {
+            let live = actual.as_ref().and_then(|(hint, row)| {
+                prediction::resolve_prediction(std::iter::once(hint), old)?;
+                row.choice
+            });
+            actions.reconcile(preview.choice, live);
+        }
         state.rows[index] = match result {
             Ok(Some((hint, mut item))) => {
                 if let Some((old, preview)) = previous
@@ -277,10 +300,10 @@ impl Provider {
         }
     }
 
-    pub(super) fn packaged(cache: Arc<Cache>) -> Self {
+    pub(super) fn packaged(cache: Arc<Cache>, catalog: Arc<packaged::Catalog>) -> Self {
         Self {
             workers: sta::Pool::new("drift-packaged", 3),
-            catalog: Some(Arc::default()),
+            catalog: Some(catalog),
             cache,
         }
     }
@@ -371,8 +394,13 @@ mod tests {
     fn native_menu_snapshots() {
         let dir = tempfile::tempdir().unwrap();
         let cache = Cache::new(None);
+        let catalog = Arc::new(packaged::Catalog::default());
+        let workers = sta::Pool::new("drift-test-click", 2);
         let providers = [
-            ("packaged", Provider::packaged(cache.clone())),
+            (
+                "packaged",
+                Provider::packaged(cache.clone(), catalog.clone()),
+            ),
             ("classic", Provider::classic(cache.clone())),
         ];
         let mut prior = HashMap::new();
@@ -398,20 +426,23 @@ mod tests {
                 _ => Query::from_items(&[crate::filesystem::item_target(&path, false)], false)
                     .unwrap(),
             });
-            let actions = Arc::new(Commands::new(id, &query));
             let (tx, rx) = std::sync::mpsc::channel();
             let start = Instant::now();
             let preview = cache.preview(&query, Locale::english());
+            let place = Invocation {
+                hwnd: 0,
+                at: POINT::default(),
+            };
+            let plan = execution::Plan {
+                place,
+                query: query.clone(),
+                workers: workers.clone(),
+                catalog: catalog.clone(),
+                classic: preview.scoped.clone(),
+            };
+            let actions = Arc::new(Commands::new(id, &query, Some(plan)));
             for &(name, ref provider) in &providers {
-                let section = provider.load(
-                    Some(Invocation {
-                        hwnd: 0,
-                        at: POINT::default(),
-                    }),
-                    query.clone(),
-                    &preview,
-                    &actions,
-                );
+                let section = provider.load(Some(place), query.clone(), &preview, &actions);
                 assert!(section.preview.items.iter().all(|item| item.provisional
                     && item.choice.is_some_and(|choice| choice.request_id == id)));
                 let tx = tx.clone();
@@ -493,7 +524,7 @@ mod tests {
             extended: false,
             items: vec![(r"C:\private\example.txt".into(), MenuKind::File)],
         };
-        let commands = Commands::new(17, &query);
+        let commands = Commands::new(17, &query, None);
         let route = Route::new();
         let item = |title: &str, verb: Option<&str>| Hint {
             identity: verb.map(|v| Identity::Classic(v.into())),

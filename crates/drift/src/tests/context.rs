@@ -115,7 +115,11 @@ fn locations_history_and_settings_are_distinct_memory_snapshots(cx: &mut TestApp
             else {
                 panic!()
             };
-            for (name, chord) in [("tab_1", "Ctrl+1"), ("location_1", "Alt+1")] {
+            for (name, chord) in [
+                ("tab_1", "Ctrl+1"),
+                ("location_1", "Alt+1"),
+                ("launch", "Win+Alt+E"),
+            ] {
                 assert!(
                     settings
                         .bindings

@@ -31,6 +31,12 @@ message CopyInto {
   PathValue destination = 2;
 }
 
+// Copy the current window's offered files that have no source paths. Only
+// valid once, while the host is delivering this drop. Never replay or paste.
+message ImportDrop {
+  PathValue destination = 1;
+}
+
 // An internal drag captures the selected entries at pickup and resolves the
 // destination and effect at release. Never infer a move from an absent effect.
 message DropItems {
@@ -134,7 +140,16 @@ message FileTransfer {
     TrashItems restore = 7; // Resolve the original destination. Never overwrite.
     TrashItems purge = 8; // Confirm permanent removal of this exact group.
     ReturnItems return_items = 9;
+    ImportDrop import_drop = 10;
   }
+}
+
+// Optional, replaceable snapshots for one transfer. The units are relative
+// work within this request, not necessarily bytes or items. Totals can be
+// revised. Zero total means indeterminate. Only TransferResult ends the work.
+message TransferProgress {
+  uint32 completed = 1;
+  uint32 total = 2;
 }
 
 // The result describes termination. The receipt describes confirmed changes,

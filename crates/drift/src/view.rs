@@ -234,6 +234,24 @@ fn folder_error(error: DirectoryError) -> Message {
     }
 }
 
+fn proportion_bar(fraction: f64, p: Palette) -> Canvas<()> {
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let radius = bounds.size.height * 0.5;
+            window.paint_quad(fill(bounds, p.states.hover).corner_radii(radius));
+            if fraction > 0. {
+                let mut bar = bounds;
+                bar.size.width *= fraction.min(1.) as f32;
+                window.paint_quad(
+                    fill(bar, p.dim.opacity(0.75)).corner_radii(radius.min(bar.size.width * 0.5)),
+                );
+            }
+        },
+    )
+    .h(px(6.) * p.zoom)
+}
+
 fn status_text(id: &'static str, label: impl Into<SharedString>) -> Stateful<Div> {
     let label = label.into();
     div()
@@ -863,18 +881,9 @@ impl Render for Explorer {
                                 })),
                         )
                     })
-                    .when(
-                        self.transferring() && self.feedback.notice().is_none(),
-                        |el| {
-                            el.child(
-                                status_text(
-                                    "transfer-progress",
-                                    self.locale.text(text::TRANSFER_RUNNING),
-                                )
-                                .test_support(),
-                            )
-                        },
-                    )
+                    .when(self.transferring(), |bar| {
+                        bar.child(self.transfer_status(p))
+                    })
                     .when_some(self.feedback.notice(), |el, notice| match notice {
                         Notice::SearchHint => el,
                         Notice::Message(message) => {
@@ -930,7 +939,7 @@ impl Render for Explorer {
                         anchored()
                             .position(session.position)
                             .snap_to_window_with_margin(GROUP_GAP)
-                            .child(session.view.clone()),
+                            .child(session.popup(self.locale, cx)),
                     )
                     .with_priority(base::POPUP_PRIORITY)
                     .beyond_window(),

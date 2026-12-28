@@ -1,5 +1,44 @@
 # Add one bilingual entry with each user-visible change. At release time
 # rename [unreleased] to ["x.y.z"]. Keep published entries unchanged.
+["0.17.0"]
+improvements = [
+  { ko = "우클릭 메뉴의 일부 확장 명령은 전체 목록을 기다리지 않고 누르는 즉시 확인해 실행합니다.", en = "Drift can now verify and run some extension commands as soon as you click them, while the rest of the context menu loads." },
+  { ko = "같은 종류의 항목을 다시 우클릭하면 처음에 회색으로 보이던 일부 확장 명령을 바로 누를 수 있습니다.", en = "When you right-click a similar item again, some previously verified extension commands are now clickable as soon as the menu opens." },
+  { ko = "이전 파일에서 비활성이던 명령도 식별할 수 있으면 우클릭 미리보기에서 누를 수 있습니다. 현재 파일에서 사용할 수 있을 때만 실행됩니다.", en = "You can click a recognized context menu command even if it was disabled for the previous file. It runs only if it is available for the current file." },
+  { ko = "우클릭 메뉴에 일부 명령이 먼저 보여도 추가 명령을 찾는 동안 하단에 진행 표시가 남습니다.", en = "A progress indicator stays at the bottom of the context menu while Drift looks for more commands, even when some commands are already visible." },
+  { ko = "우클릭 메뉴에서 미리 표시된 명령을 누른 뒤 3초 안에 확인되지 않으면 실행을 취소합니다.", en = "If Drift cannot verify a previewed context menu command within three seconds of your click, it cancels the request." },
+  { ko = "설정에서 섹션 제목 위의 여백을 늘려 이전 항목과 다음 설정 묶음을 구분하기 쉽게 했습니다.", en = "Added more space above section headings in Settings to make groups easier to distinguish." },
+]
+
+["0.16.0"]
+features = [
+  { ko = "설정 → 일반 → 빠른 실행을 켜면 Win+Alt+E로 Drift를 열 수 있습니다. 열려 있는 창에서는 새 탭을 엽니다. 빠른 실행은 기본적으로 꺼져 있습니다.", en = "Turn on Quick Launch in Settings → General to open Drift with Win+Alt+E. If a window is open, the shortcut opens a new tab. Quick Launch is off by default." },
+  { ko = "설정 → 단축키 → Drift 실행에서 기본 조합 Win+Alt+E를 변경하거나 ×로 해제할 수 있습니다. 빠른 실행이 필요하거나 키가 충돌하면 같은 행에 안내합니다.", en = "In Settings → Keyboard Shortcuts → Open Drift, change the default Win+Alt+E or click × to unassign it. The row tells you when Quick Launch is needed or the combination is in use." },
+]
+improvements = [
+  { ko = "같은 확장자의 다른 파일을 우클릭해도 공통 명령을 첫 화면에 표시합니다. 이전 파일명이 들어간 명령은 제외합니다.", en = "Right-click another file with the same extension to see shared commands immediately. Commands containing the previous file’s name are excluded." },
+  { ko = "우클릭 메뉴에서 먼저 준비된 확장 명령을 바로 사용할 수 있습니다. 늦게 도착한 명령은 열린 하위 메뉴를 유지한 채 아래에 추가합니다.", en = "Use context menu commands as soon as they are ready. Later commands appear at the bottom without closing an open submenu." },
+  { ko = "설정 → 컨텍스트 메뉴의 기본 명령과 확장 명령 탭을 한 줄로 붙여 표시합니다.", en = "Settings → Context menu now shows Built-in and Extensions as connected tabs on one line." },
+  { ko = "설정 → 모양의 디자인 세부 설정에서 다섯 분류 탭을 한 줄로 붙여 표시합니다.", en = "The five design categories in Settings → Appearance now form a single row of connected tabs." },
+]
+fixes = [
+  { ko = "보조 모니터에서 Drift를 종료한 뒤 업데이트하거나 다시 실행하면 주 모니터에 큰 창으로 열리던 문제를 고쳤습니다.", en = "Fixed an issue where reopening Drift after closing it on a secondary monitor, including after an update, opened an oversized window on the primary monitor." },
+]
+
+["0.15.0"]
+features = [
+  { ko = "Outlook에서 메일을 한 통 또는 여러 통 선택해 파일 목록이나 폴더에 끌어 놓으면 원본 메일은 그대로 두고 각 메일을 파일로 저장합니다.", en = "Drag one or more messages from Outlook onto the file list or a folder to save each message as a file and keep the originals in Outlook." },
+  { ko = "다른 앱에서 첨부파일을 폴더 행, 트리 또는 폴더 탭에 끌어 놓으면 해당 폴더에 복사합니다.", en = "Drag attachments from other apps onto a folder row, the folder tree, or a folder tab to copy them into that folder." },
+  { ko = "0.14.0부터 설정 → 컨텍스트 메뉴에서 기본·확장 명령을 검색하고 체크를 해제해 숨길 수 있습니다. 기본값은 모두 표시이며 단축키는 그대로 작동합니다.", en = "Since 0.14.0, you can search for built-in and extension commands in Settings → Context menu and uncheck them to hide them. All commands are shown by default. Keyboard shortcuts still work." },
+]
+improvements = [
+  { ko = "파일을 복사하거나 이동할 때 Windows에서 진행률을 알려 주면 하단 상태 표시줄에 막대와 퍼센트로 표시합니다. 다른 탭으로 옮겨도 확인할 수 있습니다.", en = "When Windows reports progress for a copy or move, the status bar shows a progress bar and percentage. They stay visible when you switch tabs." },
+  { ko = "0.14.0부터 우클릭 메뉴는 확장 명령을 확인하는 동안 미리 표시한 항목의 위치를 유지합니다.", en = "Since 0.14.0, items in the context menu preview stay in place while extension commands are checked." },
+]
+fixes = [
+  { ko = "0.14.0에서 우클릭 메뉴 미리보기에 빠진 파일별 명령이 조회 후에도 나타나지 않던 문제를 고쳤습니다.", en = "Version 0.14.0 fixed an issue where file-specific commands missing from the context menu preview could stay hidden after loading." },
+]
+
 ["0.14.0"]
 features = [
   { ko = "설정 → 컨텍스트 메뉴를 다른 버튼과 같은 테두리가 있는 기본 명령·확장 명령 탭으로 나누고, 명령마다 우클릭 메뉴와 같은 아이콘을 행 가운데에 표시합니다.", en = "Settings → Context menu is split into bordered Built-in commands and Extension commands tabs, with each command centered in its row beside the same icon as the right-click menu." },

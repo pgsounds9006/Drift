@@ -165,6 +165,35 @@ fn offer(paths: Paths, _cx: &mut App) -> Option<ExternalDragPayload> {
 }
 
 impl Explorer {
+    pub(super) fn transfer_status(&self, p: Palette) -> impl IntoElement + use<> {
+        horizontal()
+            .id("transfer-status")
+            .test_support()
+            .gap(GROUP_GAP)
+            .child(
+                status_text(
+                    "transfer-progress",
+                    self.locale.text(text::TRANSFER_RUNNING),
+                )
+                .test_support(),
+            )
+            .when_some(self.transfer_percent(), |row, percent| {
+                row.child(
+                    proportion_bar(f64::from(percent) / 100., p)
+                        .w(px(72.) * p.zoom)
+                        .flex_shrink_0(),
+                )
+                .child(
+                    status_text("transfer-percent", platform::region::percent(percent))
+                        .w(px(38.) * p.zoom)
+                        .flex_shrink_0()
+                        .text_right()
+                        .text_color(p.ink)
+                        .test_support(),
+                )
+            })
+    }
+
     pub(super) fn file_source(
         element: Stateful<Div>,
         cx: &Context<Self>,

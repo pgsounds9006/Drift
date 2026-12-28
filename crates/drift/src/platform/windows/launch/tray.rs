@@ -2,9 +2,10 @@
 //! receives TaskbarCreated after Explorer restarts, even with no GPUI windows.
 use std::rc::Rc;
 
+use super::hotkey::Hotkey;
 use super::win_e::{Shortcut, ShortcutStatus};
 use async_channel::Sender;
-use drift_core::v1::ApplicationRequest as Request;
+use drift_core::v1::{ActivationKey, ApplicationRequest as Request, RegistrationState};
 use drift_launch::{
     activation::Server,
     handoff::{MESSAGE, REGISTRATION_CHANGED, RESIDENT},
@@ -26,6 +27,7 @@ const EXIT: usize = 2;
 struct Events {
     send: Sender<Request>,
     shortcut: Shortcut,
+    hotkey: Hotkey,
     show: u32,
     new_tab: u32,
     recreated: u32,
@@ -55,6 +57,7 @@ impl Resident {
             let events = Rc::new(Events {
                 send,
                 shortcut: Shortcut::default(),
+                hotkey: Hotkey::default(),
                 show: RegisterWindowMessageW(RESIDENT),
                 new_tab: RegisterWindowMessageW(MESSAGE),
                 recreated: RegisterWindowMessageW(w!("TaskbarCreated")),
@@ -104,6 +107,14 @@ impl Resident {
         }
     }
 
+    pub(crate) fn apply_activation(&self, key: Option<&ActivationKey>) {
+        self.events.hotkey.apply(self.window, key);
+    }
+
+    pub(crate) fn activation_status(&self) -> RegistrationState {
+        self.events.hotkey.status()
+    }
+
     pub(crate) fn refresh_shortcut(&self) {
         self.events.shortcut.refresh(&self.events.send);
     }
@@ -147,6 +158,7 @@ fn add_icon(window: HWND) -> bool {
 
 impl Drop for Resident {
     fn drop(&mut self) {
+        self.apply_activation(None);
         // SAFETY: this object is owned by the STA which created the window.
         unsafe {
             let _ = Shell_NotifyIconW(NIM_DELETE, &icon(self.window));
@@ -206,6 +218,10 @@ unsafe extern "system" fn receive(
             if msg == events.recreated {
                 add_icon(window);
             }
+            return LRESULT(0);
+        }
+        if msg == WM_HOTKEY && events.hotkey.matches(wp, lp) {
+            let _ = events.send.try_send(Request::NewTab);
             return LRESULT(0);
         }
         if msg == CALLBACK && (lp.0 as u32 >> 16) == 1 {

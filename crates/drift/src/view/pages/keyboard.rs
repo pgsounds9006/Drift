@@ -1,6 +1,18 @@
 use super::*;
 use crate::settings::keyboard::Slot;
 
+fn launch_hint(locale: Locale, assigned: bool, cx: &App) -> Note<'static> {
+    use drift_core::v1::RegistrationState as State;
+    match crate::lifetime::tray(cx).map(|tray| tray.activation_status()) {
+        Some(State::RepairRequired) => Note::Error(locale.text(text::KEYBOARD_LAUNCH_FAILED)),
+        _ if !assigned => Note::Hint(locale.text(text::KEYBOARD_LAUNCH_DISABLED)),
+        None => Note::Hint(locale.text(text::KEYBOARD_LAUNCH_QUICK)),
+        Some(State::On) => Note::Hint(locale.text(text::KEYBOARD_LAUNCH_ACTIVE)),
+        Some(State::Conflict) => Note::Error(locale.text(text::KEYBOARD_LAUNCH_CONFLICT)),
+        Some(_) => Note::Error(locale.text(text::KEYBOARD_LAUNCH_FAILED)),
+    }
+}
+
 impl Explorer {
     pub(super) fn keyboard_settings<P: ParentElement + FluentBuilder>(
         &self,
@@ -137,15 +149,16 @@ impl Explorer {
                 .child(group);
             content = content.child(row(label, controls, p));
             if let Some((slot, problem)) = &editor.problem
-                && slot.numbered()
-                && slot.command() == command
+                && slot.numbered_for(command)
             {
                 content = content.child(binding_problem(problem, p));
             }
         }
         rows.retain(|slot, keys| {
             !slot.numbered()
-                && (matches(&slot.label(self.locale)) || keys.iter().any(|key| matches(key)))
+                && (matches(&slot.label(self.locale))
+                    || keys.iter().any(|key| matches(key))
+                    || (*slot == Slot::Launch && matches(self.locale.text(text::QUICK_TITLE))))
         });
         let show_escape = matches(self.locale.text(text::SETTINGS_ESCAPE)) || matches("Esc");
         if rows.is_empty() && !show_escape && !show_ranges {
@@ -166,6 +179,9 @@ impl Explorer {
                 } else {
                     let caption = match &editor.candidate {
                         Some((key, _)) => key.clone(),
+                        None if slot == Slot::Launch => {
+                            self.locale.text(text::KEYBOARD_LAUNCH_INVALID).to_owned()
+                        }
                         None => self.locale.text(text::KEYBOARD_RECORD).to_owned(),
                     };
                     let caption = match keys.get(index) {
@@ -194,7 +210,7 @@ impl Explorer {
                             this.begin_binding(Some((slot, i)), window, cx)
                         })),
                 );
-                if keys.len() > 1 {
+                if keys.len() > 1 || slot == Slot::Launch {
                     group = group.child(
                         Button::new(SharedString::from(format!("remove-{name}-{i}")))
                             .small()
@@ -211,18 +227,20 @@ impl Explorer {
                 controls = controls.child(group);
             }
             let n = keys.len();
-            controls = controls.child(
-                Button::new(SharedString::from(format!("bind-{name}")))
-                    .small()
-                    .ghost()
-                    .icon(IconName::Plus)
-                    .disabled(disabled)
-                    .accessibility_label(self.locale.text(text::KEYBOARD_ADD))
-                    .tooltip(self.locale.text(text::KEYBOARD_ADD))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.begin_binding(Some((slot, n)), window, cx)
-                    })),
-            );
+            if slot != Slot::Launch || n == 0 {
+                controls = controls.child(
+                    Button::new(SharedString::from(format!("bind-{name}")))
+                        .small()
+                        .ghost()
+                        .icon(IconName::Plus)
+                        .disabled(disabled)
+                        .accessibility_label(self.locale.text(text::KEYBOARD_ADD))
+                        .tooltip(self.locale.text(text::KEYBOARD_ADD))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.begin_binding(Some((slot, n)), window, cx)
+                        })),
+                );
+            }
             if slot.customized(&keys) {
                 controls = controls.child(
                     Button::new(SharedString::from(format!("reset-{name}")))
@@ -234,7 +252,13 @@ impl Explorer {
                         })),
                 );
             }
-            content = content.child(row(slot.label(self.locale), controls, p));
+            let note = (slot == Slot::Launch).then(|| launch_hint(self.locale, n != 0, cx));
+            content = content.child(annotated_row(
+                slot.label(self.locale).into(),
+                note,
+                controls,
+                p,
+            ));
             if let Some((target, problem)) = &editor.problem
                 && *target == slot
             {

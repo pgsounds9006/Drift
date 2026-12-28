@@ -207,6 +207,7 @@ impl Explorer {
         self.mount_command_search(self.page, window, cx);
         let before = self.settings.values.folders_first;
         if self.settings.read() {
+            crate::lifetime::apply_activation(self.settings.keyboard.activation(), cx);
             self.settings.configure_updates(cx);
             self.update_folder_order(before, cx);
             self.settings.slider = None;

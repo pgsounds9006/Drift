@@ -14,17 +14,22 @@ use drift_core::v1::{
 };
 pub(super) use history::Direction;
 use history::FileHistory;
-use std::{collections::HashSet, path::Path};
+use std::{
+    collections::{BTreeMap, HashSet},
+    path::Path,
+};
 
 #[derive(Default)]
 pub(super) struct FileOperations {
     pub(super) clipboard: Clipboard,
     history: FileHistory,
-    in_flight: usize,
+    next_id: u64,
+    in_flight: BTreeMap<u64, Option<u8>>,
     deleting: bool,
 }
 
 pub(super) struct Pending {
+    id: u64,
     change: Change,
     replay: Option<Direction>,
     destinations: HashSet<Vec<u8>>,
@@ -55,7 +60,7 @@ impl From<&Transfer> for Change {
             Transfer::ReturnItems(_) => Self::Return,
             Transfer::PasteInto(_) => Self::Paste,
             Transfer::InternalDrop(drop) => Self::Internal(drop.effect()),
-            Transfer::Drop(_) => Self::Copy,
+            Transfer::Drop(_) | Transfer::ImportDrop(_) => Self::Copy,
         }
     }
 }
@@ -77,7 +82,26 @@ pub(super) struct Refresh {
 
 impl FileOperations {
     pub(super) fn transferring(&self) -> bool {
-        self.in_flight > 0
+        !self.in_flight.is_empty()
+    }
+
+    // A queued operation has no estimate yet. Never average unrelated work
+    // units or erase a running transfer's progress when another one starts.
+    pub(super) fn percent(&self) -> Option<u8> {
+        self.in_flight.values().copied().flatten().next()
+    }
+
+    pub(super) fn update_progress(
+        &mut self,
+        pending: &Pending,
+        snapshot: drift_core::v1::TransferProgress,
+    ) -> bool {
+        let Some(value) = self.in_flight.get_mut(&pending.id) else {
+            return false;
+        };
+        let percent = (snapshot.total != 0 && snapshot.completed <= snapshot.total)
+            .then(|| (u64::from(snapshot.completed) * 100 / u64::from(snapshot.total)) as u8);
+        std::mem::replace(value, percent) != percent
     }
 
     pub(super) fn pending(&self) -> bool {
@@ -104,6 +128,7 @@ impl FileOperations {
         let destination = match &request {
             Transfer::PasteInto(paste) => paste.destination.as_ref(),
             Transfer::Drop(drop) => drop.destination.as_ref(),
+            Transfer::ImportDrop(drop) => drop.destination.as_ref(),
             Transfer::InternalDrop(drop) => drop.destination.as_ref(),
             Transfer::CreateFolder(folder) => folder.destination.as_ref(),
             _ => None,
@@ -119,6 +144,7 @@ impl FileOperations {
             _ => &[],
         };
         let pending = Pending {
+            id: self.next_id,
             change: Change::from(&request),
             replay,
             destinations,
@@ -130,18 +156,20 @@ impl FileOperations {
         };
         let reply = submit(request)?;
         self.deleting |= matches!(pending.change, Change::Delete(..));
-        self.in_flight += 1;
+        self.in_flight.insert(pending.id, None);
+        self.next_id += 1;
         Ok((pending, reply))
     }
 
     pub(super) fn finish(&mut self, pending: Pending, mut reply: TransferResult) -> Completion {
         let Pending {
+            id,
             change,
             replay,
             destinations: mut folders,
             sources,
         } = pending;
-        self.in_flight -= 1;
+        self.in_flight.remove(&id);
         let result = reply.result.unwrap_or_default();
         let completed = result == ActionResult::completed();
         let deletion = matches!(change, Change::Delete(..)).then_some(completed);

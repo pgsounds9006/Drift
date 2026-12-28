@@ -2,7 +2,7 @@
 use std::path::PathBuf;
 
 use async_channel::Sender;
-use drift_core::v1::ApplicationRequest as Request;
+use drift_core::v1::{ActivationKey, ApplicationRequest as Request};
 use gpui_kit::*;
 
 use crate::{
@@ -26,6 +26,12 @@ pub(crate) fn tray(cx: &App) -> Option<&Resident> {
     cx.try_global::<Session>()?.resident.as_ref()
 }
 
+pub(crate) fn apply_activation(key: Option<&ActivationKey>, cx: &App) {
+    if let Some(tray) = tray(cx) {
+        tray.apply_activation(key);
+    }
+}
+
 pub(crate) fn set_resident(enabled: bool, cx: &mut App) -> bool {
     let session = cx.global_mut::<Session>();
     let was_running = session.resident.is_some();
@@ -37,6 +43,14 @@ pub(crate) fn set_resident(enabled: bool, cx: &mut App) -> bool {
         tray.refresh_shortcut();
     }
     let running = session.resident.is_some();
+    if enabled
+        && running
+        && let Some((_, weak)) = &session.window
+        && let Some(view) = weak.upgrade()
+    {
+        let keyboard = &view.read(cx).settings.keyboard;
+        apply_activation(keyboard.activation(), cx);
+    }
     cx.set_quit_mode(if running {
         QuitMode::Explicit
     } else {
@@ -52,6 +66,7 @@ pub(crate) fn attach(view: &Entity<Explorer>, window: &Window, cx: &mut App) {
     let session = cx.global_mut::<Session>();
     session.window = Some((window.window_handle(), view.downgrade()));
     launch::listen(window, session.send.clone());
+    apply_activation(view.read(cx).settings.keyboard.activation(), cx);
 }
 
 fn deliver(request: Request, cx: &mut App) -> Option<Task<bool>> {
@@ -96,6 +111,12 @@ pub(crate) fn run(
     if initial.is_none() && !ready {
         cx.quit();
         return;
+    }
+    if initial.is_none() && quick {
+        apply_activation(
+            crate::settings::keyboard::background_activation().as_ref(),
+            cx,
+        );
     }
     let opening = initial.map(|(folders, address)| crate::open_window(folders, address, cx));
     cx.spawn(async move |cx| {

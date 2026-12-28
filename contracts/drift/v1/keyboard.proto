@@ -8,6 +8,18 @@ import public "drift/v1/launch.proto";
 // primary shortcut. Matching is case-insensitive, with exact modifiers.
 message Keymap {
   repeated ControlBinding bindings = 1;
+  // One optional system-wide binding, owned by the resident application.
+  // Never matched against focused-window commands or numbered hints.
+  ActivationKey activation = 2;
+}
+
+// The platform's system modifier plus at least one extra modifier and
+// one ASCII letter or digit. Absence in the resolved map disables it.
+message ActivationKey {
+  string key = 1;
+  bool control = 2;
+  bool alt = 3;
+  bool shift = 4;
 }
 
 // App shortcuts share a map. File commands still obey focus and selection.

@@ -8,7 +8,7 @@ use layout::{MenuSize, Wrap};
 #[cfg(feature = "onboarding")]
 pub(crate) use render::removal_demo;
 use std::{
-    cell::{Cell, OnceCell, RefCell},
+    cell::{Cell, RefCell},
     path::PathBuf,
     rc::Rc,
     sync::Arc,
@@ -74,7 +74,7 @@ pub struct MenuContent {
 
 // Each update replaces the previous snapshot. Only a terminal page completes
 // the section. Stalled extensions must not leave the popup busy indefinitely.
-const LOOKUP_LIMIT: std::time::Duration = std::time::Duration::from_secs(3);
+pub(crate) const LOOKUP_LIMIT: std::time::Duration = std::time::Duration::from_secs(3);
 pub struct Section {
     pub preview: MenuPage,
     pub additional: async_channel::Receiver<MenuPage>,
@@ -193,20 +193,19 @@ impl MenuSession {
     #[cfg(test)]
     pub(crate) fn measurement(&self) -> (usize, bool, bool) {
         let content = &self.contents;
-        (
-            content
-                .groups
-                .iter()
-                .skip(1)
-                .map(|page| page.items.len())
-                .sum(),
-            content.pending > 0,
-            content.failed,
-        )
+        (content.shown.len(), content.pending > 0, content.failed)
+    }
+
+    fn has_providers(&self) -> bool {
+        self.contents.groups.len() > 1
     }
 
     pub fn is_loading(&self) -> bool {
-        self.contents.loading()
+        self.contents.pending > 0
+    }
+
+    pub fn waiting_for_first_command(&self) -> bool {
+        self.is_loading() && self.contents.shown.is_empty()
     }
 }
 
@@ -226,7 +225,7 @@ struct Selection {
     icons: Rc<RefCell<std::collections::HashMap<u64, RowIcon>>>,
     // Disabled layout slots can acquire a new button when a real row arrives.
     // The original choice never becomes executable.
-    live_slots: Rc<OnceCell<Vec<MenuItem>>>,
+    live_slots: Rc<RefCell<Vec<MenuItem>>>,
 }
 
 impl Selection {
@@ -350,24 +349,18 @@ struct Contents {
     first: Vec<(Message, Command)>,
     groups: Vec<MenuPage>,
     pending: usize,
-    previewed: bool,
+    // Provider pages are replaceable snapshots. The visible extension rows
+    // keep their original choices and order for the lifetime of the popup.
+    shown: Vec<MenuItem>,
+    last_group: Option<usize>,
+    width: Pixels,
     failed: bool,
     hidden: Vec<String>,
 }
 
 impl Contents {
-    fn loading(&self) -> bool {
-        self.pending > 0 && !self.previewed
-    }
-
     fn status(&self) -> Option<Message> {
-        if self.loading() {
-            Some(text::MENU_LOADING_MORE)
-        } else if self.failed && !self.previewed {
-            Some(text::MENU_PARTIAL)
-        } else {
-            None
-        }
+        (self.pending == 0 && self.failed && self.shown.is_empty()).then_some(text::MENU_PARTIAL)
     }
 
     fn update(&mut self, index: usize, page: MenuPage) {
@@ -406,39 +399,41 @@ impl Contents {
             }) && !self.groups[..index]
                 .iter()
                 .flat_map(|group| &group.items)
-                .any(|other| {
-                    (!other.provisional || item.provisional)
-                        && ((!item.visibility_key.is_empty()
-                            && item.visibility_key == other.visibility_key)
-                            || (item.label == other.label && item.submenu == other.submenu))
-                })
+                .any(|other| (!other.provisional || item.provisional) && same_command(item, other))
         })
     }
 
-    fn has_preview(&self) -> bool {
-        (1..self.groups.len()).any(|index| {
-            self.provider_rows(index)
-                .any(|row| command_visible(&self.hidden, &row.visibility_key))
-        })
-    }
-
-    fn rows(&self) -> Vec<MenuItem> {
-        let mut rows: Vec<MenuItem> = Vec::new();
-        let count = if self.loading() {
-            self.groups.len().min(1)
-        } else {
-            self.groups.len()
-        };
-        for index in 0..count {
-            let previous = rows.len();
-            for item in self.provider_rows(index) {
-                let mut row = item.clone();
-                row.separator_before |= index != 0 && rows.len() == previous;
-                rows.push(row);
+    fn publish(&mut self, index: usize, preview: bool) {
+        let mut separator = self.last_group != Some(index);
+        let mut additions = Vec::new();
+        for row in self.provider_rows(index) {
+            if !preview
+                && (row.provisional
+                    || self
+                        .shown
+                        .iter()
+                        .any(|old| old.choice == row.choice || same_command(old, row)))
+            {
+                continue;
+            }
+            separator |= row.separator_before;
+            if command_visible(&self.hidden, &row.visibility_key) {
+                let mut row = row.clone();
+                row.separator_before = std::mem::take(&mut separator);
+                additions.push(row);
             }
         }
-        rows
+        if !additions.is_empty() {
+            self.last_group = Some(index);
+            self.shown.extend(additions);
+        }
     }
+}
+
+// Only for presentation. A click always carries its original MenuChoice.
+fn same_command(item: &MenuItem, other: &MenuItem) -> bool {
+    (!item.visibility_key.is_empty() && item.visibility_key == other.visibility_key)
+        || (item.label == other.label && item.submenu == other.submenu)
 }
 
 impl Explorer {
@@ -469,32 +464,39 @@ impl Explorer {
             selection.actions.as_ref(),
             cx,
         );
-        if contents.pending != 0 {
-            return;
+        let previous = contents.shown.len();
+        contents.publish(index, false);
+        // The progress footer belongs to the popup host. Updating it must
+        // not rebuild the command list or dismiss an open child menu.
+        if contents.pending == 0 || (previous == 0 && !contents.shown.is_empty()) {
+            cx.notify();
         }
-
-        if contents.previewed {
-            // Repainting a reserved button preserves the keyboard selection
-            // and all open submenus. Never rebuild a popup showing a preview.
-            let slots: Vec<_> = (1..contents.groups.len())
-                .flat_map(|index| contents.provider_rows(index))
-                .filter(|row| {
-                    row.preview_slot != 0
-                        && !row.provisional
-                        && command_visible(&contents.hidden, &row.visibility_key)
-                })
-                .cloned()
-                .collect();
-            if !slots.is_empty() && selection.live_slots.set(slots).is_ok() {
-                session.view.update(cx, |_, cx| cx.notify());
-            }
-        } else {
+        if contents.pending == 0 && contents.shown.is_empty() {
             session.view.update(cx, |menu, cx| {
                 menu.rebuild(window, cx, |menu, window, cx| {
                     contents.render(selection, menu, window, cx)
                 });
             });
-            cx.notify();
+            return;
+        }
+
+        let mut slots = selection.live_slots.borrow_mut();
+        let old_len = slots.len();
+        for row in contents.provider_rows(index) {
+            if row.preview_slot != 0
+                && !row.provisional
+                && command_visible(&contents.hidden, &row.visibility_key)
+                && !slots.iter().any(|old| old.preview_slot == row.preview_slot)
+            {
+                slots.push(row.clone());
+            }
+        }
+        let activated = old_len != slots.len();
+        drop(slots);
+        if previous < contents.shown.len() {
+            contents.append_to(&session.view, previous, selection, window, cx);
+        } else if activated {
+            session.view.update(cx, |_, cx| cx.notify());
         }
     }
 
@@ -724,15 +726,17 @@ impl Explorer {
                 live_slots: Default::default(),
             };
             let mut contents = Contents {
-                previewed: false,
                 toolbar,
                 first,
                 groups,
                 pending: replies.len(),
                 failed,
                 hidden: this.settings.values.hidden_menu_commands.clone(),
+                ..Default::default()
             };
-            contents.previewed = contents.has_preview();
+            for index in 1..contents.groups.len() {
+                contents.publish(index, true);
+            }
             if !contents.groups.is_empty() {
                 this.settings.context_menu.observe(
                     contents.provider_rows(0),
@@ -793,7 +797,7 @@ fn timeout_retires_unconfirmed_rows_only_from_the_live_list() {
         first: vec![],
         groups: vec![page.clone()],
         pending: 1,
-        previewed: true,
+        shown: page.items.clone(),
         failed: false,
         ..Default::default()
     };
@@ -830,13 +834,14 @@ fn toolbar_owns_new_folder_across_cached_and_live_menu_groups() {
             ]),
         ],
         pending: 2,
-        previewed: true,
         failed: false,
         ..Default::default()
     };
+    contents.publish(1, true);
+    contents.publish(2, true);
     assert_eq!(
         contents
-            .rows()
+            .shown
             .iter()
             .map(|r| r.label.as_str())
             .collect::<Vec<_>>(),
@@ -850,7 +855,9 @@ fn toolbar_owns_new_folder_across_cached_and_live_menu_groups() {
             command("새로 만들기", true, false),
         ]),
     );
-    let rows = contents.rows();
+    contents.publish(1, false);
+    contents.publish(2, false);
+    let rows = contents.shown;
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].label, "새로 만들기");
     assert!(rows[0].submenu);

@@ -126,14 +126,13 @@ fn open_window(folders: Vec<PathBuf>, address: Option<String>, cx: &mut App) -> 
         && std::env::var("GPUI_KIT_DRIVER").as_deref() == Ok("stdin")
         && std::env::var("GPUI_KIT_DRIVER_FOREGROUND").as_deref() != Ok("1");
     let placement = (!headless).then(window_state::Placement::load).flatten();
+    let (display_id, bounds) = placement.as_ref().and_then(|s| s.restore(cx)).unzip();
     let options = WindowOptions {
         show: !headless,
         focus: !headless,
+        display_id,
         window_bounds: Some(
-            placement
-                .as_ref()
-                .and_then(|s| s.bounds(cx))
-                .unwrap_or_else(|| WindowBounds::centered(None, size(px(1080.), px(680.)), cx)),
+            bounds.unwrap_or_else(|| WindowBounds::centered(None, size(px(1080.), px(680.)), cx)),
         ),
         window_min_size: Some(size(px(540.), px(320.))),
         ..TitleBar::window_options()

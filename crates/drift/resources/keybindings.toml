@@ -1,6 +1,8 @@
 # Drift keyboard shortcuts. Each list starts with the primary shortcut.
 # Copy only the entries you want to change into [keybindings] in config.toml.
 # 단축키를 변경하려면 원하는 항목만 사용자 파일에 복사하세요. 첫 번째 키가 대표 키입니다.
+# Quick Launch only. Set launch = [] to leave the global shortcut unassigned.
+launch = ["Win+Alt+E"]
 show_shortcuts = ["F1"]
 settings = ["Ctrl+,"]
 address = ["Ctrl+L"]

@@ -56,24 +56,23 @@ enum Note<'a> {
     Preview,
 }
 
+const SECTION_TOP: Pixels = px(16.);
+
 fn heading(title: &'static str) -> Div {
     div()
-        .mt(GROUP_GAP)
+        .mt(scaled(SECTION_TOP))
         .mb(INSET)
         .font_weight(FontWeight::SEMIBOLD)
         .child(title)
 }
 
-fn row(title: impl Into<SharedString>, control: impl IntoElement, p: Palette) -> AnyElement {
-    annotated_row(title.into(), None, control, p)
+// A page title already supplies the separation above its first heading.
+fn first_heading(title: &'static str) -> Div {
+    heading(title).mt(GROUP_GAP)
 }
 
-fn tab_button(id: impl Into<ElementId>, label: impl Into<SharedString>, selected: bool) -> Button {
-    Button::new(id)
-        .small()
-        .label(label)
-        .selected(selected)
-        .aria_selected(selected)
+fn row(title: impl Into<SharedString>, control: impl IntoElement, p: Palette) -> AnyElement {
+    annotated_row(title.into(), None, control, p)
 }
 
 fn annotated_row(
@@ -193,28 +192,43 @@ impl Explorer {
         Some((bar, input.value().trim().to_lowercase()))
     }
 
-    // The displayed choice and the value sent to the handler share one entry.
+    // Use the same connected segments and single shared edge for inline
+    // choices and section tabs. Bind the handler to its displayed value.
+    fn choice_group<T: Copy + Eq + 'static>(
+        &self,
+        id: &'static str,
+        current: T,
+        choices: impl IntoIterator<Item = (T, &'static str, Message), IntoIter: ExactSizeIterator>,
+        change: impl Fn(&mut Self, T, &mut Window, &mut Context<Self>) + Copy + 'static,
+        cx: &Context<Self>,
+    ) -> ButtonGroup {
+        let choices = choices.into_iter();
+        // Keep long groups on one line even at the minimum window width.
+        let compact = choices.len() > 4;
+        ButtonGroup::new(id)
+            .small()
+            .children(choices.map(|(value, key, label)| {
+                Button::new(key)
+                    .when(compact, |button| button.px_1())
+                    .label(self.locale.text(label))
+                    .selected(current == value)
+                    .aria_selected(current == value)
+                    .on_click(
+                        cx.listener(move |this, _, window, cx| change(this, value, window, cx)),
+                    )
+            }))
+    }
+
     fn choice_row<T: Copy + Eq + 'static, const N: usize>(
         &self,
         (id, title): (&'static str, Message),
         current: T,
         choices: [(T, &'static str, Message); N],
-        change: impl Fn(&mut Self, T, &mut Window, &mut Context<Self>) + 'static,
+        change: impl Fn(&mut Self, T, &mut Window, &mut Context<Self>) + Copy + 'static,
         p: Palette,
         cx: &Context<Self>,
     ) -> AnyElement {
-        let buttons = ButtonGroup::new(id)
-            .small()
-            .children(choices.map(|(value, id, label)| {
-                Button::new(id)
-                    .label(self.locale.text(label))
-                    .selected(current == value)
-            }))
-            .on_click(cx.listener(move |this, selected: &Vec<usize>, window, cx| {
-                if let Some(&(value, _, _)) = selected.first().and_then(|&i| choices.get(i)) {
-                    change(this, value, window, cx);
-                }
-            }));
+        let buttons = self.choice_group(id, current, choices, change, cx);
         row(self.locale.text(title), buttons, p)
     }
 
@@ -488,7 +502,7 @@ impl Explorer {
         cx: &Context<Self>,
     ) -> P {
         let content = content
-            .child(heading(self.locale.text(text::SETTINGS_FILE_COLUMNS)))
+            .child(first_heading(self.locale.text(text::SETTINGS_FILE_COLUMNS)))
             .child(self.choice_row(
                 ("folder-order", text::SETTINGS_FOLDER_ORDER),
                 self.settings.values.folders_first,
@@ -563,7 +577,7 @@ impl Explorer {
         p: Palette,
         cx: &Context<Self>,
     ) -> P {
-        let content = content.child(heading(self.locale.text(text::SETTINGS_TABS)));
+        let content = content.child(first_heading(self.locale.text(text::SETTINGS_TABS)));
         let content = self
             .tab_settings(content, p, cx)
             .child(switch_row(

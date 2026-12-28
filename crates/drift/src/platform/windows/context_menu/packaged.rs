@@ -137,12 +137,24 @@ impl Catalog {
     }
 
     pub(super) fn handlers(&self, request: &Query) -> Result<Handlers, ActionError> {
+        self.lookup(request, None)
+    }
+
+    pub(super) fn selected(&self, id: GUID, request: &Arc<Query>) -> Result<Slot, ActionError> {
+        // Never activate a class solely on the strength of a persisted GUID.
+        if !self.lookup(request, Some(id))?.ids.contains(&id) {
+            return Err(ActionError::ExpiredChoice);
+        }
+        load_for(id, request, Purpose::Verify)?.ok_or(ActionError::ExpiredChoice)
+    }
+
+    fn lookup(&self, request: &Query, wanted: Option<GUID>) -> Result<Handlers, ActionError> {
         let packages = windows_registry::CLASSES_ROOT
             .open(r"PackagedCom\Package")
             .map_err(|_| ActionError::Unavailable)?;
         let keys = packages.keys().map_err(|_| ActionError::Unavailable)?;
         // Skip metadata keys such as MaxInstallOrder.
-        let names: Vec<_> = keys.filter(|name| name.contains('_')).collect();
+        let mut names: Vec<_> = keys.filter(|name| name.contains('_')).collect();
         let types: HashSet<_> = request
             .items
             .iter()
@@ -150,11 +162,15 @@ impl Catalog {
             .collect();
         let mut seen = HashSet::new();
         let mut handlers = Handlers::default();
-        let installed: HashSet<_> = names.iter().collect();
-        self.0
-            .lock()
-            .unwrap()
-            .retain(|name, _| installed.contains(name));
+        {
+            let installed: HashSet<_> = names.iter().collect();
+            let mut cache = self.0.lock().unwrap();
+            cache.retain(|name, _| installed.contains(name));
+            if wanted.is_some() {
+                // Prefer already known registrations before doing unrelated disk I/O.
+                names.sort_by_key(|name| !matches!(cache.get(name), Some(Registration::Ready(_))));
+            }
+        }
         let now = Instant::now();
         for name in names {
             let Some(entries) = self.registrations(&name, now, manifest) else {
@@ -162,6 +178,9 @@ impl Catalog {
                 continue;
             };
             for (_, id) in entries.iter() {
+                if wanted.is_some_and(|key| key != *id) {
+                    continue;
+                }
                 let matches = types.iter().all(|(kind, ext)| {
                     entries
                         .iter()
@@ -169,6 +188,9 @@ impl Catalog {
                 });
                 if matches && seen.insert(*id) {
                     handlers.ids.push(*id);
+                    if wanted.is_some() {
+                        return Ok(handlers);
+                    }
                 }
             }
         }
@@ -203,12 +225,27 @@ fn selection(query: &Arc<Query>) -> windows::core::Result<Rc<IShellItemArray>> {
 }
 
 pub(super) fn load(id: GUID, query: &Arc<Query>) -> Result<Option<Slot>, ActionError> {
+    load_for(id, query, Purpose::Display)
+}
+
+enum Purpose {
+    Display,
+    Verify,
+}
+
+fn load_for(id: GUID, query: &Arc<Query>, purpose: Purpose) -> Result<Option<Slot>, ActionError> {
     let items = selection(query).map_err(|_| ActionError::Unavailable)?;
     // SAFETY: the handler, its selection, and every command stay on this STA.
     let command: IExplorerCommand = unsafe { CoCreateInstance(&id, None, CLSCTX_LOCAL_SERVER) }
         .map_err(|_| ActionError::Unavailable)?;
     let flags = flags(&command);
-    Command::slot(command, &items, Some(Identity::Packaged(id)), flags)
+    Command::slot(
+        command,
+        &items,
+        Some(Identity::Packaged(id)),
+        flags,
+        purpose,
+    )
 }
 
 fn flags(command: &IExplorerCommand) -> u32 {
@@ -227,6 +264,7 @@ impl Command {
         items: &Rc<IShellItemArray>,
         identity: Option<Identity>,
         flags: u32,
+        purpose: Purpose,
     ) -> Result<Option<Slot>, ActionError> {
         if flags & ECF_ISSEPARATOR.0 as u32 != 0 {
             return Ok(None);
@@ -254,7 +292,10 @@ impl Command {
             Ok(Some(Slot {
                 hint: Hint {
                     label,
-                    icon: super::icons::command_icon(&command, items),
+                    icon: match purpose {
+                        Purpose::Display => super::icons::command_icon(&command, items),
+                        Purpose::Verify => None,
+                    },
                     identity,
                     enabled: state & ECS_DISABLED.0 as u32 == 0,
                     checked: state & ECS_CHECKED.0 as u32 != 0,
@@ -291,7 +332,7 @@ impl Command {
                 separator = true;
                 continue;
             }
-            match Self::slot(command, &self.items, None, flags) {
+            match Self::slot(command, &self.items, None, flags, Purpose::Display) {
                 Ok(Some(mut slot)) => {
                     slot.hint.separator |= separator;
                     separator = false;
@@ -304,17 +345,21 @@ impl Command {
         result
     }
 
-    pub(super) fn invoke(&self) -> windows::core::Result<()> {
+    pub(super) fn verify(&self, checked: bool) -> Result<(), ActionError> {
         // SAFETY: recheck the original selection and handler on their owning STA.
-        unsafe {
-            if self.command.GetState(self.items.as_ref(), true)?
-                & (ECS_HIDDEN.0 | ECS_DISABLED.0) as u32
-                != 0
-            {
-                return Err(windows::Win32::Foundation::E_ACCESSDENIED.into());
-            }
-            self.command.Invoke(self.items.as_ref(), None)
+        let state = unsafe { self.command.GetState(self.items.as_ref(), true) }
+            .map_err(|_| ActionError::Unavailable)?;
+        if state & (ECS_HIDDEN.0 | ECS_DISABLED.0) as u32 != 0
+            || (state & ECS_CHECKED.0 as u32 != 0) != checked
+        {
+            return Err(ActionError::ExpiredChoice);
         }
+        Ok(())
+    }
+
+    pub(super) fn invoke(&self) -> windows::core::Result<()> {
+        // SAFETY: the verified command and original selection are still on this STA.
+        unsafe { self.command.Invoke(self.items.as_ref(), None) }
     }
 }
 

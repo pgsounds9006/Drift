@@ -230,6 +230,10 @@ impl Explorer {
         self.files.transferring()
     }
 
+    pub(crate) fn transfer_percent(&self) -> Option<u8> {
+        self.files.percent()
+    }
+
     pub(crate) fn file_work_pending(&self) -> bool {
         self.files.pending()
     }
@@ -247,7 +251,10 @@ impl Explorer {
                 self.tabs.active_tab().unwrap().directory_load(),
                 Some(drift_core::v1::navigation_session::Load::Pending(_))
             )
-            || self.menu_session.as_ref().is_some_and(|m| m.is_loading())
+            || self
+                .menu_session
+                .as_ref()
+                .is_some_and(|m| m.waiting_for_first_command())
     }
 
     pub fn notify(&mut self, notice: Notice, cx: &mut Context<Self>) {

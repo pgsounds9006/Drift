@@ -11,7 +11,7 @@ use async_channel::{Receiver, Sender};
 use drift_core::v1::{
     ActionError, ActionResult, ChildProbeResult, DirectoryBatch, DirectoryEntry, DirectoryError,
     ItemCommand, ItemKind, ItemTarget, ListDirectory, Location, MenuRequest, PathValue,
-    child_probe_result::Outcome,
+    TransferProgress, TransferResult, child_probe_result::Outcome,
 };
 
 use crate::{localization::Locale, menu::MenuContent, platform};
@@ -25,7 +25,32 @@ type Scan = dyn Fn(ListDirectory, Option<Receiver<()>>) -> Result<Receiver<Batch
 
 pub type OpenReply = Receiver<ActionResult>;
 pub use drift_core::v1::file_transfer::Source as Transfer;
-pub type TransferReply = Receiver<drift_core::v1::TransferResult>;
+
+// Progress is replaceable. Keep the terminal reply independent so a full
+// progress channel can never delay or displace the result or its receipt.
+pub struct TransferReply {
+    pub result: Receiver<TransferResult>,
+    pub progress: Option<Receiver<TransferProgress>>,
+}
+
+impl TransferReply {
+    pub async fn wait(self, mut update: impl FnMut(TransferProgress)) -> TransferResult {
+        use futures_util::FutureExt;
+        if let Some(progress) = self.progress {
+            loop {
+                futures_util::select_biased! {
+                    result = self.result.recv().fuse() => return result.unwrap_or_default(),
+                    snapshot = progress.recv().fuse() => match snapshot {
+                        Ok(value) => update(value),
+                        Err(_) => break,
+                    },
+                }
+            }
+        }
+        self.result.recv().await.unwrap_or_default()
+    }
+}
+
 pub type ClipboardReply = Receiver<drift_core::v1::ClipboardWrite>;
 type ShowMenu = dyn Fn(MenuRequest, Locale) -> Result<MenuContent, ActionError>;
 type HostTask<T> = futures_util::future::LocalBoxFuture<'static, Result<T, ActionError>>;
@@ -96,7 +121,7 @@ impl Host {
             search: None,
             copy: Box::new(platform::copy_text),
             can_paste: platform::can_paste,
-            transfer: Box::new(platform::transfers(window)),
+            transfer: Box::new(platform::transfers(window, cx)),
             item_command: Box::new(platform::item_commands(window)),
             open: Box::new(platform::open),
             terminal: Box::new(platform::open_terminal),

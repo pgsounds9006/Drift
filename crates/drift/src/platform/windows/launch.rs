@@ -14,7 +14,9 @@ use windows::{
     },
     core::{PCWSTR, w},
 };
+mod hotkey;
 mod tray;
+pub(crate) const SYSTEM_KEY: &str = "Win";
 mod win_e;
 pub(crate) use tray::Resident;
 pub(crate) use win_e::{ShortcutStatus, direct_launch};

@@ -46,6 +46,38 @@ use crate::{
 
 const LOCAL: &str = r"C:\work";
 
+// Check the painted fraction, including the compact bar under a label.
+fn check_share_bar(w: &gpui_kit::Window, id: impl Into<gpui_kit::ElementId>, ratio: f32) {
+    let cell = w.find(id).bounds().scale(w.scale_factor());
+    // Rounded overflow (e.g. the status bar) paints its children in a separate layer.
+    let scene = w.painted_scene();
+    let clipped = scene
+        .layers
+        .frames
+        .iter()
+        .filter_map(|layer| layer.content.scene());
+    let mut widths: Vec<_> = std::iter::once(scene)
+        .chain(clipped)
+        .flat_map(|scene| &scene.quads)
+        .map(|q| &q.bounds)
+        .filter(|b| {
+            b.left() >= cell.left()
+                && b.right() <= cell.right()
+                && b.top() >= cell.top()
+                && b.bottom() <= cell.bottom()
+                && b.size.height.0 > 0.
+        })
+        .map(|b| b.size.width.0)
+        .collect();
+    widths.sort_by(f32::total_cmp);
+    // GPUI may split a rounded surface into several clipped quads.
+    widths.dedup();
+    assert!(
+        widths.len() == 2 && (widths[0] - widths[1] * ratio).abs() <= 1.0,
+        "{cell:?}: {widths:?}"
+    );
+}
+
 fn scan(app: &Fixture, entries: Vec<DirectoryEntry>) {
     let (request, reply) = app.requests.try_recv().unwrap();
     reply
@@ -239,7 +271,10 @@ fn open_with_storage(
         transfer: Box::new(move |request| {
             let (send, receive) = async_channel::bounded(1);
             transfer.try_send((request, send)).unwrap();
-            Ok(receive)
+            Ok(filesystem::TransferReply {
+                result: receive,
+                progress: None,
+            })
         }),
         item_command: Box::new(move |command| {
             execute.try_send(command).unwrap();

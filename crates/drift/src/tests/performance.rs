@@ -189,7 +189,28 @@ fn release_responsiveness(cx: &mut TestAppContext) {
     frame(&app, cx);
     eprintln!("scroll {:?}", start.elapsed());
     dispatch("home", cx);
-    let first = cx.update(|cx| app.view.read(cx).active().rows[0].ordinal);
+    measure_menu(&app, cx);
+}
+
+#[gpui_kit::test]
+#[ignore = "queries installed Explorer extensions for two temporary files"]
+fn menu_responsiveness(cx: &mut TestAppContext) {
+    let root = tempfile::tempdir().unwrap();
+    let names = ["drift-probe-a.txt", "drift-probe-b.txt"];
+    for name in names {
+        std::fs::write(root.path().join(name), []).unwrap();
+    }
+    let app = open(cx, &[root.path()]);
+    scan(&app, vec![entry(1, names[0]), entry(2, names[1])]);
+    frame(&app, cx);
+    measure_menu(&app, cx);
+}
+
+fn measure_menu(app: &Fixture, cx: &mut TestAppContext) {
+    let [first, second] = cx.update(|cx| {
+        let rows = &app.view.read(cx).active().rows;
+        [rows[0].ordinal, rows[1].ordinal]
+    });
     // Native STA threads may not wake the deterministic test scheduler.
     // Poll their real replies here and deliver them from the test thread.
     let provider = crate::platform::isolated_menu_provider();
@@ -211,7 +232,12 @@ fn release_responsiveness(cx: &mut TestAppContext) {
             )
         })
     }));
-    for pass in ["first", "repeat", "stalled"] {
+    for (pass, ordinal) in [
+        ("first", first),
+        ("shared", second),
+        ("repeat", first),
+        ("stalled", first),
+    ] {
         if pass == "stalled" {
             cx.update(|cx| {
                 app.view
@@ -220,7 +246,7 @@ fn release_responsiveness(cx: &mut TestAppContext) {
         }
         let start = Instant::now();
         cx.update_window(app.window.into(), |_, w, cx| {
-            w.right_click(("entry-name", first), cx);
+            w.right_click(("entry-name", ordinal), cx);
             w.render_frame(cx);
             w.find_by_label(app.view.read(cx).locale.text(text::MENU_OPEN));
         })
@@ -238,6 +264,7 @@ fn release_responsiveness(cx: &mut TestAppContext) {
         if pass == "stalled" {
             app.busy_after_ms(cx, 3100);
         }
+        let mut visible = (preview > 0).then_some(basic);
         let (rows, failed) = loop {
             replies.borrow_mut().retain(|(rx, tx)| {
                 while let Ok(page) = rx.try_recv() {
@@ -249,7 +276,7 @@ fn release_responsiveness(cx: &mut TestAppContext) {
                 }
                 !rx.is_closed()
             });
-            frame(&app, cx);
+            frame(app, cx);
             let (rows, pending, failed) = cx.update(|cx| {
                 app.view
                     .read(cx)
@@ -258,6 +285,9 @@ fn release_responsiveness(cx: &mut TestAppContext) {
                     .unwrap()
                     .measurement()
             });
+            if rows > 0 {
+                visible.get_or_insert(start.elapsed());
+            }
             if !pending {
                 break (rows, failed);
             }
@@ -268,10 +298,10 @@ fn release_responsiveness(cx: &mut TestAppContext) {
             std::thread::sleep(Duration::from_millis(1));
         };
         eprintln!(
-            "menu {pass} basic={basic:?} preview={preview} rows={rows} failed={failed} total={:?}",
+            "menu {pass} basic={basic:?} preview={preview} first_extension={visible:?} rows={rows} failed={failed} total={:?}",
             start.elapsed()
         );
-        dispatch("escape", cx);
+        keys(app, cx, &["escape"]);
         replies.borrow_mut().clear();
     }
 }

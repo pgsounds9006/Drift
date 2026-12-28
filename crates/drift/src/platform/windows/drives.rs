@@ -92,7 +92,7 @@ struct DriveWatch {
 // A drive can be a disconnected mapping even before its type is known.
 // Isolate each letter without querying the volume. UNC servers and shares
 // share a bounded pool, including verbatim paths and bare server names.
-fn letter(path: &Path) -> Option<u8> {
+pub(super) fn letter(path: &Path) -> Option<u8> {
     if let Some(Component::Prefix(prefix)) = path.components().next()
         && let Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) = prefix.kind()
         && letter.is_ascii_alphabetic()

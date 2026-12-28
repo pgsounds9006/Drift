@@ -218,7 +218,9 @@ fn context_menu_settings_fit_a_narrow_window_at_every_scale(cx: &mut TestAppCont
                 ];
                 assert_eq!(w.find("menu-tab-builtins").selected(), Some(true));
                 assert_eq!(w.find("menu-tab-extensions").selected(), Some(false));
-                assert!(tabs[0].right() <= tabs[1].left() || tabs[0].bottom() <= tabs[1].top());
+                assert_eq!(tabs[0].right(), tabs[1].left(), "{lang} {scale}%");
+                assert_eq!(tabs[0].top(), tabs[1].top());
+                assert_eq!(tabs[0].bottom(), tabs[1].bottom());
                 for (id, bounds) in [
                     ("menu-tab-builtins", tabs[0]),
                     ("menu-tab-extensions", tabs[1]),
@@ -228,7 +230,7 @@ fn context_menu_settings_fit_a_narrow_window_at_every_scale(cx: &mut TestAppCont
                         w.painted_quads().iter().any(|quad| {
                             quad.bounds == painted
                                 && quad.border_widths.top.0 > 0.
-                                && quad.border_widths.left.0 > 0.
+                                && (quad.border_widths.left.0 > 0.) == (id == "menu-tab-builtins")
                                 && quad.border_widths.right.0 > 0.
                                 && quad.border_widths.bottom.0 > 0.
                         }),
@@ -448,6 +450,7 @@ fn cached_rows_keep_position_and_choice_across_delayed_replacement(cx: &mut Test
                 w.render_frame(cx);
                 w.right_click(("entry-name", 1_u64), cx);
                 w.render_frame(cx);
+                w.find("menu-progress");
                 (
                     w.find("popup-menu").bounds(),
                     w.find_by_label("Cached tools").bounds(),
@@ -464,9 +467,10 @@ fn cached_rows_keep_position_and_choice_across_delayed_replacement(cx: &mut Test
             cx.run_until_parked();
             cx.update_window(app.window.into(), |_, w, cx| {
                 w.render_frame(cx);
-                assert_eq!(w.find("popup-menu").bounds(), before.0);
+                assert!(w.try_find("menu-progress").is_none());
+                assert_eq!(w.find("popup-menu").bounds().origin, before.0.origin);
                 assert_eq!(w.find_by_label("Cached tools").bounds(), before.1);
-                assert!(w.try_find_by_label("Changed command").is_none());
+                assert!(w.find_by_label("Changed command").bounds().top() >= before.1.bottom());
             })
             .unwrap();
         }
@@ -498,7 +502,7 @@ fn cached_rows_keep_position_and_choice_across_delayed_replacement(cx: &mut Test
 }
 
 #[gpui_kit::test]
-fn a_preview_without_a_native_id_waits_for_a_new_live_button_in_place(cx: &mut TestAppContext) {
+fn a_layout_only_preview_waits_for_a_new_live_button_in_place(cx: &mut TestAppContext) {
     let app = open(cx, &[LOCAL]);
     scan(&app, vec![entry(1, "sample.txt")]);
     let (send, replies) = async_channel::unbounded();
@@ -944,15 +948,11 @@ fn popup_keeps_partial_results_and_wraps_text_beyond_the_display(cx: &mut TestAp
     cx.run_until_parked();
     cx.update_window(app.window.into(), |_, window, cx| {
         window.render_frame(cx);
-        assert!(window.try_find_by_label("먼저 준비된 명령").is_none());
-        assert!(
-            app.view
-                .read(cx)
-                .menu_session
-                .as_ref()
-                .unwrap()
-                .is_loading()
-        );
+        window.find_by_label("먼저 준비된 명령");
+        window.find("menu-progress");
+        let session = app.view.read(cx).menu_session.as_ref().unwrap();
+        assert!(session.is_loading());
+        assert!(!session.waiting_for_first_command());
     })
     .unwrap();
     let title = "이름이 아주 긴 선택 항목의 경로를 포함한 확장 명령 ".repeat(20);
@@ -977,6 +977,7 @@ fn popup_keeps_partial_results_and_wraps_text_beyond_the_display(cx: &mut TestAp
                 .is_loading()
         );
         assert!(send.is_closed());
+        assert!(window.try_find("menu-progress").is_none());
         let short = window.find_by_label("먼저 준비된 명령").bounds();
         let long = window.find_by_label(&title).bounds();
         assert!(
@@ -1046,7 +1047,9 @@ fn status_stays_at_bottom_and_popup_uses_the_monitor(cx: &mut TestAppContext) {
         enabled: true,
         ..Default::default()
     }));
-    reply.try_send(extra).unwrap();
+    reply
+        .try_send(MenuPage::progress(menu.request_id, extra.items.clone()))
+        .unwrap();
     scan.try_send(Ok(DirectoryBatch {
         request_id: request.request_id,
         entries: vec![entry(7, "새 항목")],
@@ -1079,9 +1082,42 @@ fn status_stays_at_bottom_and_popup_uses_the_monitor(cx: &mut TestAppContext) {
     })
     .unwrap();
     cx.run_until_parked();
+    let before = cx
+        .update_window(app.window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.find_by_label(CHILD_LABEL).bounds()
+        })
+        .unwrap();
+    // A late handler earlier in registration order must not move the row
+    // under the pointer or tear down the active submenu.
+    extra.items.insert(
+        0,
+        MenuItem {
+            label: "Late command".into(),
+            choice: Some(MenuChoice {
+                request_id: menu.request_id,
+                token: 46,
+            }),
+            enabled: true,
+            ..Default::default()
+        },
+    );
+    reply.try_send(extra).unwrap();
+    cx.run_until_parked();
     cx.update_window(app.window.into(), |_, window, cx| {
         window.render_frame(cx);
         let child = window.find_by_label(CHILD_LABEL).bounds();
+        assert_eq!(child, before);
+        assert_eq!(
+            app.view
+                .read(cx)
+                .menu_session
+                .as_ref()
+                .unwrap()
+                .measurement()
+                .0,
+            46
+        );
         assert!(
             child.size.width > px(240.),
             "submenu must fit its own label: {child:?}"

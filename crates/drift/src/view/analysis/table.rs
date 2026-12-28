@@ -101,23 +101,9 @@ impl Columns {
                         .child(label),
                 )
                 .when_some(share, |cell, r| {
-                    let track = canvas(
-                        |_, _, _| (),
-                        move |bounds, _, window, _| {
-                            let radius = bounds.size.height * 0.5;
-                            window.paint_quad(fill(bounds, p.states.hover).corner_radii(radius));
-                            if r > 0. {
-                                let mut bar = bounds;
-                                bar.size.width *= r.clamp(0., 1.) as f32;
-                                window.paint_quad(
-                                    fill(bar, p.dim.opacity(0.75))
-                                        .corner_radii(radius.min(bar.size.width * 0.5)),
-                                );
-                            }
-                        },
-                    )
-                    .when(compact, |el| el.h(px(2.) * p.zoom).w_full())
-                    .when(!compact, |el| el.h(px(6.) * p.zoom).flex_1());
+                    let track = proportion_bar(r, p)
+                        .when(compact, |el| el.h(px(2.) * p.zoom).w_full())
+                        .when(!compact, |el| el.flex_1());
                     cell.when(!compact, |s| s.flex_row_reverse()).child(track)
                 })
                 .test_support(),

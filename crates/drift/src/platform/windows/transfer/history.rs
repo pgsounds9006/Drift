@@ -67,7 +67,7 @@ pub(super) fn return_items(
             }
             let folder = to.parent().ok_or(invalid)?;
             let sources = std::slice::from_ref(from);
-            let report = progress::Report::for_placement(sources, folder);
+            let report = progress::Report::for_placement(sources, folder, None);
             let name = HSTRING::from(to.file_name().ok_or(invalid)?);
             result = run_operation(
                 &report,

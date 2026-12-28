@@ -1,7 +1,7 @@
 //! Record completed top-level destinations and recycled identities. The native progress UI owns conflict
 //! choices and cancellation. Never requeue a skipped or failed item here.
 use super::{path_key, placement, trash};
-use drift_core::v1::{ActionError, ActionResult, FilePlacement};
+use drift_core::v1::{ActionError, ActionResult, FilePlacement, TransferProgress};
 use std::sync::{Arc, Mutex};
 use std::{
     collections::{HashMap, HashSet},
@@ -27,13 +27,18 @@ struct Batch {
     outputs: HashMap<Vec<u8>, PathBuf>,
 }
 
+pub(super) type Updates = async_channel::Sender<TransferProgress>;
+
 #[derive(Default, Clone)]
-pub(super) struct Report(Arc<Mutex<Batch>>);
+pub(super) struct Report {
+    batch: Arc<Mutex<Batch>>,
+    updates: Option<Updates>,
+}
 
 impl Report {
     // Do not offer to undo a merge/overwrite by deleting the destination.
     // Record only direct children of the destination, never nested progress.
-    pub fn for_placement(sources: &[PathBuf], folder: &Path) -> Self {
+    pub fn for_placement(sources: &[PathBuf], folder: &Path, updates: Option<Updates>) -> Self {
         let occupied = sources
             .iter()
             .filter_map(|s| s.file_name())
@@ -44,11 +49,14 @@ impl Report {
             })
             .map(|path| path_key(&path))
             .collect();
-        Self(Arc::new(Mutex::new(Batch {
-            destination: Some(path_key(folder)),
-            occupied,
-            ..Default::default()
-        })))
+        Self {
+            batch: Arc::new(Mutex::new(Batch {
+                destination: Some(path_key(folder)),
+                occupied,
+                ..Default::default()
+            })),
+            updates,
+        }
     }
     fn placed(&self, from: Ref<IShellItem>, to: Ref<IShellItem>, status: HRESULT) {
         self.record(status, true);
@@ -61,7 +69,7 @@ impl Report {
         ) else {
             return;
         };
-        let mut batch = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut batch = self.batch.lock().unwrap_or_else(|e| e.into_inner());
         if batch.destination.is_some()
             && batch.destination == to.parent().map(path_key)
             && !batch.occupied.contains(&path_key(&to))
@@ -79,7 +87,7 @@ impl Report {
             return Vec::new();
         }
         let mut outputs =
-            std::mem::take(&mut self.0.lock().unwrap_or_else(|e| e.into_inner()).outputs);
+            std::mem::take(&mut self.batch.lock().unwrap_or_else(|e| e.into_inner()).outputs);
         sources
             .iter()
             .map(|source| {
@@ -90,14 +98,20 @@ impl Report {
             .unwrap_or_default()
     }
     pub fn recycled(&self) -> Vec<Vec<u8>> {
-        std::mem::take(&mut self.0.lock().unwrap_or_else(|e| e.into_inner()).recycled)
+        std::mem::take(
+            &mut self
+                .batch
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .recycled,
+        )
     }
     pub fn listener(&self) -> IFileOperationProgressSink {
         Listener(self.clone()).into()
     }
 
     fn record(&self, status: HRESULT, item: bool) {
-        let mut batch = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut batch = self.batch.lock().unwrap_or_else(|e| e.into_inner());
         match status {
             COPYENGINE_S_USER_IGNORED => batch.skipped = true,
             COPYENGINE_E_USER_CANCELLED | COPYENGINE_E_CANCELLED => batch.cancelled = true,
@@ -110,7 +124,7 @@ impl Report {
     }
 
     pub fn finish(&self, result: ActionResult) -> ActionResult {
-        let batch = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let batch = self.batch.lock().unwrap_or_else(|e| e.into_inner());
         if batch.changed
             && (batch.skipped
                 || batch.cancelled
@@ -215,7 +229,7 @@ impl IFileOperationProgressSink_Impl for Listener_Impl {
             && let Some(id) = super::identity::trash_id(&path)
         {
             self.0
-                .0
+                .batch
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .recycled
@@ -238,7 +252,12 @@ impl IFileOperationProgressSink_Impl for Listener_Impl {
     ) -> Result<()> {
         Ok(())
     }
-    fn UpdateProgress(&self, _: u32, _: u32) -> Result<()> {
+    fn UpdateProgress(&self, total: u32, completed: u32) -> Result<()> {
+        if let Some(updates) = &self.0.updates {
+            // Shell callbacks must never wait for a frame or abort a copy
+            // because its originating window is gone.
+            let _ = updates.force_send(TransferProgress { completed, total });
+        }
         Ok(())
     }
     fn ResetTimer(&self) -> Result<()> {
@@ -250,6 +269,36 @@ impl IFileOperationProgressSink_Impl for Listener_Impl {
     fn ResumeTimer(&self) -> Result<()> {
         Ok(())
     }
+}
+
+#[test]
+fn shell_progress_is_replaceable_and_does_not_own_the_result() {
+    let (send, updates) = async_channel::bounded(1);
+    let report = Report {
+        updates: Some(send),
+        ..Default::default()
+    };
+    let listener = report.listener();
+    // SAFETY: the progress sink is owned here. No filesystem operation runs.
+    unsafe {
+        listener.UpdateProgress(0, 0).unwrap();
+        listener.UpdateProgress(500, 5).unwrap();
+        listener.UpdateProgress(500, 253).unwrap();
+        assert_eq!(
+            updates.try_recv().unwrap(),
+            TransferProgress {
+                completed: 253,
+                total: 500
+            }
+        );
+        assert!(updates.is_empty());
+        drop(updates);
+        listener.UpdateProgress(500, 500).unwrap();
+    }
+    assert_eq!(
+        report.finish(ActionResult::cancelled()),
+        ActionResult::cancelled()
+    );
 }
 
 #[test]

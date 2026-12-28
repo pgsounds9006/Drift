@@ -87,8 +87,11 @@ fn transfer(
     sequence: Option<NonZeroU32>,
     owner: Option<HWND>,
     flags: FILEOPERATION_FLAGS,
+    updates: Option<progress::Updates>,
 ) -> Result<TransferResult, ActionError> {
     let (folder, paths, cut) = match request {
+        // The offer is only valid during the window's drop callback.
+        Transfer::ImportDrop(_) => return Err(ActionError::Unavailable),
         Transfer::CreateFolder(request) => return create_folder(request),
         Transfer::Rename(request) => return rename(request),
         Transfer::InternalDrop(drop) => {
@@ -107,7 +110,7 @@ fn transfer(
                 .iter()
                 .map(|item| checked_path(item, &mut verification))
                 .collect::<Result<_, _>>()?;
-            return perform(&folder, paths, moving, owner, flags);
+            return perform(&folder, paths, moving, owner, flags, updates);
         }
         Transfer::Delete(request) => {
             let policy = deletion(request.mode())?;
@@ -142,7 +145,7 @@ fn transfer(
             (folder, paths, cut)
         }
     };
-    let result = perform(&folder, paths, cut.is_some(), owner, flags)?;
+    let result = perform(&folder, paths, cut.is_some(), owner, flags, updates)?;
     if let Some(cut) = cut
         && result.result == Some(ActionResult::completed())
     {
@@ -157,6 +160,7 @@ fn perform(
     moving: bool,
     owner: Option<HWND>,
     mut flags: FILEOPERATION_FLAGS,
+    updates: Option<progress::Updates>,
 ) -> Result<TransferResult, ActionError> {
     let destination_key = path_key(folder);
     if destination_key.is_empty() || server(folder).is_some() || sources.is_empty() {
@@ -186,7 +190,7 @@ fn perform(
         }
         Vec::new()
     };
-    let report = progress::Report::for_placement(&sources, folder);
+    let report = progress::Report::for_placement(&sources, folder, updates);
     let result = if sources.is_empty() {
         ActionResult::completed()
     } else {
@@ -554,13 +558,16 @@ fn run_operation(
 
 pub fn transfers(
     window: &gpui_kit::Window,
+    cx: &gpui_kit::App,
 ) -> impl Fn(Transfer) -> Result<TransferReply, ActionError> + use<> {
+    let incoming = super::incoming::attach(window, cx);
     let hwnd = presentation::handle(window).map(|h| h.0 as isize);
     // A long transfer or conflict dialog must not occupy a menu or clipboard STA.
     let worker = OnceCell::new();
     move |request| {
         let owner = hwnd.ok_or(ActionError::Unavailable)?;
         let sequence = match &request {
+            Transfer::ImportDrop(drop) => return incoming.accept(drop),
             Transfer::Drop(_)
             | Transfer::InternalDrop(_)
             | Transfer::Delete(_)
@@ -571,7 +578,8 @@ pub fn transfers(
             | Transfer::CreateFolder(_) => None,
             Transfer::PasteInto(_) => clipboard_win::raw::seq_num(),
         };
-        let (tx, rx) = async_channel::bounded(1);
+        let (tx, result) = async_channel::bounded(1);
+        let (updates, progress) = async_channel::bounded(1);
         worker
             .get_or_init(|| sta::Pool::new("drift-transfer", 1))
             .submit(move || async move {
@@ -580,6 +588,7 @@ pub fn transfers(
                     sequence,
                     Some(HWND(owner as _)),
                     FOF_ALLOWUNDO | FOF_NO_CONNECTED_ELEMENTS,
+                    Some(updates),
                 )
                 .unwrap_or_else(|error| TransferResult {
                     result: Some(ActionResult::failed(error)),
@@ -587,7 +596,10 @@ pub fn transfers(
                 });
                 let _ = tx.try_send(reply);
             })?;
-        Ok(rx)
+        Ok(TransferReply {
+            result,
+            progress: Some(progress),
+        })
     }
 }
 
@@ -625,8 +637,14 @@ mod tests {
             name: "새 폴더".into(),
         };
         for number in [2, 3] {
-            let result =
-                transfer(Transfer::CreateFolder(request.clone()), None, None, QUIET).unwrap();
+            let result = transfer(
+                Transfer::CreateFolder(request.clone()),
+                None,
+                None,
+                QUIET,
+                None,
+            )
+            .unwrap();
             assert_eq!(result.result, Some(ActionResult::completed()));
             let expected = folder.join(format!("새 폴더 ({number})"));
             assert!(expected.is_dir());
@@ -660,7 +678,7 @@ mod tests {
                 item: Some(item_target(path, folder)),
                 name: name.to_owned(),
             };
-            transfer(Transfer::Rename(request), None, None, QUIET)
+            transfer(Transfer::Rename(request), None, None, QUIET, None)
         };
         for name in [
             "",
@@ -901,7 +919,7 @@ mod tests {
                 destination: Some(encode(to.as_os_str())),
                 effect: action.into(),
             });
-            let result = transfer(request, None, None, QUIET).unwrap();
+            let result = transfer(request, None, None, QUIET, None).unwrap();
             assert_eq!(result.result, Some(ActionResult::completed()));
             assert_eq!(result.source_folders.is_empty(), action == Effect::Copy);
             assert_eq!(fs::read(to.join(name)).unwrap(), b"drift transfer fixture");
@@ -978,7 +996,7 @@ mod tests {
         })
         .unwrap();
         let created = creation(created).folder.unwrap();
-        let copied = perform(&target, vec![source.clone()], false, None, QUIET).unwrap();
+        let copied = perform(&target, vec![source.clone()], false, None, QUIET, None).unwrap();
         let copied = placements(&copied)[0].current.clone().unwrap();
         let recycle = |item| {
             let result = delete(vec![item], None, Deletion::Recycle).unwrap();
@@ -1035,6 +1053,28 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "copies a 64 MiB file and requires intermediate Windows Shell progress"]
+    fn shell_progress_during_one_large_copy() {
+        let _sta = sta::Apartment::new().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("payload.bin");
+        let target = dir.path().join("target");
+        fs::create_dir(&target).unwrap();
+        fs::write(&file, vec![45u8; 64 * 1024 * 1024]).unwrap();
+        let (report, updates) = async_channel::unbounded();
+        let reply = perform(&target, vec![file], false, None, QUIET, Some(report)).unwrap();
+        assert_eq!(reply.result, Some(ActionResult::completed()));
+        assert!(
+            std::iter::from_fn(|| updates.try_recv().ok())
+                .any(|p| p.completed > 0 && p.completed < p.total)
+        );
+        assert_eq!(
+            fs::metadata(target.join("payload.bin")).unwrap().len(),
+            64 * 1024 * 1024
+        );
+    }
+
+    #[test]
     fn shell_transfers_mixed_selections_and_rejects_invalid_groups_before_writing() {
         let _sta = sta::Apartment::new().unwrap();
         let dir = tempfile::tempdir().unwrap();
@@ -1053,7 +1093,7 @@ mod tests {
             expected_revision: Some(1),
         });
         assert_eq!(
-            transfer(stale, NonZeroU32::new(2), None, QUIET),
+            transfer(stale, NonZeroU32::new(2), None, QUIET, None),
             Err(ActionError::Conflict)
         );
         for invalid in [
@@ -1063,7 +1103,7 @@ mod tests {
         ] {
             let invalid = vec![file.clone(), invalid];
             assert_eq!(
-                perform(&target, invalid, true, None, QUIET),
+                perform(&target, invalid, true, None, QUIET, None),
                 Err(ActionError::InvalidInput)
             );
             assert_eq!(fs::read_dir(&target).unwrap().count(), 0);
@@ -1072,7 +1112,7 @@ mod tests {
             sources: group.iter().map(|p| encode(p.as_os_str())).collect(),
             destination: Some(encode(target.as_os_str())),
         });
-        let copy = transfer(drop, None, None, QUIET).unwrap();
+        let copy = transfer(drop, None, None, QUIET, None).unwrap();
         assert_eq!(copy.result, Some(ActionResult::completed()));
         assert_eq!(placements(&copy).len(), 2);
         assert!(placements(&copy).iter().all(|p| p.previous.is_none()));
@@ -1096,10 +1136,10 @@ mod tests {
             })
         };
         assert_eq!(
-            transfer(request(Effect::Unspecified), None, None, QUIET),
+            transfer(request(Effect::Unspecified), None, None, QUIET, None),
             Err(ActionError::InvalidInput)
         );
-        let reply = transfer(request(Effect::Move), None, None, QUIET).unwrap();
+        let reply = transfer(request(Effect::Move), None, None, QUIET, None).unwrap();
         assert_eq!(reply.result, Some(ActionResult::completed()));
         assert_eq!(reply.source_folders.len(), 2);
         assert_eq!(placements(&reply).len(), 2);
@@ -1115,7 +1155,7 @@ mod tests {
         assert_eq!(placements(&redo).len(), 2);
         let same = vec![moved.join("메모.txt")];
         for moving in [true, false] {
-            let reply = perform(&moved, same.clone(), moving, None, QUIET).unwrap();
+            let reply = perform(&moved, same.clone(), moving, None, QUIET, None).unwrap();
             assert_eq!(reply.result, Some(ActionResult::completed()));
             assert_eq!(fs::read(&same[0]).unwrap(), b"memo");
             if !moving {

@@ -29,11 +29,16 @@ use drift_core::v1::{
 
 mod cache;
 mod classic;
+mod execution;
 mod icons;
 mod packaged;
+mod prediction;
 mod provider;
 mod query;
+mod scoped;
 mod session;
+#[cfg(test)]
+mod study;
 mod visibility;
 use super::sta;
 
@@ -91,12 +96,26 @@ fn provider(
     hwnd: Option<isize>,
     cache: Arc<Cache>,
 ) -> impl Fn(MenuRequest, Locale) -> Result<MenuContent, ActionError> {
-    let modern = Provider::packaged(cache.clone());
+    let catalog = Arc::new(packaged::Catalog::default());
+    let modern = Provider::packaged(cache.clone(), catalog.clone());
     let classic = Provider::classic(cache.clone());
+    let clicks = sta::Pool::new("drift-menu-click", 2);
     move |request, locale| {
         let query = Arc::new(Query::from_request(&request)?);
         let kind = query.kind;
-        let actions = Arc::new(Commands::new(request.request_id, &query));
+        let mut at = POINT::default();
+        // SAFETY: at is writable for this call. Failure leaves the default position.
+        let _ = unsafe { GetCursorPos(&mut at) };
+        let place = hwnd.map(|hwnd| Invocation { hwnd, at });
+        let preview = cache.preview(&query, locale);
+        let plan = place.map(|place| execution::Plan {
+            place,
+            query: query.clone(),
+            workers: clicks.clone(),
+            catalog: catalog.clone(),
+            classic: preview.scoped.clone(),
+        });
+        let actions = Arc::new(Commands::new(request.request_id, &query, plan));
         let mut immediate = MenuPage::finished(actions.id, vec![], None);
         if kind == MenuKind::File {
             immediate
@@ -108,22 +127,11 @@ fn provider(
                 .items
                 .push(actions.local(locale, ShellAction::Properties));
         }
-        let mut at = POINT::default();
-        // SAFETY: at is writable for this call. Failure leaves the default position.
-        let _ = unsafe { GetCursorPos(&mut at) };
         // Classic needs a common parent. Cross-folder clipboard commands
         // are already in the immediate group and use the same item port.
-        let preview = cache.preview(&query, locale);
         let sections = std::iter::once(&modern)
             .chain((!query.spans_folders()).then_some(&classic))
-            .map(|provider| {
-                provider.load(
-                    hwnd.map(|hwnd| Invocation { hwnd, at }),
-                    query.clone(),
-                    &preview,
-                    &actions,
-                )
-            })
+            .map(|provider| provider.load(place, query.clone(), &preview, &actions))
             .collect();
         Ok(MenuContent {
             immediate,

@@ -1,7 +1,7 @@
 //! Logical display coordinates only. No native monitor or window handles persist.
 use crate::{explorer::Explorer, shortcuts, storage::Store};
 use drift_core::v1::WindowPlacement;
-use gpui_kit::{App, Bounds, Pixels, Window, WindowBounds, point, px, size};
+use gpui_kit::{App, Bounds, DisplayId, Pixels, Window, WindowBounds, point, px, size};
 
 pub(crate) struct Placement {
     file: Store<WindowPlacement>,
@@ -10,20 +10,20 @@ pub(crate) struct Placement {
 
 fn restored(
     data: &WindowPlacement,
-    screens: impl Iterator<Item = Bounds<Pixels>>,
-) -> Option<WindowBounds> {
+    screens: impl Iterator<Item = (DisplayId, Bounds<Pixels>)>,
+) -> Option<(DisplayId, WindowBounds)> {
     if !(540..=65535).contains(&data.width) || !(320..=65535).contains(&data.height) {
         return None;
     }
     let origin = point(px(data.x as f32), px(data.y as f32));
     let desired = size(px(data.width as f32), px(data.height as f32));
-    let area = screens
-        .filter(|b| b.size.width >= px(540.) && b.size.height >= px(320.))
-        .filter_map(|display| {
+    let (id, area) = screens
+        .filter(|(_, b)| b.size.width >= px(540.) && b.size.height >= px(320.))
+        .filter_map(|(id, display)| {
             let overlap = Bounds::new(origin, desired).intersect(&display);
             (overlap.size.width > px(0.) && overlap.size.height > px(0.)).then_some((
                 (f32::from(overlap.size.width) * f32::from(overlap.size.height)) as u64,
-                display,
+                (id, display),
             ))
         })
         .max_by_key(|(pixels, _)| *pixels)?
@@ -37,11 +37,12 @@ fn restored(
         ),
         size(width, height),
     );
-    Some(if data.maximized {
+    let bounds = if data.maximized {
         WindowBounds::Maximized(rect)
     } else {
         WindowBounds::Windowed(rect)
-    })
+    };
+    Some((id, bounds))
 }
 
 impl Placement {
@@ -55,8 +56,11 @@ impl Placement {
         Some(Self { file, last })
     }
 
-    pub fn bounds(&self, cx: &App) -> Option<WindowBounds> {
-        restored(&self.last, cx.displays().iter().map(|d| d.visible_bounds()))
+    pub fn restore(&self, cx: &App) -> Option<(DisplayId, WindowBounds)> {
+        restored(
+            &self.last,
+            cx.displays().iter().map(|d| (d.id(), d.visible_bounds())),
+        )
     }
 
     fn observe(&mut self, window: &Window) {
@@ -112,6 +116,28 @@ impl Drop for Placement {
 }
 
 #[test]
+fn secondary_display_and_saved_bounds_are_restored_together() {
+    let primary = Bounds::new(point(px(0.), px(0.)), size(px(1920.), px(1080.)));
+    let second = Bounds::new(point(px(1920.), px(0.)), size(px(1280.), px(720.)));
+    let saved = WindowPlacement {
+        x: 2020,
+        y: 45,
+        width: 764,
+        height: 481,
+        maximized: false,
+    };
+    let screens = [(DisplayId::new(1), primary), (DisplayId::new(2), second)];
+    let Some((id, WindowBounds::Windowed(bounds))) = restored(&saved, screens.into_iter()) else {
+        panic!()
+    };
+    assert_eq!(id, DisplayId::new(2));
+    assert_eq!(
+        bounds,
+        Bounds::new(point(px(2020.), px(45.)), size(px(764.), px(481.)))
+    );
+}
+
+#[test]
 fn detached_monitors_and_smaller_work_areas_are_safe() {
     let area = Bounds::new(point(px(-1280.), px(0.)), size(px(1280.), px(720.)));
     let mut saved = WindowPlacement {
@@ -121,10 +147,13 @@ fn detached_monitors_and_smaller_work_areas_are_safe() {
         height: 1024,
         maximized: true,
     };
-    assert!(restored(&saved, std::iter::once(area)).is_none());
+    let screen = (DisplayId::new(2), area);
+    assert!(restored(&saved, std::iter::once(screen)).is_none());
     saved.x = -1120;
-    let Some(WindowBounds::Maximized(bounds)) = restored(&saved, std::iter::once(area)) else {
+    let Some((id, WindowBounds::Maximized(bounds))) = restored(&saved, std::iter::once(screen))
+    else {
         panic!()
     };
+    assert_eq!(id, screen.0);
     assert_eq!(bounds, area);
 }

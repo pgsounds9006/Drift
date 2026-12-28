@@ -32,31 +32,26 @@ impl Explorer {
             .on_click(cx.listener(|this, _, _, cx| {
                 this.change_settings(|prefs| prefs.hidden_menu_commands.clear(), cx);
             }));
-        let tabs = horizontal()
-            .w_full()
-            .flex_wrap()
-            .gap(TIGHT_GAP)
-            .mt(INSET)
-            .child(
-                tab_button(
-                    "menu-tab-builtins",
-                    locale.text(text::SETTINGS_MENU_BUILTINS),
-                    settings.tab == MenuTab::Builtins,
-                )
-                .on_click(
-                    cx.listener(|this, _, _, cx| this.select_menu_tab(MenuTab::Builtins, cx)),
-                ),
+        let tabs = self
+            .choice_group(
+                "menu-command-tabs",
+                settings.tab,
+                [
+                    (
+                        MenuTab::Builtins,
+                        "menu-tab-builtins",
+                        text::SETTINGS_MENU_BUILTINS,
+                    ),
+                    (
+                        MenuTab::Extensions,
+                        "menu-tab-extensions",
+                        text::SETTINGS_MENU_EXTENSIONS,
+                    ),
+                ],
+                |this, tab, _, cx| this.select_menu_tab(tab, cx),
+                cx,
             )
-            .child(
-                tab_button(
-                    "menu-tab-extensions",
-                    locale.text(text::SETTINGS_MENU_EXTENSIONS),
-                    settings.tab == MenuTab::Extensions,
-                )
-                .on_click(
-                    cx.listener(|this, _, _, cx| this.select_menu_tab(MenuTab::Extensions, cx)),
-                ),
-            );
+            .mt(INSET);
         content = content
             .child(
                 horizontal()

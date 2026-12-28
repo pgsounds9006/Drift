@@ -87,34 +87,6 @@ fn progress(
     }
 }
 
-// Check the painted fraction, including the compact bar under the label.
-fn check_share_bar(w: &gpui_kit::Window, row: usize, ratio: f32) {
-    let cell = w
-        .find(("usage-share", row))
-        .bounds()
-        .scale(w.scale_factor());
-    let mut widths: Vec<_> = w
-        .painted_quads()
-        .iter()
-        .map(|q| &q.bounds)
-        .filter(|b| {
-            b.left() >= cell.left()
-                && b.right() <= cell.right()
-                && b.top() >= cell.top()
-                && b.bottom() <= cell.bottom()
-                && b.size.height.0 > 0.
-        })
-        .map(|b| b.size.width.0)
-        .collect();
-    widths.sort_by(f32::total_cmp);
-    // GPUI may split a rounded surface into several clipped quads.
-    widths.dedup();
-    assert!(
-        widths.len() == 2 && (widths[0] - widths[1] * ratio).abs() <= 1.0,
-        "{cell:?}: {widths:?}"
-    );
-}
-
 fn sample(bytes: u64) -> FolderSize {
     FolderSize {
         subtree: Some(FolderTotals {
@@ -258,7 +230,7 @@ fn analysis_tab_keeps_its_request_and_fits_both_themes(cx: &mut TestAppContext) 
             let share = w.find(("usage-share", 0_usize));
             assert_eq!(share.label(), Some(percent.as_str()));
             assert!(share.bounds().right() <= w.find(("usage-size", 0_usize)).bounds().left());
-            check_share_bar(w, 0, 1. / 6.);
+            check_share_bar(w, ("usage-share", 0_usize), 1. / 6.);
             assert!(w.find("analysis-tree-toggle").visible());
             w.click("analysis-tree-toggle", cx);
             w.render_frame(cx);
@@ -385,7 +357,7 @@ fn analysis_scope_controls_shares_and_direct_files_but_never_file_actions(cx: &m
         );
         assert_eq!(w.find(("usage-share", 3_usize)).label(), Some("—"));
         assert_eq!(w.find(("usage-size", 3_usize)).label(), Some("—"));
-        check_share_bar(w, 0, 0.6);
+        check_share_bar(w, ("usage-share", 0_usize), 0.6);
         assert!(
             w.find(("analysis-branch", 1_usize)).bounds().right()
                 <= w.find(("usage-row", 0_usize)).bounds().left()

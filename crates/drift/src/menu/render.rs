@@ -1,5 +1,38 @@
 use super::*;
 
+impl MenuSession {
+    pub(crate) fn popup(&self, locale: Locale, cx: &App) -> gpui_kit::Div {
+        use crate::theme::tokens::{GROUP_GAP, ICON_GAP};
+        use gpui_kit::component::{ActiveTheme, Sizable, spinner::Spinner};
+
+        let popup = div().flex().flex_col().child(self.view.clone());
+        if !self.has_providers() {
+            return popup;
+        }
+        // Keep the anchor height when progress ends. A menu against the
+        // bottom edge would otherwise slide down and lose the hovered child.
+        if !self.is_loading() {
+            return popup.pb(scaled(ROW_HEIGHT));
+        }
+        popup.child(
+            div()
+                .flex()
+                .items_center()
+                .id("menu-progress")
+                .test_support()
+                .h(scaled(ROW_HEIGHT))
+                .px(scaled(GROUP_GAP))
+                .gap(scaled(ICON_GAP))
+                .rounded(cx.theme().radius)
+                .bg(cx.theme().popover)
+                .text_color(cx.theme().muted_foreground)
+                .body_text()
+                .child(Spinner::new().xsmall())
+                .child(locale.text(text::MENU_LOADING_MORE)),
+        )
+    }
+}
+
 enum RowHint {
     None,
     Shortcut(String),
@@ -126,13 +159,14 @@ impl Selection {
     ) -> PopupMenuItem {
         let selection = self.clone();
         PopupMenuItem::element(move |window, _| {
-            let choice = selection.live_slots.get().and_then(|rows| {
-                rows.iter()
-                    .find(|row| {
-                        row.preview_slot == slot && row.label == label && row.checked == checked
-                    })
-                    .and_then(|row| row.choice)
-            });
+            let choice = selection
+                .live_slots
+                .borrow()
+                .iter()
+                .find(|row| {
+                    row.preview_slot == slot && row.label == label && row.checked == checked
+                })
+                .and_then(|row| row.choice);
             let menu_focus = menu_focus.clone();
             Button::new(("menu-live", slot))
                 .ghost()
@@ -415,14 +449,49 @@ impl Selection {
 }
 
 impl Contents {
+    pub(super) fn append_to(
+        &mut self,
+        view: &Entity<PopupMenu>,
+        start: usize,
+        selection: &Selection,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let rows = &self.shown[start..];
+        let size = MenuSize::measure(
+            window,
+            cx,
+            self.width,
+            rows.iter().map(|row| row.label.as_str()),
+        )
+        .with_footer(window);
+        self.width = size.width;
+        // The kit's builder takes ownership of the menu. Borrow an empty
+        // value during the swap: rebuilding would clear keyboard selection
+        // and destroy any open submenu. Only the original view is displayed.
+        PopupMenu::build(window, cx, |spare, window, cx| {
+            view.update(cx, |popup, cx| {
+                let menu = std::mem::replace(popup, spare);
+                let menu = selection.append(size.apply(menu), rows, &size, window, cx);
+                cx.notify();
+                std::mem::replace(popup, menu)
+            })
+        });
+    }
+
     pub(super) fn render(
-        &self,
+        &mut self,
         selection: &Selection,
         mut menu: PopupMenu,
         window: &mut Window,
         cx: &mut Context<PopupMenu>,
     ) -> PopupMenu {
-        let mut rows = self.rows();
+        let mut rows = self
+            .groups
+            .first()
+            .map(|_| self.provider_rows(0).cloned().collect::<Vec<_>>())
+            .unwrap_or_default();
+        rows.extend_from_slice(&self.shown);
         let toolbar: Vec<_> = self
             .toolbar
             .iter()
@@ -453,13 +522,19 @@ impl Contents {
         let any = !toolbar.is_empty() || !first.is_empty() || !rows.is_empty();
         let status = self
             .status()
-            .or_else(|| (!any).then_some(text::MENU_UNAVAILABLE))
+            .or_else(|| (!any && self.pending == 0).then_some(text::MENU_UNAVAILABLE))
             .map(|message| selection.locale.text(message));
         let toolbar_labels = toolbar
             .iter()
             .map(|action| selection.locale.text(action.label));
         let toolbar_width = layout::toolbar_width(window, toolbar_labels);
         let size = MenuSize::root(window, cx, toolbar_width, labels.chain(status));
+        let size = if self.groups.len() > 1 {
+            size.with_footer(window)
+        } else {
+            size
+        };
+        self.width = size.width;
         let focus = menu.focus_handle(cx);
         menu = size.apply(menu);
         if !toolbar.is_empty() {

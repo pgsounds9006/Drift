@@ -89,20 +89,20 @@ impl Category {
 // None is unread. A live result, even if empty or specific to another
 // target, must not be overwritten by a late disk restore.
 #[derive(Clone)]
-enum Page {
-    Ready(Arc<[Hint]>),
-    NeedsTarget,
+struct Page {
+    rows: Arc<[Hint]>,
+    complete: bool,
 }
 
 impl Page {
     fn unchanged(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::NeedsTarget, Self::NeedsTarget) => true,
-            (Self::Ready(a), Self::Ready(b)) => {
-                a.len() == b.len() && a.iter().zip(b.iter()).all(|(a, b)| a.unchanged(b))
-            }
-            _ => false,
-        }
+        self.complete == other.complete
+            && self.rows.len() == other.rows.len()
+            && self
+                .rows
+                .iter()
+                .zip(other.rows.iter())
+                .all(|(a, b)| a.unchanged(b))
     }
 }
 
@@ -111,15 +111,15 @@ type Memory = Mutex<LruCache<Category, Pages>>;
 
 pub(super) struct Preview {
     pub(super) key: Category,
+    pub(super) scoped: Arc<[scoped::Command]>,
     pages: Pages,
 }
 
 impl Preview {
     pub(super) fn rows(&self, source: Source) -> &[Hint] {
-        match &self.pages[source as usize] {
-            Some(Page::Ready(rows)) => rows,
-            _ => &[],
-        }
+        self.pages[source as usize]
+            .as_ref()
+            .map_or(&[], |page| &page.rows)
     }
 }
 
@@ -132,6 +132,7 @@ struct Update {
 pub(super) struct Cache {
     memory: Arc<Memory>,
     targets: Memory,
+    pub(super) scoped: scoped::Index,
     disk: Option<(async_channel::Sender<Update>, storage::CacheWorker)>,
 }
 
@@ -173,12 +174,13 @@ impl Cache {
         Arc::new(Self {
             memory,
             disk,
+            scoped: scoped::Index::new(NonZeroUsize::new(LIMIT).unwrap()),
             targets: Mutex::new(LruCache::new(NonZeroUsize::new(LIMIT).unwrap())),
         })
     }
 
-    // Read both sources before starting either worker. One visible preview
-    // fixes the entire popup layout, so a partial pair would lose commands.
+    // Take one snapshot before starting either worker. Each source can
+    // supply hints independently. Missing rows arrive on the live channel.
     pub(super) fn preview(&self, query: &Query, locale: Locale) -> Preview {
         self.lookup(Category::new(query, locale), query.single_path())
     }
@@ -196,10 +198,11 @@ impl Cache {
                 }
             }
         }
-        if path.is_some() && !pages.iter().all(|p| matches!(p, Some(Page::Ready(_)))) {
-            pages = Pages::default();
+        Preview {
+            scoped: self.scoped.get(&key, path),
+            key,
+            pages,
         }
-        Preview { key, pages }
     }
 
     pub(super) fn save(
@@ -213,16 +216,28 @@ impl Cache {
         debug_assert_ne!(key.kind, MenuKind::Selection);
         let hints: Arc<[Hint]> = hints.into();
         if complete {
-            self.targets
-                .lock()
-                .unwrap()
-                .get_or_insert_mut(key.exact(path), Pages::default)[source as usize] =
-                Some(Page::Ready(hints.clone()));
+            let mut targets = self.targets.lock().unwrap();
+            let pages = targets.get_or_insert_mut(key.exact(path), Pages::default);
+            pages[source as usize] = Some(Page {
+                rows: hints.clone(),
+                complete,
+            });
         }
-        let page = if hints.iter().all(|hint| hint.reusable(path)) {
-            Page::Ready(hints)
-        } else {
-            Page::NeedsTarget
+        // A proposed archive name belongs to the exact path. It should
+        // neither leak into another menu nor suppress its other commands.
+        let page = match hints.iter().position(|hint| !hint.reusable(path)) {
+            None => Page {
+                rows: hints,
+                complete,
+            },
+            Some(first) => Page {
+                rows: hints[..first]
+                    .iter()
+                    .chain(hints[first + 1..].iter().filter(|hint| hint.reusable(path)))
+                    .cloned()
+                    .collect(),
+                complete: false,
+            },
         };
         if self.remember(key, source, &page)
             && let Some((send, _)) = &self.disk
@@ -238,7 +253,14 @@ impl Cache {
     pub(super) fn remember_selection(&self, key: &Category, source: Source, hints: Vec<Hint>) {
         debug_assert_eq!(key.kind, MenuKind::Selection);
         if !key.selection.is_empty() {
-            self.remember(key, source, &Page::Ready(hints.into()));
+            self.remember(
+                key,
+                source,
+                &Page {
+                    rows: hints.into(),
+                    complete: true,
+                },
+            );
         }
     }
 
@@ -296,15 +318,27 @@ fn restore(memory: &Memory, cache: MenuPreviewCache) {
 }
 
 fn restore_rows(rows: Vec<MenuHint>, source: Source, complete: bool) -> Page {
-    if !complete {
-        return Page::NeedsTarget;
+    let count = rows.len();
+    let rows: Arc<[_]> = unique_rows(rows)
+        .filter_map(|row| decode(row, source))
+        .collect();
+    Page {
+        complete: complete && rows.len() == count,
+        rows,
     }
+}
+
+// Omit every occurrence of an ambiguous identity, including the first.
+fn unique_rows(rows: Vec<MenuHint>) -> impl Iterator<Item = MenuHint> {
     let mut seen = HashSet::new();
-    let rows = rows
-        .into_iter()
-        .map(|h| decode(h, source).filter(|h| seen.insert(h.identity.clone())))
-        .collect::<Option<Arc<[_]>>>();
-    rows.map_or(Page::NeedsTarget, Page::Ready)
+    let mut duplicates = HashSet::new();
+    for row in &rows {
+        if !seen.insert(&row.identity) {
+            duplicates.insert(row.identity.clone());
+        }
+    }
+    rows.into_iter()
+        .filter(move |row| !duplicates.contains(&row.identity))
 }
 
 fn safe_label(s: &str) -> bool {
@@ -387,22 +421,18 @@ fn apply_update(cache: &mut MenuPreviewCache, update: Update) -> bool {
         Source::Classic => (&mut entry.classic, &mut entry.classic_complete),
         Source::Packaged => (&mut entry.packaged, &mut entry.packaged_complete),
     };
-    // Losing even one anonymous or duplicate row would leave a partial layout.
-    let next = match page {
-        Page::NeedsTarget => None,
-        Page::Ready(hints) => {
-            let mut unique = HashSet::new();
-            hints
-                .iter()
-                .map(|h| encode(h).filter(|_| unique.insert(&h.identity)))
-                .collect::<Option<Vec<_>>>()
-        }
-    };
-    let changed =
-        *complete != next.is_some() || target.as_slice() != next.as_deref().unwrap_or_default();
-    *complete = next.is_some();
-    *target = next.unwrap_or_default();
-    if entry.classic_complete || entry.packaged_complete {
+    let next: Vec<_> = unique_rows(page.rows.iter().filter_map(encode).collect()).collect();
+    // Older readers only accept a complete pair. Never advertise a subset
+    // as a complete menu to them.
+    let full = page.complete && next.len() == page.rows.len();
+    let changed = *complete != full || *target != next;
+    *complete = full;
+    *target = next;
+    if entry.classic_complete
+        || entry.packaged_complete
+        || !entry.classic.is_empty()
+        || !entry.packaged.is_empty()
+    {
         cache.entries.insert(0, entry);
     }
     cache.entries.truncate(LIMIT);
@@ -440,7 +470,7 @@ mod tests {
     }
 
     #[test]
-    fn an_incomplete_shared_preview_cannot_freeze_either_provider() {
+    fn target_specific_titles_do_not_block_shared_commands_or_cross_paths() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("menu.pb");
         let cache = Cache::new(Some(file.clone()));
@@ -467,9 +497,11 @@ mod tests {
         cache.save(&key, Source::Classic, a, hints, true);
         let check = |cache: &Cache| {
             let preview = cache.lookup(key.clone(), Some(b));
-            for source in [Source::Classic, Source::Packaged] {
-                assert!(preview.rows(source).is_empty());
-            }
+            let [edit] = preview.rows(Source::Classic) else {
+                panic!("expected only Edit")
+            };
+            assert_eq!(edit.label, "Edit");
+            assert_eq!(preview.rows(Source::Packaged)[0].label, "Tools");
         };
         check(&cache);
         assert_eq!(
@@ -558,25 +590,35 @@ mod tests {
             packaged[0].identity,
             Some(Identity::Packaged(GUID::from_u128(8)))
         );
-        // An anonymous row can reserve a slot in memory. Dropping just
-        // that row on disk must not promote its siblings to a full preview.
+        // Anonymous and ambiguous rows stay out of disk previews without
+        // suppressing other identities or the independent provider.
         let mut disk = read(&file);
         let anonymous = Hint {
             identity: None,
             label: "Extra".into(),
             ..Default::default()
         };
+        let duplicate = Hint {
+            label: "Duplicate".into(),
+            identity: Some(Identity::Classic("duplicate".into())),
+            ..Default::default()
+        };
         let update = Update {
             key: key("txt"),
             source: Source::Classic,
-            page: Page::Ready(vec![classic[0].clone(), anonymous].into()),
+            page: Page {
+                rows: vec![classic[0].clone(), anonymous, duplicate.clone(), duplicate].into(),
+                complete: true,
+            },
         };
         assert!(apply_update(&mut disk, update));
+        assert!(!disk.entries[0].classic_complete);
+        assert_eq!(disk.entries[0].classic.len(), 1);
         let cold = Cache::new(None);
         restore(&cold.memory, disk);
         let partial = cold.lookup(key("txt"), Some(path));
-        assert!(partial.rows(Source::Classic).is_empty());
-        assert!(partial.rows(Source::Packaged).is_empty());
+        assert_eq!(partial.rows(Source::Classic)[0].label, "편집");
+        assert_eq!(partial.rows(Source::Packaged)[0].label, "도구");
         let english = Category {
             language: "en".into(),
             ..key("txt")

@@ -1,7 +1,7 @@
 //! Only validated maps reach application dispatch and hints.
 mod editor;
 use drift_core::v1::{
-    ControlBinding, Keymap,
+    ActivationKey, ControlBinding, Keymap,
     control_binding::{Command, Target},
 };
 pub(crate) use editor::{Editor, Slot};
@@ -35,6 +35,13 @@ impl Default for Keyboard {
 }
 
 impl Keyboard {
+    pub(crate) fn activation(&self) -> Option<&ActivationKey> {
+        self.map
+            .activation
+            .as_ref()
+            .filter(|_| self.error.is_none())
+    }
+
     pub fn edit(&mut self) {
         let Some(path) = &self.path else { return };
         if let Err(error) = crate::platform::edit_keybindings(path) {
@@ -96,9 +103,79 @@ fn with_defaults(overrides: Entries) -> Result<Keymap, String> {
     compile(entries)
 }
 
+const LAUNCH: &str = "launch";
+
+fn activation(keys: &[String]) -> Result<Option<ActivationKey>, String> {
+    let [chord] = keys else {
+        return if keys.is_empty() {
+            Ok(None)
+        } else {
+            Err(LAUNCH.into())
+        };
+    };
+    let invalid = || format!("{LAUNCH} = {chord}");
+    let spec = chord.to_ascii_lowercase().replace('+', "-");
+    let stroke =
+        Keystroke::parse_with_os(&spec, OperatingSystem::Unknown).map_err(|_| invalid())?;
+    let m = stroke.modifiers;
+    let extras = usize::from(m.control) + usize::from(m.alt) + usize::from(m.shift);
+    if !m.platform
+        || m.function
+        || extras == 0
+        || chord.matches('+').count() != extras + 1
+        || !matches!(stroke.key.as_bytes(), [k] if k.is_ascii_alphanumeric())
+    {
+        return Err(invalid());
+    }
+    Ok(Some(ActivationKey {
+        key: stroke.key.to_ascii_uppercase(),
+        control: m.control,
+        alt: m.alt,
+        shift: m.shift,
+    }))
+}
+
+fn activation_chord(binding: &ActivationKey) -> String {
+    let modifiers = ControlBinding {
+        key: binding.key.clone(),
+        control: Some(binding.control),
+        alt: binding.alt,
+        shift: binding.shift,
+        ..Default::default()
+    };
+    format!(
+        "{}+{}",
+        crate::platform::launch::SYSTEM_KEY,
+        modifiers.chord()
+    )
+}
+
+// A login launch can run without ever constructing an Explorer or migrating
+// its settings. Read only the keyboard map and fail closed on unreadable data.
+pub(crate) fn background_activation() -> Option<ActivationKey> {
+    let file = crate::shortcuts::Store::user_file()?.with_file_name(super::config::FILE);
+    activation_from_file(&file)
+}
+
+fn activation_from_file(file: &std::path::Path) -> Option<ActivationKey> {
+    let bytes = match std::fs::read(file) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return DEFAULT_MAP.activation.clone();
+        }
+        Err(_) => return None,
+    };
+    let doc = super::config::text(&bytes).ok()?.parse().ok()?;
+    bindings(&doc).ok()?.activation
+}
+
 fn compile(entries: Entries) -> Result<Keymap, String> {
     let mut map = Keymap::default();
     for (name, keys) in entries {
+        if name == LAUNCH {
+            map.activation = activation(&keys)?;
+            continue;
+        }
         let index = |number: &str| {
             number
                 .parse::<u32>()
@@ -180,6 +257,7 @@ mod tests {
         assert_eq!(old.chord(), "Ctrl+1");
         let mut map = Keymap {
             bindings: vec![old],
+            ..Default::default()
         };
         for target in [None, Some(Target::LocationIndex(0))] {
             map.bindings[0].target = target;
@@ -189,6 +267,24 @@ mod tests {
                 map.position_badge(Command::ActivateTab, 0, true, false)
                     .is_none()
             );
+        }
+    }
+
+    #[test]
+    fn a_windowless_launch_uses_the_same_binding_and_respects_explicit_opt_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let read = || activation_from_file(&path).as_ref().map(activation_chord);
+        assert_eq!(read().as_deref(), Some("Win+Alt+E"));
+        for (entry, expected) in [
+            ("['Win+Shift+E']", Some("Win+Shift+E")),
+            ("[]", None),
+            ("['Win+E']", None),
+            ("['Win+Shift+E', 'Win+Alt+E']", None),
+            ("[", None),
+        ] {
+            std::fs::write(&path, format!("[keybindings]\nlaunch = {entry}")).unwrap();
+            assert_eq!(read().as_deref(), expected, "{entry}");
         }
     }
 

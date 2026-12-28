@@ -12,7 +12,8 @@ use crate::{
     platform,
 };
 use drift_core::v1::{
-    ActionResult, CopyInto, ItemCommand, ItemTarget, event::Action, item_command::Operation,
+    ActionResult, CopyInto, ImportDrop, ItemCommand, ItemTarget, event::Action,
+    item_command::Operation,
 };
 use gpui_kit::{Context, Window};
 use std::{collections::HashSet, path::Path};
@@ -98,18 +99,23 @@ impl Explorer {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        if self.page.is_some() || files.paths().is_empty() {
+        if self.page.is_some() {
             return;
         }
-        let request = CopyInto {
-            sources: files
-                .paths()
-                .iter()
-                .map(|p| platform::encode(p.as_os_str()))
-                .collect(),
-            destination: Some(platform::encode(destination.as_os_str())),
+        let destination = Some(platform::encode(destination.as_os_str()));
+        let request = if files.paths().is_empty() {
+            Transfer::ImportDrop(ImportDrop { destination })
+        } else {
+            Transfer::Drop(CopyInto {
+                sources: files
+                    .paths()
+                    .iter()
+                    .map(|p| platform::encode(p.as_os_str()))
+                    .collect(),
+                destination,
+            })
         };
-        self.transfer(Transfer::Drop(request), window, cx);
+        self.transfer(request, window, cx);
     }
 
     pub(crate) fn transfer(&mut self, request: Transfer, window: &Window, cx: &mut Context<Self>) {
@@ -149,7 +155,15 @@ impl Explorer {
         let initial = (self.active().scan_id, self.active().revision);
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
-            let reply = reply.recv().await.unwrap_or_default();
+            let reply = reply
+                .wait(|progress| {
+                    let _ = this.update(cx, |this, cx| {
+                        if this.files.update_progress(&pending, progress) {
+                            cx.notify();
+                        }
+                    });
+                })
+                .await;
             let _ = this.update_in(cx, |this, window, cx| {
                 let outcome = this.files.finish(pending, reply);
                 if outcome.trash_changed {

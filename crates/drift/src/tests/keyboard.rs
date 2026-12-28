@@ -134,6 +134,73 @@ fn shortcut_editor_validates_captures_and_persists_ordered_aliases(cx: &mut Test
 }
 
 #[gpui_kit::test]
+fn launch_binding_is_editable_without_a_tray_and_survives_local_changes(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.toml");
+    let store = crate::shortcuts::Store::new(dir.path().join("shortcuts.pb"));
+    let app = open_with_store(cx, &[LOCAL], Some(store));
+    let step = |cx: &mut TestAppContext, action: fn(&mut gpui_kit::Window, &mut gpui_kit::App)| {
+        cx.update_window(app.window.into(), |_, w, cx| {
+            w.render_frame(cx);
+            action(w, cx);
+            app.view.update(cx, |v, _| v.settings.flush_config());
+        })
+        .unwrap();
+        cx.run_until_parked();
+    };
+    step(cx, |w, cx| {
+        w.press("f1", cx);
+        w.render_frame(cx);
+        assert_eq!(w.find("key-launch-0").label(), Some("Win+Alt+E"));
+        assert!(w.try_find("bind-launch").is_none());
+        w.click("key-launch-0", cx);
+        for invalid in ["win-e", "ctrl-alt-e"] {
+            w.press(invalid, cx);
+            w.render_frame(cx);
+            assert!(w.find("key-problem").visible());
+        }
+        w.press("win-shift-e", cx);
+        w.render_frame(cx);
+        assert!(w.try_find("key-problem").is_none());
+        w.click("save-binding", cx);
+    });
+    assert!(
+        std::fs::read_to_string(&config)
+            .unwrap()
+            .contains("Win+Shift+E")
+    );
+    step(cx, |w, cx| {
+        w.click("tabs-alt", cx);
+    });
+    step(cx, |w, cx| {
+        w.click("reload-keybindings", cx);
+        w.render_frame(cx);
+        assert_eq!(w.find("key-launch-0").label(), Some("Win+Shift+E"));
+        w.click("remove-launch-0", cx);
+    });
+    assert!(
+        std::fs::read_to_string(&config)
+            .unwrap()
+            .contains("launch = []")
+    );
+    step(cx, |w, cx| {
+        w.click("reload-keybindings", cx);
+        w.render_frame(cx);
+        assert!(w.try_find("key-launch-0").is_none());
+        assert!(w.find("bind-launch").visible());
+        w.click("reset-launch", cx);
+    });
+    assert!(
+        !std::fs::read_to_string(&config)
+            .unwrap()
+            .contains("launch =")
+    );
+    step(cx, |w, _| {
+        assert_eq!(w.find("key-launch-0").label(), Some("Win+Alt+E"))
+    });
+}
+
+#[gpui_kit::test]
 fn shortcut_edit_rejects_concurrent_config_change(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let config = dir.path().join("config.toml");

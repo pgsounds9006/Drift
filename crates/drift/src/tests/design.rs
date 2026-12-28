@@ -227,6 +227,40 @@ fn tab_tint_tracks_windows_without_changing_acrylic_or_the_workspace(cx: &mut Te
 }
 
 #[gpui_kit::test]
+fn design_sections_share_edges_at_minimum_window_width(cx: &mut TestAppContext) {
+    let app = open(cx, &[LOCAL]);
+    cx.simulate_window_resize(app.window.into(), size(px(540.), px(890.)));
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        w.click("settings", cx);
+        w.click("drift://settings/appearance", cx);
+        w.render_frame(cx);
+        w.click("toggle-design", cx);
+        for lang in ["ko-KR", "en-US"] {
+            app.view.update(cx, |view, cx| {
+                view.change_language(lang, w, cx);
+                view.settings.values.ui_scale = Some(125);
+                cx.notify();
+            });
+            w.render_frame(cx);
+            let mut previous = None;
+            for &(label, _) in crate::settings::design::SECTIONS {
+                let bounds = w.find(label.id()).bounds();
+                if let Some(right) = previous {
+                    assert_eq!(bounds.left(), right);
+                }
+                assert!(
+                    bounds.right() <= w.viewport_size().width,
+                    "{lang}: {bounds:?}"
+                );
+                previous = Some(bounds.right());
+            }
+        }
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn design_controls_preview_persist_and_reset_only_visual_overrides(cx: &mut TestAppContext) {
     let app = open(cx, &[LOCAL]);
     cx.simulate_window_resize(app.window.into(), size(px(1080.), px(890.)));
@@ -244,6 +278,7 @@ fn design_controls_preview_persist_and_reset_only_visual_overrides(cx: &mut Test
         let section = w.find("settings-tab-area");
         assert_eq!(section.selected(), Some(true));
         let bounds = section.bounds();
+        assert_eq!(bounds.right(), w.find("settings-rows").bounds().left());
         assert!(w.find("toggle-design").bounds().bottom() < bounds.top());
         let painted = bounds.scale(w.scale_factor());
         assert!(

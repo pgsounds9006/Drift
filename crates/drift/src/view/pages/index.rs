@@ -207,7 +207,7 @@ impl Explorer {
             })
             .child(
                 horizontal()
-                    .mt(SECTION_GAP)
+                    .mt(scaled(SECTION_TOP))
                     .mb(INSET)
                     .flex_wrap()
                     .gap(INSET)

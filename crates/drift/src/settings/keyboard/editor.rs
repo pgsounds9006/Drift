@@ -10,21 +10,26 @@ use std::{collections::BTreeMap, rc::Rc};
 use toml_edit::{Array, DocumentMut, Item, Table};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct Slot(Command, Option<u32>);
+pub(crate) enum Slot {
+    Launch,
+    Local(Command, Option<u32>),
+}
 
 impl Slot {
     pub(crate) fn of(binding: &ControlBinding) -> Self {
-        Self(binding.command(), binding.position())
+        Self::Local(binding.command(), binding.position())
     }
 
     pub fn name(self) -> String {
-        match self.1 {
-            Some(index) if self.0 == Command::OpenCustomLocation => {
+        let Self::Local(command, position) = self else {
+            return super::LAUNCH.to_owned();
+        };
+        match position {
+            Some(index) if command == Command::OpenCustomLocation => {
                 format!("location_{}", index + 1)
             }
             Some(index) => format!("tab_{}", index + 1),
-            None => self
-                .0
+            None => command
                 .as_str_name()
                 .trim_start_matches("COMMAND_")
                 .to_ascii_lowercase(),
@@ -32,8 +37,11 @@ impl Slot {
     }
 
     pub fn label(self, locale: Locale) -> String {
-        let name = control_name(locale, self.0);
-        match self.1 {
+        let Self::Local(command, position) = self else {
+            return locale.text(text::LAUNCH_TITLE).to_owned();
+        };
+        let name = control_name(locale, command);
+        match position {
             Some(index) => format!("{name} {}", index + 1),
             None => name.to_owned(),
         }
@@ -41,6 +49,7 @@ impl Slot {
 
     pub fn groups(map: &Keymap) -> BTreeMap<Self, Vec<String>> {
         let mut rows = BTreeMap::<Self, Vec<String>>::new();
+        rows.insert(Self::Launch, Self::activation_keys(map));
         for binding in &map.bindings {
             rows.entry(Self::of(binding))
                 .or_default()
@@ -49,22 +58,29 @@ impl Slot {
         rows
     }
 
-    pub fn command(self) -> Command {
-        self.0
+    fn activation_keys(map: &Keymap) -> Vec<String> {
+        map.activation.iter().map(super::activation_chord).collect()
     }
 
     pub fn numbered(self) -> bool {
-        self.1.is_some()
+        matches!(self, Self::Local(_, Some(_)))
+    }
+
+    pub fn numbered_for(self, command: Command) -> bool {
+        matches!(self, Self::Local(c, Some(_)) if c == command)
     }
 
     pub fn number_range(map: &Keymap, command: Command, alt: bool) -> bool {
         (1..=9).all(|n| {
             map.lookup(&n.to_string(), !alt, alt, false)
-                .is_some_and(|binding| Self::of(binding) == Self(command, Some(n - 1)))
+                .is_some_and(|binding| Self::of(binding) == Self::Local(command, Some(n - 1)))
         })
     }
 
     fn defaults(self) -> Vec<String> {
+        if self == Self::Launch {
+            return Self::activation_keys(&DEFAULT_MAP);
+        }
         DEFAULT_MAP
             .bindings
             .iter()
@@ -101,6 +117,7 @@ fn entries(map: &Keymap) -> Entries {
 
 fn number_keys(map: &Keymap, tabs_alt: bool, locale: Locale) -> Result<Keymap, String> {
     let mut all = Entries::new();
+    all.insert(super::LAUNCH.to_owned(), Slot::activation_keys(map));
     for binding in &map.bindings {
         let slot = Slot::of(binding);
         let number = matches!(binding.key.as_bytes(), [b'1'..=b'9'])
@@ -122,7 +139,7 @@ fn number_keys(map: &Keymap, tabs_alt: bool, locale: Locale) -> Result<Keymap, S
     ] {
         let prefix = if alt { "Alt" } else { "Ctrl" };
         for n in 1..=9 {
-            all.entry(Slot(target, Some(n - 1)).name())
+            all.entry(Slot::Local(target, Some(n - 1)).name())
                 .or_default()
                 .insert(0, format!("{prefix}+{n}"));
         }
@@ -148,7 +165,7 @@ fn encode(source: Option<&[u8]>, before: &Keymap, next: &Keymap) -> Result<Vec<u
         if old.get(&name) == Some(&keys) {
             continue;
         }
-        if slot.0 == Command::Undo {
+        if slot == Slot::Local(Command::Undo, None) {
             dest.remove("undo_delete");
         }
         if !slot.customized(&keys) {
@@ -235,7 +252,15 @@ impl Explorer {
             let mut list = Slot::groups(&self.settings.keyboard.map)
                 .remove(&slot)
                 .unwrap();
-            let chord = binding.chord();
+            let chord = if m.platform {
+                format!(
+                    "{}+{}",
+                    crate::platform::launch::SYSTEM_KEY,
+                    binding.chord()
+                )
+            } else {
+                binding.chord()
+            };
             if index == list.len() {
                 list.push(chord.clone());
             } else {
@@ -246,7 +271,7 @@ impl Explorer {
             editor.candidate = None;
             editor.problem = None;
             match next {
-                Ok(map) if !m.platform && !m.function => {
+                Ok(map) if !m.function && (slot == Slot::Launch || !m.platform) => {
                     let label = Slot::groups(&map)[&slot][index].clone();
                     editor.candidate = Some((label, map));
                 }
@@ -266,6 +291,9 @@ impl Explorer {
         let mut all = entries(&self.settings.keyboard.map);
         all.insert(slot.name(), keys.clone());
         super::with_defaults(all).map_err(|_| {
+            if slot == Slot::Launch {
+                return self.locale.text(text::KEYBOARD_LAUNCH_INVALID).to_owned();
+            }
             for key in &keys {
                 if let Some(existing) = self
                     .settings
@@ -325,7 +353,7 @@ impl Explorer {
             Ok(next) => self.save_bindings(next, cx),
             Err(message) => {
                 if let Some(editor) = &mut self.settings.keyboard.editor {
-                    editor.problem = Some((Slot(command, Some(0)), message));
+                    editor.problem = Some((Slot::Local(command, Some(0)), message));
                 }
             }
         }
@@ -356,6 +384,7 @@ impl Explorer {
             cx.notify();
             return;
         };
+        let before_activation = keyboard.map.activation.clone();
         let before = (*keyboard.map).clone();
         let save = next.clone();
         let Ok(reply) = files
@@ -373,6 +402,9 @@ impl Explorer {
                 .recv()
                 .await
                 .map_or(Some(ActionError::Interrupted), |reply| reply.failure());
+            if failure.is_none() && before_activation != next.activation {
+                cx.update(|cx| crate::lifetime::apply_activation(next.activation.as_ref(), cx));
+            }
             let _ = view.update(cx, |view, cx| {
                 let keyboard = &mut view.settings.keyboard;
                 keyboard.saving = false;

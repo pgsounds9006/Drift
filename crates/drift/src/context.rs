@@ -313,15 +313,13 @@ impl Explorer {
             design: settings::design::options()
                 .map(|s| (s.key.to_owned(), s.value(&design)))
                 .collect(),
-            bindings: self
-                .settings
-                .keyboard
-                .map
-                .bindings
-                .iter()
-                .map(|binding| ContextBinding {
-                    command: settings::keyboard::Slot::of(binding).name(),
-                    chord: binding.chord(),
+            bindings: settings::keyboard::Slot::groups(&self.settings.keyboard.map)
+                .into_iter()
+                .flat_map(|(slot, chords)| {
+                    chords.into_iter().map(move |chord| ContextBinding {
+                        command: slot.name(),
+                        chord,
+                    })
                 })
                 .collect(),
         }

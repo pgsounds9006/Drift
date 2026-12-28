@@ -63,7 +63,7 @@ pub(crate) struct Wrap {
 }
 
 pub(super) struct MenuSize {
-    width: Pixels,
+    pub(super) width: Pixels,
     height: Pixels,
     overflow: Option<Pixels>,
 }
@@ -88,7 +88,7 @@ impl MenuSize {
         Self::measure(window, cx, px(220.) * zoom(window), labels)
     }
 
-    fn measure<'a>(
+    pub(super) fn measure<'a>(
         window: &Window,
         cx: &App,
         minimum: Pixels,
@@ -111,6 +111,11 @@ impl MenuSize {
             height,
             overflow: (widest + chrome > max).then_some((max - chrome).max(px(1.))),
         }
+    }
+
+    pub(super) fn with_footer(mut self, window: &Window) -> Self {
+        self.height = (self.height - ROW_HEIGHT * zoom(window)).max(px(1.));
+        self
     }
 
     pub(super) fn wrap(&self, window: &Window, label: &str) -> Option<Wrap> {

@@ -1,6 +1,7 @@
 //! Live tokens, their preview identities, and native commands for a single popup.
+use super::prediction::resolve_prediction;
 use super::*;
-use std::collections::HashMap;
+use std::{collections::HashMap, time::Instant};
 
 // Execution resources are scoped to a popup. A choice can never address a
 // different popup, and the token is unrelated to any platform command ID.
@@ -8,6 +9,7 @@ use std::collections::HashMap;
 enum Binding {
     Local(ShellAction),
     PreviewOnly,
+    Selected(execution::Selected),
     Remote {
         target: Target,
         send: async_channel::Sender<Job>,
@@ -18,34 +20,73 @@ pub(super) struct Commands {
     pub(super) id: u64,
     path: Option<PathBuf>,
     names: visibility::Names,
-    bindings: Mutex<Vec<Binding>>,
+    plan: Option<execution::Plan>,
+    bindings: Mutex<Vec<Option<Binding>>>,
 }
 
 impl Commands {
-    pub(super) fn new(id: u64, query: &Query) -> Self {
+    pub(super) fn new(id: u64, query: &Query, plan: Option<execution::Plan>) -> Self {
         Self {
             id,
             path: query.single_path().map(Path::to_owned),
             names: visibility::Names::new(query),
+            plan,
             bindings: Mutex::default(),
         }
     }
 
     fn register(&self, binding: Binding) -> MenuChoice {
         let mut bindings = self.bindings.lock().unwrap();
-        bindings.push(binding);
+        bindings.push(Some(binding));
         MenuChoice {
             request_id: self.id,
             token: bindings.len() as u64,
         }
     }
 
-    fn binding(&self, choice: MenuChoice) -> Option<Binding> {
+    fn index(&self, choice: MenuChoice) -> Option<usize> {
         if choice.request_id != self.id {
             return None;
         }
-        let index = usize::try_from(choice.token.checked_sub(1)?).ok()?;
-        self.bindings.lock().unwrap().get(index).cloned()
+        usize::try_from(choice.token.checked_sub(1)?).ok()
+    }
+
+    fn binding(&self, choice: MenuChoice) -> Option<Binding> {
+        let index = self.index(choice)?;
+        self.bindings.lock().unwrap().get(index)?.clone()
+    }
+
+    fn take(&self, choice: MenuChoice) -> Option<Binding> {
+        let index = self.index(choice)?;
+        self.bindings.lock().unwrap().get_mut(index)?.take()
+    }
+
+    // The same lock arbitrates between a click and publication. A consumed
+    // token stays consumed, even if the full menu finishes a moment later.
+    pub(super) fn reconcile(&self, preview: Option<MenuChoice>, live: Option<MenuChoice>) {
+        let Some(index) = preview.and_then(|choice| self.index(choice)) else {
+            return;
+        };
+        let mut bindings = self.bindings.lock().unwrap();
+        let Some(Some(Binding::Selected(selected))) = bindings.get(index) else {
+            return;
+        };
+        let Some(live) = live.and_then(|choice| self.index(choice)) else {
+            bindings[index] = None;
+            return;
+        };
+        // Reuse a ready session for a verified native identity. Preserve the
+        // original prediction and click deadline through its last state check.
+        let hint = selected.hint();
+        if hint.identity.is_some()
+            && let Some(Some(Binding::Remote { send, icon, .. })) = bindings.get(live)
+        {
+            bindings[index] = Some(Binding::Remote {
+                target: Target::Predicted(hint.clone()),
+                send: send.clone(),
+                icon: icon.clone(),
+            });
+        }
     }
 
     pub(super) fn local(&self, locale: Locale, action: ShellAction) -> MenuItem {
@@ -70,27 +111,31 @@ impl Commands {
         index: Option<usize>,
         send: &async_channel::Sender<Job>,
     ) -> MenuItem {
-        self.row(hint, index, false, send)
+        self.row(hint, index, std::slice::from_ref(hint), send)
     }
 
     fn row(
         &self,
         hint: &Hint,
         index: Option<usize>,
-        ambiguous: bool,
+        siblings: &[Hint],
         send: &async_channel::Sender<Job>,
     ) -> MenuItem {
-        let preview_only =
-            index.is_none() && (ambiguous || (hint.identity.is_none() && !hint.submenu));
-        let binding = if preview_only {
-            Binding::PreviewOnly
-        } else {
-            Binding::Remote {
-                target: index.map_or_else(|| Target::Predicted(hint.clone()), Target::Live),
-                send: send.clone(),
-                icon: hint.icon.clone(),
-            }
+        let remote = |target| Binding::Remote {
+            target,
+            send: send.clone(),
+            icon: hint.icon.clone(),
         };
+        let binding = if let Some(index) = index {
+            remote(Target::Live(index))
+        } else if let Some(command) = self.plan.as_ref().and_then(|p| p.select(hint, siblings)) {
+            Binding::Selected(command)
+        } else if prediction::accepts_preview(siblings, hint) {
+            remote(Target::Predicted(hint.clone()))
+        } else {
+            Binding::PreviewOnly
+        };
+        let preview_only = matches!(binding, Binding::PreviewOnly);
         let choice = self.register(binding);
         let (visibility_key, settings_label) = self.names.describe(hint);
         MenuItem {
@@ -102,7 +147,11 @@ impl Commands {
             },
             icon: hint.icon.as_ref().and_then(|icon| icon.preview()),
             label: hint.label.clone(),
-            enabled: hint.enabled && !preview_only,
+            enabled: if index.is_some() {
+                hint.enabled
+            } else {
+                !preview_only
+            },
             visibility_key,
             settings_label,
             checked: hint.checked,
@@ -122,19 +171,7 @@ impl Commands {
             .iter()
             .enumerate()
             .map(|(i, hint)| {
-                let ambiguous = offset.is_none()
-                    && hints
-                        .iter()
-                        .filter(|other| {
-                            if hint.identity.is_some() {
-                                other.identity == hint.identity
-                            } else {
-                                other.submenu && other.label == hint.label
-                            }
-                        })
-                        .count()
-                        > 1;
-                let mut item = self.row(hint, offset.map(|n| n + i), ambiguous, send);
+                let mut item = self.row(hint, offset.map(|n| n + i), hints, send);
                 item.separator_before = i != 0 && (hint.separator || hints[i - 1].after);
                 item
             })
@@ -147,6 +184,7 @@ impl Commands {
 impl MenuActions for Commands {
     fn icon(&self, choice: MenuChoice) -> Option<MenuBitmap> {
         match self.binding(choice)? {
+            Binding::Selected(command) => command.hint().icon.as_ref()?.resolve(),
             Binding::Remote {
                 icon: Some(icon), ..
             } => icon.resolve(),
@@ -155,14 +193,29 @@ impl MenuActions for Commands {
     }
 
     fn invoke(&self, choice: MenuChoice) -> Result<OpenReply, ActionError> {
-        match self.binding(choice).ok_or(ActionError::ExpiredChoice)? {
+        match self.take(choice).ok_or(ActionError::ExpiredChoice)? {
             Binding::PreviewOnly => Err(ActionError::Disabled),
             Binding::Local(action) => {
                 run_shell(action, self.path.clone().ok_or(ActionError::InvalidInput)?)
             }
+            Binding::Selected(command) => {
+                let plan = self.plan.as_ref().ok_or(ActionError::ExpiredChoice)?;
+                let (tx, rx) = async_channel::bounded(1);
+                plan.submit(
+                    command,
+                    Dispatch::reserve(tx, Instant::now() + crate::menu::LOOKUP_LIMIT),
+                )?;
+                Ok(rx)
+            }
             Binding::Remote { target, send, .. } => {
                 let (tx, rx) = async_channel::bounded(1);
-                send.try_send(Job::Invoke(target, tx))
+                let dispatch = match target {
+                    Target::Live(_) => Dispatch::Ready(tx),
+                    Target::Predicted(_) => {
+                        Dispatch::reserve(tx, Instant::now() + crate::menu::LOOKUP_LIMIT)
+                    }
+                };
+                send.try_send(Job::Invoke(target, dispatch))
                     .map_err(|_| ActionError::ExpiredChoice)?;
                 Ok(rx)
             }
@@ -186,7 +239,7 @@ impl MenuActions for Commands {
                 }
                 ActionError::ExpiredChoice
             }
-            Some(Binding::Local(_)) => ActionError::NoSubmenu,
+            Some(Binding::Local(_) | Binding::Selected(_)) => ActionError::NoSubmenu,
             None | Some(Binding::PreviewOnly) => ActionError::ExpiredChoice,
         };
         let _ = tx.try_send(MenuPage::failed(choice.request_id, failure));
@@ -194,7 +247,7 @@ impl MenuActions for Commands {
     }
 }
 // Hints never retain a target, a native menu, an executable callback or a numeric offset.
-// Only an unambiguous stable identity may be rebound to a fresh command.
+// The prediction policy decides which hints may queue a click.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(super) enum Identity {
     Packaged(GUID),
@@ -222,10 +275,14 @@ impl Hint {
 
     pub(super) fn same_row(&self, actual: &Self) -> bool {
         self.identity == actual.identity
-            && self.label == actual.label
             && self.enabled == actual.enabled
             && self.checked == actual.checked
             && self.submenu == actual.submenu
+            && self.same_presentation(actual)
+    }
+
+    pub(super) fn same_presentation(&self, actual: &Self) -> bool {
+        self.label == actual.label
             && match (self.icon.as_deref(), actual.icon.as_deref()) {
                 (None, None) => true,
                 (Some(icons::Artwork::Bitmap(a)), Some(icons::Artwork::Bitmap(b))) => a == b,
@@ -254,8 +311,70 @@ pub(super) enum Target {
     Predicted(Hint),
 }
 
+type Reply = async_channel::Sender<ActionResult>;
+
+// The timer and the STA compete for one reply. Taking it authorizes exactly
+// one dispatch, and the timer can never report failure after COM has started.
+pub(super) enum Dispatch {
+    Ready(Reply),
+    Reserved {
+        deadline: Instant,
+        reply: Arc<Mutex<Option<Reply>>>,
+        _timer: smol::Task<()>,
+    },
+}
+
+impl Dispatch {
+    pub(super) fn cancelled(&self) -> bool {
+        match self {
+            Self::Ready(reply) => reply.is_closed(),
+            Self::Reserved { reply, .. } => {
+                reply.lock().unwrap().as_ref().is_none_or(Reply::is_closed)
+            }
+        }
+    }
+
+    pub(super) fn finish(self, run: impl FnOnce() -> ActionResult) {
+        if let Some(reply) = self.claim() {
+            let _ = reply.try_send(run());
+        }
+    }
+
+    fn reserve(reply: Reply, deadline: Instant) -> Self {
+        let reply = Arc::new(Mutex::new(Some(reply)));
+        let pending = reply.clone();
+        let timer = smol::spawn(async move {
+            smol::Timer::at(deadline).await;
+            if let Some(reply) = pending.lock().unwrap().take() {
+                let _ = reply.try_send(ActionResult::failed(ActionError::ExpiredChoice));
+            }
+        });
+        Self::Reserved {
+            deadline,
+            reply,
+            _timer: timer,
+        }
+    }
+
+    fn claim(self) -> Option<Reply> {
+        match self {
+            Self::Ready(reply) => (!reply.is_closed()).then_some(reply),
+            Self::Reserved {
+                deadline, reply, ..
+            } => {
+                let reply = reply.lock().unwrap().take()?;
+                if Instant::now() >= deadline {
+                    let _ = reply.try_send(ActionResult::failed(ActionError::ExpiredChoice));
+                    return None;
+                }
+                (!reply.is_closed()).then_some(reply)
+            }
+        }
+    }
+}
+
 pub(super) enum Job {
-    Invoke(Target, async_channel::Sender<ActionResult>),
+    Invoke(Target, Dispatch),
     Expand(
         Target,
         std::sync::Weak<Commands>,
@@ -277,21 +396,6 @@ pub(super) enum Action {
     Packaged(packaged::Command),
 }
 
-fn resolve_prediction<'a>(hints: impl Iterator<Item = &'a Hint>, wanted: &Hint) -> Option<usize> {
-    let id = wanted.identity.as_ref()?;
-    let mut matches = hints
-        .enumerate()
-        .filter(|(_, h)| h.identity.as_ref() == Some(id));
-    let (i, actual) = matches.next()?;
-    (wanted.enabled
-        && matches.next().is_none()
-        && actual.enabled
-        && actual.label == wanted.label
-        && actual.submenu == wanted.submenu
-        && actual.checked == wanted.checked)
-        .then_some(i)
-}
-
 pub(super) struct Session {
     pub(super) failure: Option<ActionError>,
     expanded: HashMap<usize, MenuPage>,
@@ -307,15 +411,18 @@ impl Session {
         } else {
             CMF_NORMAL
         };
-        let classic = Classic::new(owner, request, flags)?;
+        Ok(Self::from_classic(Classic::new(owner, request, flags)?))
+    }
+
+    pub(super) fn from_classic(classic: Classic) -> Self {
         let Collected { slots, failure } = classic.roots();
-        Ok(Self {
+        Self {
             failure,
             expanded: HashMap::new(),
             classic: Some(classic),
             roots: slots.len(),
             slots,
-        })
+        }
     }
 
     pub(super) fn packaged(slot: Slot) -> Self {
@@ -329,21 +436,18 @@ impl Session {
     }
 
     pub(super) fn hints(&self) -> Vec<Hint> {
-        self.slots[..self.roots]
-            .iter()
-            .map(|s| s.hint.clone())
-            .collect()
+        self.roots().cloned().collect()
+    }
+
+    pub(super) fn roots(&self) -> impl Iterator<Item = &Hint> {
+        self.slots[..self.roots].iter().map(|s| &s.hint)
     }
 
     pub(super) async fn serve(mut self, place: Invocation, receive: async_channel::Receiver<Job>) {
         while let Ok(job) = receive.recv().await {
             match job {
-                Job::Invoke(target, reply) => {
-                    let result = self
-                        .resolve(target, false)
-                        .map(|i| self.invoke(place.owner(), place.at, i))
-                        .unwrap_or_else(ActionResult::failed);
-                    let _ = reply.try_send(result);
+                Job::Invoke(target, dispatch) => {
+                    self.execute(place, target, dispatch);
                     break;
                 }
                 Job::Expand(target, actions, send, reply) => {
@@ -361,30 +465,30 @@ impl Session {
         }
     }
 
-    fn resolve(&self, target: Target, expanding: bool) -> Result<usize, ActionError> {
+    pub(super) fn execute(&self, place: Invocation, target: Target, dispatch: Dispatch) {
+        // Resolve every potentially blocking state check before claiming the click.
+        let command = self.resolve(target, false);
+        dispatch.finish(|| {
+            command
+                .map(|i| self.invoke(place.owner(), place.at, i))
+                .unwrap_or_else(ActionResult::failed)
+        });
+    }
+
+    pub(super) fn resolve(&self, target: Target, expanding: bool) -> Result<usize, ActionError> {
         let index = match target {
             Target::Live(i) => Some(i),
             Target::Predicted(_) if self.failure.is_some() => None,
-            // A caption can locate a submenu for inspection only. Children
-            // receive fresh live choices. Never dispatch a leaf by caption.
-            Target::Predicted(hint) if expanding && hint.submenu && hint.identity.is_none() => {
-                let mut matches = self.slots[..self.roots]
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, slot)| slot.hint.submenu && slot.hint.label == hint.label);
-                matches.next().and_then(|(i, slot)| {
-                    (hint.enabled && matches.next().is_none() && slot.hint.checked == hint.checked)
-                        .then_some(i)
-                })
-            }
-            Target::Predicted(hint) => {
-                resolve_prediction(self.slots[..self.roots].iter().map(|s| &s.hint), &hint)
-            }
+            Target::Predicted(hint) if expanding != hint.submenu => None,
+            Target::Predicted(hint) => resolve_prediction(self.roots(), &hint),
         }
         .ok_or(ActionError::ExpiredChoice)?;
         let slot = self.slots.get(index).ok_or(ActionError::ExpiredChoice)?;
         if !slot.hint.enabled {
             return Err(ActionError::Disabled);
+        }
+        if let Action::Packaged(command) = &slot.action {
+            command.verify(slot.hint.checked)?;
         }
         if let Action::Classic {
             menu,
@@ -396,9 +500,16 @@ impl Session {
             let item = classic::item_info(menu, index).ok_or(ActionError::ExpiredChoice)?;
             if item.fType.contains(MFT_SEPARATOR)
                 || item.fState.0 & MFS_DISABLED.0 != 0
+                || item.fState.contains(MFS_CHECKED) != slot.hint.checked
                 || item.wID != id
                 || item.hSubMenu != child
             {
+                return Err(ActionError::ExpiredChoice);
+            }
+            let text = classic::label(menu, index, item.cch).ok_or(ActionError::ExpiredChoice)?;
+            let fallback = text.is_empty()
+                && matches!(&slot.hint.identity, Some(Identity::Classic(verb)) if *verb == slot.hint.label);
+            if !fallback && text != slot.hint.label {
                 return Err(ActionError::ExpiredChoice);
             }
         }
@@ -524,6 +635,7 @@ mod tests {
                 extended: false,
                 items: vec![(r"C:\work\sample.txt".into(), MenuKind::File)],
             },
+            None,
         )
     }
 
@@ -607,11 +719,144 @@ mod tests {
         );
         assert_eq!(resolve_prediction([&other].into_iter(), &wanted), None);
         finish
+            .claim()
+            .unwrap()
             .try_send(ActionResult::failed(ActionError::ExpiredChoice))
             .unwrap();
         assert_eq!(
             reply.recv_blocking().unwrap().failure(),
             Some(ActionError::ExpiredChoice)
+        );
+    }
+
+    #[test]
+    fn cached_disabled_state_is_not_a_verdict_on_the_next_selection() {
+        let actions = commands(2);
+        let (send, jobs) = async_channel::unbounded();
+        let disabled = Hint {
+            enabled: false,
+            ..hint()
+        };
+        let preview = actions.item(&disabled, None, &send);
+        assert!(preview.enabled && preview.provisional);
+        let _reply = actions.invoke(preview.choice.unwrap()).unwrap();
+        let Job::Invoke(Target::Predicted(wanted), _) = jobs.try_recv().unwrap() else {
+            panic!("the current selection must be verified");
+        };
+        assert_eq!(resolve_prediction([&hint()].into_iter(), &wanted), Some(0));
+        assert_eq!(resolve_prediction([&disabled].into_iter(), &wanted), None);
+        assert_eq!(
+            resolve_prediction([&disabled, &hint()].into_iter(), &wanted),
+            None
+        );
+        assert!(!actions.item(&disabled, Some(0), &send).enabled);
+        let branch = Hint {
+            submenu: true,
+            ..disabled
+        };
+        assert!(!actions.item(&branch, None, &send).enabled);
+    }
+
+    #[test]
+    fn a_verified_package_reuses_its_live_sta_only_until_the_first_click() {
+        let query = Arc::new(Query {
+            kind: MenuKind::File,
+            extended: false,
+            items: vec![(r"C:\sample.txt".into(), MenuKind::File)],
+        });
+        let plan = execution::Plan {
+            place: Invocation {
+                hwnd: 0,
+                at: POINT::default(),
+            },
+            workers: sta::Pool::new("drift-test-click", 1),
+            query: query.clone(),
+            catalog: Arc::default(),
+            classic: Arc::default(),
+        };
+        let actions = Commands::new(1, &query, Some(plan));
+        let (send, jobs) = async_channel::unbounded();
+        let item = Hint {
+            identity: Some(Identity::Packaged(GUID::from_u128(47))),
+            ..hint()
+        };
+        let preview = actions.item(&item, None, &send).choice.unwrap();
+        assert!(matches!(
+            actions.binding(preview),
+            Some(Binding::Selected(_))
+        ));
+        let live = actions.item(&item, Some(3), &send);
+        actions.reconcile(Some(preview), live.choice);
+        let _reply = actions.invoke(preview).unwrap();
+        assert!(matches!(
+            jobs.try_recv(),
+            Ok(Job::Invoke(Target::Predicted(_), Dispatch::Reserved { .. }))
+        ));
+        actions.reconcile(Some(preview), live.choice);
+        assert_eq!(
+            actions.invoke(preview).unwrap_err(),
+            ActionError::ExpiredChoice
+        );
+        let missing = actions.item(&item, None, &send).choice.unwrap();
+        actions.reconcile(Some(missing), None);
+        assert_eq!(
+            actions.invoke(missing).unwrap_err(),
+            ActionError::ExpiredChoice
+        );
+        assert!(jobs.is_empty());
+        let branch = Hint {
+            submenu: true,
+            ..item
+        };
+        let menu = actions.item(&branch, None, &send).choice.unwrap();
+        assert!(matches!(
+            actions.binding(menu),
+            Some(Binding::Remote {
+                target: Target::Predicted(_),
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn expired_or_cancelled_reservations_cannot_start_a_late_command() {
+        let (tx, rx) = async_channel::bounded(1);
+        let expired = Dispatch::reserve(tx, Instant::now());
+        assert!(expired.claim().is_none());
+        assert_eq!(
+            rx.recv_blocking().unwrap().failure(),
+            Some(ActionError::ExpiredChoice)
+        );
+
+        let (tx, rx) = async_channel::bounded(1);
+        let cancelled = Dispatch::reserve(tx, Instant::now() + crate::menu::LOOKUP_LIMIT);
+        drop(rx);
+        assert!(cancelled.claim().is_none());
+    }
+
+    #[test]
+    fn identical_artwork_and_caption_cannot_authorize_an_anonymous_click() {
+        let commands = commands(12);
+        let (send, jobs) = async_channel::unbounded();
+        let anonymous = Hint {
+            identity: None,
+            icon: Some(Arc::new(icons::Artwork::Bitmap(MenuBitmap {
+                width: 1,
+                height: 1,
+                rgba: vec![1, 0, 0, 255],
+            }))),
+            ..hint()
+        };
+        let row = commands.item(&anonymous, None, &send);
+        assert!(!row.enabled && row.provisional && row.preview_slot != 0);
+        assert_eq!(
+            commands.invoke(row.choice.unwrap()).unwrap_err(),
+            ActionError::Disabled
+        );
+        assert!(jobs.is_empty());
+        assert_eq!(
+            resolve_prediction([&anonymous].into_iter(), &anonymous),
+            None
         );
     }
 
@@ -629,6 +874,6 @@ mod tests {
         assert!(!rows[0].visibility_key.is_empty());
         assert!(rows[1..].iter().all(|row| row.visibility_key.is_empty()));
         assert!(rows[1..].iter().all(|row| !row.enabled));
-        assert_eq!(resolve_prediction([&branch].into_iter(), &branch), None);
+        assert_eq!(resolve_prediction([&branch].into_iter(), &branch), Some(0));
     }
 }

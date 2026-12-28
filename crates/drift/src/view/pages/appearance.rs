@@ -95,7 +95,7 @@ impl Explorer {
                     .test_support(),
             );
         let content = content
-            .child(heading(self.locale.text(text::SETTINGS_THEME)))
+            .child(first_heading(self.locale.text(text::SETTINGS_THEME)))
             .child(modes)
             .child(row(self.locale.text(text::SETTINGS_ACCENT), accent, p));
         let content = self
@@ -125,22 +125,26 @@ impl Explorer {
             p,
         ));
         let content = content.child(
-            horizontal().mt(SECTION_GAP).flex_wrap().gap(INSET).child(
-                Button::new("toggle-design")
-                    .ghost()
-                    .small()
-                    .icon(if self.settings.design_open {
-                        IconName::ChevronDown
-                    } else {
-                        IconName::ChevronRight
-                    })
-                    .label(self.locale.text(text::SETTINGS_DESIGN))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.settings.design_open = !this.settings.design_open;
-                        this.mount_design(window, cx);
-                        cx.notify();
-                    })),
-            ),
+            horizontal()
+                .mt(scaled(SECTION_TOP))
+                .flex_wrap()
+                .gap(INSET)
+                .child(
+                    Button::new("toggle-design")
+                        .ghost()
+                        .small()
+                        .icon(if self.settings.design_open {
+                            IconName::ChevronDown
+                        } else {
+                            IconName::ChevronRight
+                        })
+                        .label(self.locale.text(text::SETTINGS_DESIGN))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.settings.design_open = !this.settings.design_open;
+                            this.mount_design(window, cx);
+                            cx.notify();
+                        })),
+                ),
         );
         if !self.settings.design_open {
             return content;
@@ -229,27 +233,24 @@ impl Explorer {
     ) -> P {
         let selected = self.settings.design_section;
         let section = design::SECTIONS[selected].0;
-        let sections = horizontal()
-            .w_full()
-            .flex_wrap()
-            .gap(TIGHT_GAP)
-            .mt(INSET)
-            .children(
+        let sections = self
+            .choice_group(
+                "design-sections",
+                selected,
                 design::SECTIONS
                     .iter()
                     .enumerate()
-                    .map(|(index, &(name, _))| {
-                        tab_button(name.id(), self.locale.text(name), index == selected).on_click(
-                            cx.listener(move |this, _, window, cx| {
-                                if this.settings.design_section != index {
-                                    this.settings.design_section = index;
-                                    this.mount_design(window, cx);
-                                    cx.notify();
-                                }
-                            }),
-                        )
-                    }),
-            );
+                    .map(|(index, &(label, _))| (index, label.id(), label)),
+                |this, index, window, cx| {
+                    if this.settings.design_section != index {
+                        this.settings.design_section = index;
+                        this.mount_design(window, cx);
+                        cx.notify();
+                    }
+                },
+                cx,
+            )
+            .mt(INSET);
         let content = content.child(sections).when(
             section == text::SETTINGS_ROWS || section == text::SETTINGS_DRIVES,
             |content| content.child(self.design_sample(section, p)),

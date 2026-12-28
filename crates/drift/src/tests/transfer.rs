@@ -697,6 +697,116 @@ fn dragging_at_the_file_list_edge_scrolls_until_cancelled(cx: &mut TestAppContex
 }
 
 #[gpui_kit::test]
+fn transfer_progress_follows_the_operation_across_tabs_and_queued_copies(cx: &mut TestAppContext) {
+    use drift_core::v1::{CopyInto, TransferProgress, TransferResult};
+    use gpui_kit::WindowAppearance;
+
+    let app = open(cx, &[r"D:\other", LOCAL]);
+    scan(&app, vec![]);
+    scan(&app, vec![]);
+    cx.run_until_parked();
+    cx.simulate_window_resize(app.window.into(), size(px(720.), px(360.)));
+    cx.simulate_window_scale_factor_change(app.window.into(), 1.);
+    let (send, jobs) = async_channel::unbounded();
+    let start =
+        |view: &mut Explorer, window: &gpui_kit::Window, cx: &mut gpui_kit::Context<Explorer>| {
+            view.transfer(
+                Transfer::Drop(CopyInto {
+                    sources: vec![crate::platform::encode(r"D:\other\large.bin".as_ref())],
+                    destination: Some(crate::platform::encode(LOCAL.as_ref())),
+                }),
+                window,
+                cx,
+            );
+        };
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view.update(cx, |view, cx| {
+            view.host.transfer = Box::new(move |_| {
+                let (finish, result) = async_channel::bounded(1);
+                let (updates, progress) = async_channel::bounded(1);
+                send.try_send((updates, finish)).unwrap();
+                Ok(filesystem::TransferReply {
+                    result,
+                    progress: Some(progress),
+                })
+            });
+            start(view, w, cx);
+        });
+    })
+    .unwrap();
+    let report = |out: &async_channel::Sender<TransferProgress>, completed, total| {
+        out.force_send(TransferProgress { completed, total })
+            .unwrap();
+    };
+    let (first, finish) = jobs.try_recv().unwrap();
+    report(&first, 0, 0);
+    cx.run_until_parked();
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        w.find("transfer-progress");
+        assert!(w.try_find("transfer-percent").is_none());
+    })
+    .unwrap();
+
+    report(&first, 1, 4);
+    cx.run_until_parked();
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view.update(cx, |view, cx| start(view, w, cx));
+        w.press("ctrl-1", cx);
+        for mode in [WindowAppearance::Light, WindowAppearance::Dark] {
+            crate::theme::apply(mode, None, cx);
+            w.refresh();
+            w.render_frame(cx);
+            assert_eq!(
+                w.find("transfer-percent").label(),
+                Some(crate::platform::region::percent(25).as_str())
+            );
+            check_share_bar(w, "transfer-status", 0.25);
+        }
+    })
+    .unwrap();
+    let (second, done) = jobs.try_recv().unwrap();
+    report(&second, u32::MAX - 1, u32::MAX);
+    cx.run_until_parked();
+    cx.update(|cx| assert_eq!(app.view.read(cx).transfer_percent(), Some(25)));
+    // An open or late progress sender must not delay a terminal result.
+    finish
+        .try_send(TransferResult {
+            result: Some(ActionResult::completed()),
+            ..Default::default()
+        })
+        .unwrap();
+    cx.run_until_parked();
+    assert!(first.is_closed());
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        assert_eq!(
+            w.find("transfer-percent").label(),
+            Some(crate::platform::region::percent(99).as_str())
+        );
+    })
+    .unwrap();
+    report(&second, 20, 0);
+    cx.run_until_parked();
+    cx.update(|cx| assert_eq!(app.view.read(cx).transfer_percent(), None));
+    report(&second, 10, 10);
+    cx.run_until_parked();
+    cx.update(|cx| assert!(app.view.read(cx).transferring()));
+    done.try_send(TransferResult {
+        result: Some(ActionResult::cancelled()),
+        ..Default::default()
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        assert!(w.try_find("transfer-progress").is_none());
+        assert!(w.try_find("transfer-percent").is_none());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn interrupted_move_rechecks_captured_folders_without_replaying(cx: &mut TestAppContext) {
     use crate::feedback::Notice;
     let destination = r"D:\other";
@@ -741,6 +851,96 @@ fn interrupted_move_rechecks_captured_folders_without_replaying(cx: &mut TestApp
         assert_eq!(request.location, Some(filesystem::location(path.as_ref())));
     }
     assert!(app.requests.is_empty() && app.transfers.is_empty());
+}
+
+#[gpui_kit::test]
+fn virtual_drop_saves_indexed_storage_and_stream_in_an_empty_folder(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let app = open(cx, &[folder.path()]);
+    scan(&app, vec![]);
+    cx.run_until_parked();
+    let (window, position) = cx
+        .update_window(app.window.into(), |_, w, cx| {
+            w.render_frame(cx);
+            (w.to_async(cx), w.find("folder-message").bounds().center())
+        })
+        .unwrap();
+    crate::platform::drop_messages(window, &app.view, position, folder.path());
+    cx.run_until_parked();
+    let (req, _) = app.requests.try_recv().unwrap();
+    assert_eq!(req.location, Some(filesystem::location(folder.path())));
+    assert!(app.requests.is_empty());
+}
+
+#[gpui_kit::test]
+fn virtual_drop_uses_the_folder_at_release_and_refreshes_only_that_tab(cx: &mut TestAppContext) {
+    use gpui_kit::{ExternalPaths, FileDropEvent, WindowAppearance};
+    let target = r"C:\other";
+    let app = open(cx, &[target, LOCAL]);
+    scan(&app, vec![]);
+    scan(&app, vec![]);
+    cx.run_until_parked();
+    for mode in [WindowAppearance::Light, WindowAppearance::Dark] {
+        cx.update_window(app.window.into(), |_, w, cx| {
+            crate::theme::apply(mode, None, cx);
+            w.refresh();
+            w.render_frame(cx);
+            let blank = w.find("folder-message").bounds().center();
+            let position = w.find(("tab", 1_u64)).bounds().center();
+            let enter = || {
+                FileDropEvent::Entered {
+                    position: blank,
+                    paths: ExternalPaths::default(),
+                }
+                .to_platform_input()
+            };
+            w.dispatch_event(enter(), cx);
+            w.dispatch_event(FileDropEvent::Exited.to_platform_input(), cx);
+            assert!(app.transfers.is_empty());
+
+            w.dispatch_event(enter(), cx);
+            w.render_frame(cx);
+            w.dispatch_event(FileDropEvent::Pending { position }.to_platform_input(), cx);
+            w.render_frame(cx);
+            let color = crate::theme::StateLayers::new(cx.theme().is_dark()).drop_target;
+            assert!(
+                w.painted_quads()
+                    .iter()
+                    .any(|q| q.background.as_solid() == Some(color)
+                        && q.bounds.contains(&position.scale(w.scale_factor())))
+            );
+            assert!(app.transfers.is_empty());
+            let result =
+                w.dispatch_event(FileDropEvent::Submit { position }.to_platform_input(), cx);
+            assert!(!result.propagate);
+        })
+        .unwrap();
+        let (Transfer::ImportDrop(copy), reply) = app.transfers.try_recv().unwrap() else {
+            panic!("expected a live drop")
+        };
+        assert_eq!(
+            copy.destination,
+            Some(crate::platform::encode(target.as_ref()))
+        );
+        assert!(app.transfers.is_empty() && app.copied.borrow().is_empty());
+        reply
+            .try_send(drift_core::v1::TransferResult {
+                result: Some(ActionResult::completed()),
+                ..Default::default()
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let (req, send) = app.requests.try_recv().unwrap();
+        assert_eq!(req.location, Some(filesystem::location(target.as_ref())));
+        assert!(app.requests.is_empty());
+        send.try_send(Ok(DirectoryBatch {
+            request_id: req.request_id,
+            complete: true,
+            ..Default::default()
+        }))
+        .unwrap();
+        cx.run_until_parked();
+    }
 }
 
 #[gpui_kit::test]
