@@ -1,5 +1,11 @@
 # Add one bilingual entry with each user-visible change. At release time
 # rename [unreleased] to ["x.y.z"]. Keep published entries unchanged.
+["0.18.0"]
+improvements = [
+  { ko = "설정 → 컨텍스트 메뉴 → 확장 명령에서 하위 메뉴가 있는 항목은 이름 옆에 ›가 표시됩니다.", en = "In Settings → Context menu → Extensions, a › next to a name indicates a submenu." },
+  { ko = "우클릭 메뉴에서 하위 메뉴를 열면 확인된 명령이 확장 명령 설정에서 부모 아래에 들여쓰기로 표시됩니다. 각 명령의 체크를 해제해 따로 숨길 수 있습니다.", en = "Open a submenu in the context menu to list its commands under their parent in Extensions. Uncheck individual commands to hide them." },
+]
+
 ["0.17.0"]
 improvements = [
   { ko = "우클릭 메뉴의 일부 확장 명령은 전체 목록을 기다리지 않고 누르는 즉시 확인해 실행합니다.", en = "Drift can now verify and run some extension commands as soon as you click them, while the rest of the context menu loads." },

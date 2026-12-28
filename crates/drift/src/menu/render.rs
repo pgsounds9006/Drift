@@ -145,6 +145,19 @@ fn command_body(
         )
 }
 
+fn retain_visible(rows: &mut Vec<MenuItem>, hidden: &[String], mut preceded: bool) {
+    let mut separator = false;
+    rows.retain_mut(|item| {
+        separator |= item.separator_before;
+        if !command_visible(hidden, &item.visibility_key) {
+            return false;
+        }
+        item.separator_before = std::mem::take(&mut separator) && preceded;
+        preceded = true;
+        true
+    });
+}
+
 impl Selection {
     // A cached leaf without a unique native ID has no click handler. Paint a
     // fresh control in the same space once the provider supplies a live choice.
@@ -316,6 +329,7 @@ impl Selection {
         &self,
         menu: PopupMenu,
         choice: MenuChoice,
+        parent: String,
         heading: Option<String>,
         window: &Window,
         cx: &Context<PopupMenu>,
@@ -328,12 +342,16 @@ impl Selection {
                 let selection = selection.clone();
                 let child = child.clone();
                 let heading = heading.clone();
+                let parent = parent.clone();
                 let rx = selection.actions.clone().unwrap().expand(choice);
                 let timeout = cx.background_executor().timer(LOOKUP_LIMIT);
                 window
                     .spawn(cx, async move |cx| {
-                        let page = match select(std::pin::pin!(rx.recv()), std::pin::pin!(timeout))
-                            .await
+                        let mut page = match select(
+                            std::pin::pin!(rx.recv()),
+                            std::pin::pin!(timeout),
+                        )
+                        .await
                         {
                             Either::Left((Ok(page), _))
                                 if page.valid_for(choice.request_id)
@@ -344,6 +362,28 @@ impl Selection {
                             }
                             _ => None,
                         };
+                        if let Some(page) = &mut page {
+                            let _ = selection.owner.update(cx, |view, cx| {
+                                if view
+                                    .menu_session
+                                    .as_ref()
+                                    .is_none_or(|s| s.view.entity_id() != selection.menu)
+                                {
+                                    return;
+                                }
+                                view.settings.context_menu.observe_children(
+                                    &parent,
+                                    &mut page.items,
+                                    selection.actions.as_ref(),
+                                    cx,
+                                );
+                                retain_visible(
+                                    &mut page.items,
+                                    &view.settings.values.hidden_menu_commands,
+                                    false,
+                                );
+                            });
+                        }
                         let _ = child.update_in(cx, |popup, window, cx| {
                             popup.rebuild(window, cx, |menu, window, cx| {
                                 let items = page.as_ref().map_or(&[][..], |p| p.items.as_slice());
@@ -364,7 +404,7 @@ impl Selection {
                                         RowHint::None,
                                     ));
                                 }
-                                let Some(page) = page else {
+                                let Some(page) = page.filter(|p| !p.items.is_empty()) else {
                                     return menu
                                         .label(selection.locale.text(text::MENU_UNAVAILABLE));
                                 };
@@ -402,6 +442,7 @@ impl Selection {
                 // The child is constructed now but first rendered only when its row opens.
                 let selection = self.clone();
                 let icon = artwork::submenu_icon(item);
+                let parent = item.visibility_key.clone();
                 // The kit keeps submenu triggers on a single line. For an
                 // oversized trigger expose the full caption inside the child.
                 let heading = wrap.map(|_| label.clone());
@@ -412,7 +453,14 @@ impl Selection {
                     cx,
                     move |menu, window, cx| {
                         platform::redraw_on_change(&cx.entity(), window, cx);
-                        selection.child_popup(menu, choice, heading.clone(), window, cx)
+                        selection.child_popup(
+                            menu,
+                            choice,
+                            parent.clone(),
+                            heading.clone(),
+                            window,
+                            cx,
+                        )
                     },
                 );
             } else {
@@ -504,17 +552,7 @@ impl Contents {
             .copied()
             .filter(|(name, _)| command_visible(&self.hidden, name.id()))
             .collect();
-        let mut separator = false;
-        let mut preceded = !first.is_empty();
-        rows.retain_mut(|item| {
-            separator |= item.separator_before;
-            if !command_visible(&self.hidden, &item.visibility_key) {
-                return false;
-            }
-            item.separator_before = std::mem::take(&mut separator) && preceded;
-            preceded = true;
-            true
-        });
+        retain_visible(&mut rows, &self.hidden, !first.is_empty());
         let labels = first
             .iter()
             .map(|(name, _)| selection.locale.text(*name))

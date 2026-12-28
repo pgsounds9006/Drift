@@ -84,6 +84,7 @@ impl Explorer {
                                 message.id(),
                                 locale.text(message),
                                 builtin_icon(message),
+                                false,
                                 p,
                                 cx,
                             )
@@ -93,11 +94,20 @@ impl Explorer {
                 }
             }
             MenuTab::Extensions => {
-                let rows: Vec<_> = settings
-                    .extensions(locale)
-                    .into_iter()
-                    .filter(|extension| matches(&extension.label))
-                    .collect();
+                let mut rows = settings.extensions(locale);
+                if !query.is_empty() {
+                    // Keep the ancestors of a matching child for context.
+                    let mut depth = None;
+                    rows.reverse();
+                    rows.retain(|row| {
+                        if matches(&row.label) || depth.is_some_and(|d| row.depth < d) {
+                            depth = Some(row.depth);
+                            return true;
+                        }
+                        false
+                    });
+                    rows.reverse();
+                }
                 content = content
                     .child(
                         div()
@@ -123,8 +133,20 @@ impl Explorer {
                     content = content.child(div().flex().flex_col().children(
                         rows.into_iter().map(|extension| {
                             let icon = settings.extension_icon(&extension);
-                            self.menu_checkbox(extension.key, extension.label, icon, p, cx)
+                            div()
                                 .w_full()
+                                .pl(scaled(px(20.) * extension.depth.min(8) as f32))
+                                .child(
+                                    self.menu_checkbox(
+                                        extension.key,
+                                        extension.label,
+                                        icon,
+                                        extension.submenu,
+                                        p,
+                                        cx,
+                                    )
+                                    .w_full(),
+                                )
                         }),
                     ));
                 }
@@ -144,7 +166,8 @@ impl Explorer {
         &self,
         key: &str,
         label: impl Into<SharedString>,
-        icon: RowIcon,
+        artwork: RowIcon,
+        submenu: bool,
         p: Palette,
         cx: &Context<Self>,
     ) -> Checkbox {
@@ -158,6 +181,7 @@ impl Explorer {
             format!("menu-command:{key}")
         };
         let icon_id = SharedString::from(format!("menu-icon:{key}:{label}"));
+        let arrow_id = SharedString::from(format!("menu-submenu:{key}:{label}"));
         let ambiguous = self.locale.text(text::SETTINGS_MENU_AMBIGUOUS);
         Checkbox::new(SharedString::from(id))
             .checked(checked)
@@ -182,19 +206,28 @@ impl Explorer {
                             .flex()
                             .items_center()
                             .flex_shrink_0()
-                            .child(icon.render(!locked))
+                            .child(artwork.render(!locked))
                             .test_support(),
                     )
                     .child(
                         div()
                             .min_w_0()
-                            .flex_1()
                             .whitespace_normal()
                             .child(label)
                             .when(locked, |row| {
                                 row.child(div().secondary_text().text_color(p.dim).child(ambiguous))
                             }),
-                    ),
+                    )
+                    .when(submenu, |row| {
+                        row.child(
+                            div()
+                                .id(arrow_id)
+                                .test_support()
+                                .flex_shrink_0()
+                                .text_color(p.dim)
+                                .child(icon(IconName::ChevronRight)),
+                        )
+                    }),
             )
             .when(!locked, |row| {
                 row.hover(|style| style.bg(p.states.hover))

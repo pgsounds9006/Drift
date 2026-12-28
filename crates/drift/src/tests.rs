@@ -144,6 +144,8 @@ impl MenuActions for TestActions {
     fn expand(self: std::sync::Arc<Self>, choice: MenuChoice) -> async_channel::Receiver<MenuPage> {
         let (tx, rx) = async_channel::bounded(1);
         let mut child = page(choice.request_id, CHILD_LABEL, true);
+        child.items[0].visibility_key = "restore".into();
+        child.items[0].settings_label = CHILD_LABEL.into();
         child.items[0].icon = Some(drift_core::v1::menu_item::Icon::Bitmap(
             self.icon(choice).unwrap(),
         ));

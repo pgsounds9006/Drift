@@ -865,6 +865,88 @@ fn context_menu_targets_the_clicked_item_and_distinguishes_background(cx: &mut T
 }
 
 #[gpui_kit::test]
+fn submenu_settings_show_only_observed_children_and_keep_parent_context(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = || crate::shortcuts::Store::new(dir.path().join("shortcuts.pb"));
+    let app = open_with_store(cx, &[LOCAL], Some(store()));
+    scan(&app, vec![entry(1, "sample.txt")]);
+    cx.run_until_parked();
+    let expand = |cx: &mut TestAppContext| {
+        cx.update_window(app.window.into(), |_, w, cx| {
+            w.render_frame(cx);
+            w.right_click(("entry-name", 1_u64), cx);
+        })
+        .unwrap();
+        let (query, tx) = app.menus.try_recv().unwrap();
+        let mut menu = page(query.request_id, "Tools", true);
+        menu.items[0].submenu = true;
+        menu.items[0].settings_label = "Tools".into();
+        menu.items[0].visibility_key = "tools".into();
+        tx.try_send(menu).unwrap();
+        cx.run_until_parked();
+        cx.update_window(app.window.into(), |_, w, cx| {
+            w.render_frame(cx);
+            let at = w.find_by_label("Tools").bounds().center();
+            w.simulate_mouse_move(at, cx);
+            w.render_frame(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    };
+    expand(cx);
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        w.find_by_label(CHILD_LABEL);
+    })
+    .unwrap();
+    keys(&app, cx, &["escape", "escape"]);
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.click("settings", cx);
+        w.render_frame(cx);
+        w.click("drift://settings/context-menu", cx);
+        w.render_frame(cx);
+        w.click("menu-tab-extensions", cx);
+        w.render_frame(cx);
+        for theme in [
+            gpui_kit::WindowAppearance::Light,
+            gpui_kit::WindowAppearance::Dark,
+        ] {
+            crate::theme::apply(theme, None, cx);
+            w.render_frame(cx);
+            let parent = w.find("menu-command:tools").bounds();
+            let child = w.find_by_label(CHILD_LABEL).bounds();
+            assert!(child.left() > parent.left() && child.top() >= parent.bottom());
+            assert!(parent.contains(&w.find("menu-submenu:tools:Tools").bounds().center()));
+        }
+        w.click("menu-search", cx);
+        w.input("restore", cx);
+        w.render_frame(cx);
+        w.find("menu-command:tools");
+        w.click("menu-command:child:5:toolsrestore", cx);
+        w.render_frame(cx);
+        assert_eq!(w.find_by_label(CHILD_LABEL).checked(), Some(false));
+        assert_eq!(w.find("menu-command:tools").checked(), Some(true));
+        app.view.update(cx, |view, _| view.settings.flush_config());
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let saved = crate::settings::Settings::load(Some(&store()));
+    let rows = saved
+        .context_menu
+        .extensions(crate::localization::Locale::english());
+    assert!(rows[0].submenu && rows[1].depth == 1);
+    assert_eq!(saved.values.hidden_menu_commands, ["child:5:toolsrestore"]);
+    keys(&app, cx, &["escape", "escape"]);
+    expand(cx);
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        assert!(w.try_find_by_label(CHILD_LABEL).is_none());
+        w.find_by_label(app.view.read(cx).locale.text(text::MENU_UNAVAILABLE));
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn menu_commands_and_submenus_share_metrics(cx: &mut TestAppContext) {
     let app = open(cx, &[LOCAL]);
     scan(&app, vec![entry(1, "example.txt")]);

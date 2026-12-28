@@ -460,6 +460,7 @@ impl Explorer {
         // A different provider may still be busy when the user closes the
         // menu. Remember confirmations independently of the display schedule.
         self.settings.context_menu.observe(
+            "",
             contents.provider_rows(index),
             selection.actions.as_ref(),
             cx,
@@ -739,6 +740,7 @@ impl Explorer {
             }
             if !contents.groups.is_empty() {
                 this.settings.context_menu.observe(
+                    "",
                     contents.provider_rows(0),
                     selection.actions.as_ref(),
                     cx,

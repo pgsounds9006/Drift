@@ -73,7 +73,7 @@ message MenuItem {
   uint64 preview_slot = 13;
 }
 
-// Observed top-level commands. Separate from both user preferences and the
+// Observed commands and their submenu hierarchy. Separate from both user preferences and the
 // preview cache: no request tokens, paths, resource locations or execution
 // resources. Only artwork the provider already copied into pixels is kept.
 message MenuCatalog {
@@ -84,6 +84,9 @@ message MenuCatalog {
     // Presentation only. Confirmed rows or their background icon lookup copy
     // pixels here; resource locations are never retained.
     MenuBitmap icon = 3;
+    // Absent in older catalogs. Empty parent_key denotes a root entry.
+    optional bool submenu = 4;
+    string parent_key = 5;
   }
   repeated Entry entries = 1;
 }

@@ -34,6 +34,8 @@ pub(crate) enum MenuTab {
 pub(crate) struct Extension<'a> {
     pub(crate) key: &'a str,
     pub(crate) label: String,
+    pub(crate) submenu: bool,
+    pub(crate) depth: usize,
     entry: &'a Entry,
 }
 
@@ -85,6 +87,8 @@ fn merge(catalog: &mut MenuCatalog, additions: &[Entry]) {
             .find(|old| old.key == entry.key && (!entry.key.is_empty() || entry.label == old.label))
         {
             previous.label.clone_from(&entry.label);
+            previous.submenu = entry.submenu;
+            previous.parent_key.clone_from(&entry.parent_key);
             if let Some(icon) = &entry.icon
                 && previous.icon.as_ref() != Some(icon)
             {
@@ -160,8 +164,35 @@ impl ContextMenu {
         }
     }
 
+    pub(crate) fn observe_children(
+        &mut self,
+        parent: &str,
+        rows: &mut [MenuItem],
+        actions: Option<&Arc<dyn MenuActions>>,
+        cx: &Context<Explorer>,
+    ) {
+        // Scope preferences to the actual parent. Never persist a selection
+        // token or let a child hide an unrelated top-level command.
+        for row in rows.iter_mut() {
+            if parent.is_empty() || row.settings_label.is_empty() || row.visibility_key.is_empty() {
+                row.visibility_key.clear();
+                continue;
+            }
+            row.visibility_key = format!("child:{}:{parent}{}", parent.len(), row.visibility_key);
+        }
+        if !parent.is_empty() && self.known.entries.iter().any(|e| e.key == parent) {
+            self.observe(
+                parent,
+                rows.iter().filter(|row| !row.visibility_key.is_empty()),
+                actions,
+                cx,
+            );
+        }
+    }
+
     pub(crate) fn observe<'a>(
         &mut self,
+        parent: &str,
         rows: impl Iterator<Item = &'a MenuItem>,
         actions: Option<&Arc<dyn MenuActions>>,
         cx: &Context<Explorer>,
@@ -192,6 +223,8 @@ impl ContextMenu {
                 Some(index) => {
                     let entry = &mut self.known.entries[index];
                     let label_changed = entry.label != row.settings_label;
+                    let role_changed = entry.submenu != Some(row.submenu);
+                    entry.submenu = Some(row.submenu);
                     if label_changed {
                         entry.label.clone_from(&row.settings_label);
                     }
@@ -201,13 +234,15 @@ impl ContextMenu {
                     if icon_changed {
                         entry.icon = bitmap;
                     }
-                    (label_changed || icon_changed).then(|| entry.clone())
+                    (label_changed || role_changed || icon_changed).then(|| entry.clone())
                 }
                 None => {
                     let entry = Entry {
                         key: row.visibility_key.clone(),
                         label: row.settings_label.clone(),
                         icon: bitmap,
+                        submenu: Some(row.submenu),
+                        parent_key: parent.into(),
                     };
                     self.known.entries.push(entry.clone());
                     Some(entry)
@@ -275,6 +310,10 @@ impl ContextMenu {
                 Extension {
                     key: &entry.key,
                     label,
+                    submenu: entry
+                        .submenu
+                        .unwrap_or_else(|| entry.key.starts_with("classic-menu:")),
+                    depth: 0,
                     entry,
                 }
             })
@@ -282,7 +321,26 @@ impl ContextMenu {
         entries.sort_by(|a, b| {
             natord::compare_ignore_case(&a.label, &b.label).then_with(|| a.key.cmp(b.key))
         });
-        entries
+        // Sort siblings together, then walk only branches reachable from a
+        // current submenu. Old children of a command that became a leaf stay hidden.
+        let mut children: HashMap<&str, Vec<_>> = HashMap::new();
+        for row in entries.into_iter().rev() {
+            children.entry(&row.entry.parent_key).or_default().push(row);
+        }
+        let mut stack = children.remove("").unwrap_or_default();
+        let mut ordered = Vec::new();
+        while let Some(row) = stack.pop() {
+            if row.submenu
+                && let Some(mut group) = children.remove(row.key)
+            {
+                for child in &mut group {
+                    child.depth = row.depth + 1;
+                }
+                stack.extend(group);
+            }
+            ordered.push(row);
+        }
+        ordered
     }
 
     pub(crate) fn extension_icon(&self, extension: &Extension<'_>) -> RowIcon {
@@ -338,6 +396,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn legacy_submenus_are_distinct_before_any_children_are_known() {
+        let mut menu = ContextMenu::default();
+        for key in ["classic:openas", "classic-menu:연결 프로그램"] {
+            menu.known.entries.push(Entry {
+                key: key.into(),
+                label: "연결 프로그램".into(),
+                ..Default::default()
+            });
+        }
+        let rows = menu.extensions(Locale::english());
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|row| row.depth == 0));
+        assert!(
+            rows.iter()
+                .find(|row| row.key == "classic-menu:연결 프로그램")
+                .unwrap()
+                .submenu
+        );
+        assert!(
+            !rows
+                .iter()
+                .find(|row| row.key == "classic:openas")
+                .unwrap()
+                .submenu
+        );
+    }
+
+    #[test]
     fn catalog_keeps_copied_icons_and_rejects_malformed_ones() {
         let mut catalog = MenuCatalog::default();
         merge(
@@ -346,6 +432,7 @@ mod tests {
                 key: "test:tool".into(),
                 label: "Tool".into(),
                 icon: None,
+                ..Default::default()
             }],
         );
         assert!(valid(&catalog));
@@ -359,6 +446,7 @@ mod tests {
                     height: 1,
                     rgba: vec![1, 2, 3, 255],
                 }),
+                ..Default::default()
             }],
         );
         assert_eq!(catalog.entries[0].label, "Renamed");
@@ -372,6 +460,7 @@ mod tests {
                 key: "test:tool".into(),
                 label: "Renamed".into(),
                 icon: None,
+                ..Default::default()
             }],
         );
         assert!(catalog.entries[0].icon.is_some());
