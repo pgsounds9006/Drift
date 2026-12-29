@@ -3,6 +3,44 @@ package drift.v1;
 
 import "drift/v1/path.proto";
 
+// The bridge only knows these MCP operations. New resources, tools and
+// argument schemas live in the application. Never forward a JSON-RPC envelope.
+message McpRequest {
+  fixed64 request_id = 1;
+  fixed64 activation = 2; // Window activation observed before opening the pipe.
+  string bridge_version = 3;
+  oneof operation {
+    McpPage list_tools = 4;
+    McpCall call_tool = 5;
+    McpPage list_resources = 6;
+    McpPage list_templates = 7;
+    string read_resource = 8; // Exact URI, including the window ID for a tab.
+  }
+}
+
+message McpPage {
+  optional string cursor = 1;
+}
+
+message McpCall {
+  string name = 1;
+  optional bytes arguments_json = 2; // An object, never an action or command line.
+}
+
+// Exactly one MCP result or error object, encoded as UTF-8 JSON. The bridge
+// checks the operation, decodes its MCP type and supplies the stdio request ID.
+message McpReply {
+  fixed64 request_id = 1;
+  oneof outcome {
+    bytes tools = 2;
+    bytes tool = 3;
+    bytes resources = 4;
+    bytes templates = 5;
+    bytes resource = 6;
+    bytes error = 7;
+  }
+}
+
 // Keep the original current-context message name for installed 0.3 servers.
 message ReadCurrentContext {}
 message ReadOpenTabs {}
@@ -196,4 +234,6 @@ enum ContextError {
   CONTEXT_ERROR_ACCESS_DENIED = 3;
   CONTEXT_ERROR_UNAVAILABLE = 4;
   CONTEXT_ERROR_TIMED_OUT = 5;
+  CONTEXT_ERROR_UPGRADE_REQUIRED = 6;
+  CONTEXT_ERROR_REQUEST_TOO_LARGE = 7;
 }

@@ -29,12 +29,12 @@ impl Service {
                 excluded: Vec::new(),
                 enabled: true,
                 refresh: configuration::automatic(),
-                recursive: true,
                 retain: true,
                 hidden: vec![],
                 watching: true,
                 next_scan: None,
                 queued: false,
+                refreshing: false,
                 observation: Observation {
                     count: Some(42),
                     ..Default::default()

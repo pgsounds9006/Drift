@@ -7,6 +7,92 @@ use drift_core::v1::{
 
 use drift_core::v1::{MoveTab, ReadTabContext, event::Action, read_resource::Query};
 
+#[gpui_kit::test]
+fn the_app_advertises_only_readable_resources_and_scopes_detail_to_the_original_window(
+    cx: &mut TestAppContext,
+) {
+    use crate::context::mcp;
+    use drift_core::v1::{McpCall, mcp_reply::Outcome as Reply, mcp_request::Operation as Op};
+    use serde_json::{Value, json};
+
+    fn invoke(view: &Explorer, op: Op) -> Reply {
+        mcp::prepare(op, "bridge-test".into(), |q| {
+            view.capture(&view.window_id, Some(q))
+        })
+        .finish()
+    }
+    fn decode(bytes: &[u8]) -> Value {
+        serde_json::from_slice(bytes).unwrap()
+    }
+    fn read(view: &Explorer, uri: &str) -> Value {
+        let Reply::Resource(bytes) = invoke(view, Op::ReadResource(uri.into())) else {
+            panic!("missing resource {uri}");
+        };
+        let content = &decode(&bytes)["contents"][0];
+        assert_eq!(content["uri"], uri);
+        assert_eq!(content["mimeType"], "application/json");
+        let value: Value = serde_json::from_str(content["text"].as_str().unwrap()).unwrap();
+        assert_eq!(value["schemaVersion"], 2);
+        value
+    }
+    let a = open(cx, &[LOCAL]);
+    let b = open(cx, &[LOCAL]);
+    scan(&a, vec![entry(1, "one.txt")]);
+    scan(&b, vec![entry(1, "two.txt")]);
+    cx.run_until_parked();
+    cx.update(|cx| {
+        let first = a.view.read(cx);
+        let second = b.view.read(cx);
+        assert_eq!(first.tabs.active_id(), second.tabs.active_id());
+        let Reply::Resources(list) = invoke(first, Op::ListResources(Default::default())) else {
+            panic!()
+        };
+        let catalog = decode(&list);
+        let resources = catalog["resources"].as_array().unwrap();
+        assert_eq!(resources.len(), 10);
+        for resource in resources {
+            let uri = resource["uri"].as_str().unwrap();
+            assert_eq!(read(first, uri)["status"], "ok", "{uri}");
+        }
+        assert_eq!(read(first, "drift://about")["mcpVersion"], "bridge-test");
+        let Reply::Templates(templates) = invoke(first, Op::ListTemplates(Default::default()))
+        else {
+            panic!()
+        };
+        assert_eq!(
+            decode(&templates)["resourceTemplates"][0]["uriTemplate"],
+            "drift://tabs/{id}"
+        );
+        let Reply::Tools(tools) = invoke(first, Op::ListTools(Default::default())) else {
+            panic!()
+        };
+        assert_eq!(decode(&tools)["tools"], json!([]));
+        let Reply::Error(err) = invoke(
+            first,
+            Op::CallTool(McpCall {
+                name: "delete".into(),
+                arguments_json: Some(b"{}".to_vec()),
+            }),
+        ) else {
+            panic!()
+        };
+        assert_eq!(decode(&err)["code"], -32602);
+        let current = read(first, "drift://current");
+        let uri = current["uri"].as_str().unwrap();
+        assert_eq!(read(first, uri)["tabId"], current["tabId"]);
+        assert_ne!(read(second, "drift://current")["uri"], uri);
+        for unknown in [uri, "drift://current?tabId=2", "file:///private"] {
+            let Reply::Error(err) = invoke(second, Op::ReadResource(unknown.into())) else {
+                panic!("unexpected read of {unknown}")
+            };
+            assert_eq!(decode(&err)["code"], -32002);
+        }
+    });
+    for view in [a, b] {
+        assert!(view.requests.is_empty() && view.opened.is_empty() && view.commands.is_empty());
+    }
+}
+
 fn resource(view: &Explorer, query: Query) -> Outcome {
     crate::context::finish(view.capture("first", Some(query)))
         .outcome

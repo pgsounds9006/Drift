@@ -1,5 +1,20 @@
 # Add one bilingual entry with each user-visible change. At release time
 # rename [unreleased] to ["x.y.z"]. Keep published entries unchanged.
+["0.20.0"]
+features = [
+  { ko = "Drift 플러그인 0.6.0부터 최근에 활성화한 창에서 제공하는 MCP 리소스를 조회합니다. 새 리소스는 본체만 업데이트해도 목록에 반영됩니다.", en = "Drift plugin 0.6.0 and later can discover MCP resources from the most recently active window. New resources can appear after an app update alone." },
+]
+fixes = [
+  { ko = "전체 검색에서 파일 변경을 반영할 때 기존 결과와 아이콘이 깜빡이는 현상을 줄였습니다.", en = "Reduced flicker in global search results and file icons during background index updates." },
+]
+improvements = [
+  { ko = "전체 검색 상태바에서 검색 위치 수와 누락 안내, ‘조회 중’ 문구를 뺐습니다. 검색할 수 없는 경우에는 본문에 이유가 표시됩니다.", en = "Global search no longer lists location counts, incomplete coverage or background activity in the status bar. If search is unavailable, the results area explains why." },
+  { ko = "설정 → 파일 색인에서 ‘하위 폴더 포함’을 없앴습니다. 이전에 이 옵션을 끈 위치도 하위 폴더까지 색인하며 기존 제외 규칙은 유지합니다.", en = "Removed Include subfolders from Settings → File index. Locations now include subfolders even if you previously turned this off. Existing exclusions still apply." },
+  { ko = "설정 → 파일 색인에서 변경 감시가 파일을 갱신할 때 상단 건수와 위치별 상태가 전체 검사 표시로 깜빡이지 않습니다.", en = "In Settings → File index, background file changes no longer make the total and location rows flash between normal and full scan progress." },
+  { ko = "설정 → 파일 색인에서 일부 항목을 읽지 못한 경우 확인된 건수를 표시하고 개별 누락 사유는 생략합니다.", en = "Settings → File index shows the verified count without listing individual reasons for skipped items." },
+  { ko = "파일 확장자 변경과 색인 데이터 삭제·등록 해제·재구축 시 Drift 언어와 테마에 맞는 확인창이 열립니다. 처음에는 취소가 선택되며 Esc로 닫을 수 있습니다.", en = "File extension changes, clearing index data, removing locations and rebuilding indexes now use Drift’s language and theme. Cancel has initial focus. Press Esc to dismiss." },
+]
+
 ["0.19.1"]
 improvements = [
   { ko = "서로 다른 물리 디스크를 동시에 색인하고 같은 디스크의 위치는 차례로 처리", en = "Index separate physical disks concurrently and process locations on each disk in turn." },

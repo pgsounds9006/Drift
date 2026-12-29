@@ -320,6 +320,7 @@ fn watcher_refresh_survives_cache_eviction_and_explicit_rebuild_changes_scope() 
         assert!(Instant::now() < limit, "local watch did not signal");
         std::thread::sleep(Duration::from_millis(10));
     }
+    assert!(m.state().locations[0].refreshing);
     finish(&mut m);
     assert_eq!(m.deadlines[&key], deadline);
     assert_eq!(m.state().locations[0].count(), 2);
@@ -425,6 +426,40 @@ fn migration_is_resumable_and_newer_or_incomplete_policies_fail_closed() {
 }
 
 #[test]
+fn older_shallow_registration_includes_descendants_but_keeps_exclusions() {
+    let tmp = tempfile::tempdir().unwrap();
+    let folder = tmp.path().join("root");
+    let base = tmp.path().join("cache");
+    for name in ["docs", "skip"] {
+        fs::create_dir_all(folder.join(name)).unwrap();
+        fs::write(folder.join(name).join("inner"), [1]).unwrap();
+    }
+    let mut m = Manager::open(base.clone()).unwrap();
+    m.apply(Command::Add(folder.clone())).unwrap();
+    let key = m.state().locations[0].id;
+    m.apply(Command::Exclude(key, folder.join("skip"))).unwrap();
+    let mut old = m.catalog.profile.clone();
+    old.registrations[0].recursive = false;
+    m.catalog.save(old).unwrap();
+    finish(&mut m);
+    let revision = m.catalog.profile.revision;
+    drop(m);
+
+    let mut m = Manager::open(base.clone()).unwrap();
+    assert_eq!(m.catalog.profile.revision, revision + 1);
+    assert!(m.catalog.profile.registrations[0].recursive);
+    finish(&mut m);
+    let state = m.state();
+    assert_eq!(state.locations[0].excluded, [folder.join("skip")]);
+    assert_eq!(state.locations[0].count(), 2);
+    drop(m);
+    assert_eq!(
+        Manager::open(base).unwrap().catalog.profile.revision,
+        revision + 1
+    );
+}
+
+#[test]
 fn registration_policy_separates_visibility_coverage_watch_and_timer() {
     use drift_core::v1::IndexNameRules;
     let tmp = tempfile::tempdir().unwrap();
@@ -476,7 +511,6 @@ fn registration_policy_separates_visibility_coverage_watch_and_timer() {
         [IndexOmission::Excluded]
     );
     m.apply(Command::Rules(Some(key), Box::default())).unwrap();
-    m.apply(Command::Recursive(key, false)).unwrap();
     m.apply(Command::Refresh(
         key,
         IndexRefreshPolicy {
@@ -487,15 +521,11 @@ fn registration_policy_separates_visibility_coverage_watch_and_timer() {
     .unwrap();
     finish(&mut m);
     let state = m.state();
-    assert_eq!(state.locations[0].count(), 3);
+    assert_eq!(state.locations[0].count(), 4);
     assert!(!state.locations[0].watching);
     assert!(state.locations[0].next_scan.is_some());
     assert!(m.live[&key].lock().unwrap().changes.is_none());
-    assert!(
-        state.locations[0]
-            .omissions()
-            .contains(&IndexOmission::Excluded)
-    );
+    assert!(state.locations[0].omissions().is_empty());
     m.apply(Command::Refresh(
         key,
         IndexRefreshPolicy {
@@ -617,6 +647,15 @@ fn native_search_orders_all_locations_and_hides_only_the_requested_subtree() {
     assert_eq!(query(&m, 0), page);
     let before_refresh = m.state();
     let old = before_refresh.published();
+    assert!(!old.advanced());
+    let mut report = before_refresh.clone();
+    let Some(Availability::Readable(snapshot)) = &mut report.status.locations[0].availability
+    else {
+        panic!()
+    };
+    snapshot.observed_unix_ms += 1;
+    snapshot.coverage = None;
+    assert!(before_refresh.same_search(&report));
     {
         let mut idx = m.live[&key].lock().unwrap();
         assert_eq!(idx.reader.reads, seen);
@@ -628,6 +667,7 @@ fn native_search_orders_all_locations_and_hides_only_the_requested_subtree() {
         idx.reconcile(std::collections::HashSet::from([one.join(".git")]))
             .unwrap();
     }
+    assert!(old.advanced());
     assert!(matches!(
         old.read(
             &mut drift_index::Search::default(),

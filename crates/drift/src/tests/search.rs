@@ -239,7 +239,12 @@ fn global_search_keeps_native_targets_and_the_origin_across_reveal(cx: &mut Test
             view.host.icons = Some(Rc::new(SystemIcons::cached(
                 a.into(),
                 w.scale_factor(),
-                Probe::Placeholder(Scan::Search(request.query_id)),
+                Probe::Placeholder(Scan::Search {
+                    epoch: request.query_id,
+                    object: std::sync::Arc::default(),
+                    modified: None,
+                    size: None,
+                }),
                 Availability::Pinned,
             )));
         });
@@ -588,6 +593,11 @@ fn live_index_refresh_keeps_the_viewport_and_only_the_same_object(cx: &mut TestA
         assert!(w.find(("result", 300usize)).selected().unwrap());
     })
     .unwrap();
+    let original_icon = cx.update(|cx| {
+        let search = app.view.read(cx).active().search().unwrap();
+        assert!(!search.pending());
+        search.hit(300).unwrap().icon_scan.clone()
+    });
     for replaced in [false, true] {
         cx.run_until_parked();
         let (request, reply) = app.searches.try_recv().unwrap();
@@ -598,6 +608,15 @@ fn live_index_refresh_keeps_the_viewport_and_only_the_same_object(cx: &mut TestA
         cx.update_window(app.window.into(), |_, w, cx| {
             w.render_frame(cx);
             assert_eq!(w.find(("result", 301usize)).selected().unwrap(), !replaced);
+            let row = app
+                .view
+                .read(cx)
+                .active()
+                .search()
+                .unwrap()
+                .hit(301)
+                .unwrap();
+            assert_eq!(row.icon_scan == original_icon, !replaced);
             app.view.update(cx, |v, cx| v.index_changed(true, cx));
         })
         .unwrap();
@@ -935,15 +954,19 @@ fn ctrl_p_searches_the_registered_tree_and_retracts_hidden_results(cx: &mut Test
     cx.update_window(app.window.into(), |_, w, cx| {
         let locale = app.view.read(cx).locale;
         let mut state = cx.global::<Service>().state().clone();
-        for (queued, message) in [
-            (true, text::SEARCH_NO_RESULTS_YET),
-            (false, text::SEARCH_NO_RESULTS),
+        for (queued, refreshing, message) in [
+            (true, false, text::SEARCH_NO_RESULTS_YET),
+            (true, true, text::SEARCH_NO_RESULTS),
+            (false, false, text::SEARCH_NO_RESULTS),
         ] {
             state.locations[0].queued = queued;
+            state.locations[0].refreshing = refreshing;
             cx.global_mut::<Service>().publish(state.clone());
             w.refresh();
             w.render_frame(cx);
             assert_eq!(w.find("search-message").label(), Some(locale.text(message)));
+            let count = text::search_result_count(locale, 0);
+            assert_eq!(w.find("status-text").label(), Some(count.as_str()));
         }
     })
     .unwrap();

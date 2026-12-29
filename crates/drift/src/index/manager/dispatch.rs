@@ -260,7 +260,14 @@ mod tests {
             let mut policy = configuration::automatic();
             policy.watch_changes = false;
             manager.apply(Command::Refresh(key, policy)).unwrap();
-            manager.apply(Command::Recursive(key, false)).unwrap();
+            // Bound this physical-device probe to the supplied directories.
+            manager
+                .catalog
+                .profile
+                .registrations
+                .last_mut()
+                .unwrap()
+                .recursive = false;
         }
         assert_eq!(manager.queue.len(), 2);
         thread::scope(|scope| {

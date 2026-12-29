@@ -1,5 +1,7 @@
 //! Capture the requested view on the UI thread. Resolve folder
 //! ordinals against those exact rows off-thread, even if the tab has since moved.
+pub(crate) mod mcp;
+
 use crate::{
     explorer::Explorer,
     filesystem,
@@ -355,31 +357,49 @@ type Root = crate::onboarding::Workspace;
 type Root = Explorer;
 
 pub(crate) fn listen(root: &Entity<Root>, window: &Window, cx: &mut App) {
+    enum Pending {
+        Legacy(Result<Capture, NoContextReason>),
+        Mcp(mcp::Pending),
+    }
     let Some(requests) = platform::context_requests(window) else {
         return;
     };
     let root = root.downgrade();
     cx.spawn(async move |cx| {
         while let Ok(request) = requests.recv().await {
-            let Ok((query, pipe)) = cx
+            let Ok((incoming, pipe)) = cx
                 .background_executor()
                 .spawn(async move { request.connect() })
                 .await
             else {
                 continue;
             };
-            let Ok(snapshot) = root.read_with(cx, |root, _cx| {
-                #[cfg(feature = "onboarding")]
-                let root = root
-                    .context_source(_cx)
-                    .ok_or(NoContextReason::UnsupportedView)?;
-                root.capture(&root.window_id, query)
+            let Ok(pending) = root.read_with(cx, |root, _cx| {
+                let capture = |query| {
+                    #[cfg(feature = "onboarding")]
+                    let root = root
+                        .context_source(_cx)
+                        .ok_or(NoContextReason::UnsupportedView)?;
+                    root.capture(&root.window_id, query)
+                };
+                match incoming {
+                    drift_ipc::Incoming::Context(query) => Pending::Legacy(capture(query)),
+                    drift_ipc::Incoming::Mcp {
+                        operation,
+                        bridge_version,
+                    } => Pending::Mcp(mcp::prepare(operation, bridge_version, |q| {
+                        capture(Some(q))
+                    })),
+                }
             }) else {
                 break;
             };
             cx.background_executor()
                 .spawn(async move {
-                    let _ = pipe.send(finish(snapshot));
+                    let _ = match pending {
+                        Pending::Legacy(snapshot) => pipe.send(finish(snapshot)),
+                        Pending::Mcp(request) => pipe.send_mcp(request.finish()),
+                    };
                 })
                 .await;
         }

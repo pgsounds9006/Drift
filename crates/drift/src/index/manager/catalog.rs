@@ -54,13 +54,28 @@ impl Catalog {
         lock.try_lock().map_err(|_| Problem::Busy)?;
         let (profile, original) = configuration::load(&base)?;
         let data = configuration::validate(&profile, &base)?;
-        Ok(Self {
+        let mut catalog = Self {
             _lock: lock,
             base,
             data,
             profile,
             original,
-        })
+        };
+        // Older versions let a registration stop after its direct children.
+        // Persist the new scope once, before deriving any checkpoint binding.
+        if catalog
+            .profile
+            .registrations
+            .iter()
+            .any(|loc| !loc.recursive)
+        {
+            let mut next = catalog.profile.clone();
+            for loc in &mut next.registrations {
+                loc.recursive = true;
+            }
+            catalog.save(next)?;
+        }
+        Ok(catalog)
     }
 
     pub fn save(&mut self, mut next: IndexConfiguration) -> Result<(), Problem> {

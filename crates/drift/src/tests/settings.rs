@@ -877,18 +877,17 @@ fn index_page_routes_folder_selection_and_confirms_only_index_deletion(cx: &mut 
     };
     assert!(matches!(*command, Command::Add(path) if path == std::path::Path::new(r"D:\sample")));
     for accept in [false, true] {
-        let answer = cx
-            .update_window(app.window.into(), |_, w, cx| {
-                w.render_frame(cx);
-                w.click("index-clear", cx);
-                app.view.read(cx).locale.text(if accept {
-                    text::INDEX_CLEAR
-                } else {
-                    text::FILE_CANCEL
-                })
-            })
-            .unwrap();
-        assert!(cx.has_pending_prompt() && commands.try_recv().is_err());
+        cx.update_window(app.window.into(), |_, w, cx| {
+            w.render_frame(cx);
+            w.click("index-clear", cx);
+            w.render_frame(cx);
+            let action = w.find("confirm-action").bounds();
+            let cancel = w.find("confirm-cancel").bounds();
+            assert!(action.right() <= cancel.left());
+            assert!(w.find("confirm-detail").bounds().bottom() <= action.top());
+        })
+        .unwrap();
+        assert!(commands.try_recv().is_err());
         if accept {
             // A different window changed the covered roots while we waited.
             cx.update(|cx| {
@@ -898,7 +897,17 @@ fn index_page_routes_folder_selection_and_confirms_only_index_deletion(cx: &mut 
                 cx.global_mut::<Service>().publish(next);
             });
         }
-        cx.simulate_prompt_answer(answer);
+        cx.update_window(app.window.into(), |_, w, cx| {
+            w.render_frame(cx);
+            if accept {
+                w.click("confirm-action", cx);
+            } else {
+                w.press("enter", cx);
+            }
+            w.render_frame(cx);
+            assert!(w.try_find("confirm-action").is_none());
+        })
+        .unwrap();
         cx.run_until_parked();
         if accept {
             let Command::At(0, command) = commands.try_recv().unwrap() else {
@@ -1110,6 +1119,62 @@ fn index_editors_validate_enter_before_committing_to_the_opened_location(cx: &mu
         assert!(key.is_nil() && rules.collection.is_none());
         assert_eq!(rules.search.unwrap().exclude_folders, [".git", ".vs"]);
         assert!(commands.try_recv().is_err());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn index_watch_refresh_keeps_counts_without_listing_omissions(cx: &mut TestAppContext) {
+    use crate::index::manager::Service;
+    use drift_core::v1::IndexOmission;
+    let _commands = cx.update(|cx| Service::fixture(cx, LOCAL.into()));
+    let app = open(cx, &[LOCAL]);
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        w.click("settings", cx);
+        w.click("drift://settings/index", cx);
+        let mut state = cx.global::<Service>().state().clone();
+        state.locations[0]
+            .set_omissions(vec![IndexOmission::Excluded, IndexOmission::AccessDenied]);
+        let expected = text::index_verified(app.view.read(cx).locale, "42".to_owned());
+        for theme in [
+            gpui_kit::WindowAppearance::Light,
+            gpui_kit::WindowAppearance::Dark,
+        ] {
+            crate::theme::apply(theme, None, cx);
+            let mut bounds = None;
+            for refresh in [false, true, false] {
+                state.locations[0].refreshing = refresh;
+                state.locations[0].queued = refresh;
+                cx.global_mut::<Service>().publish(state.clone());
+                w.refresh();
+                w.render_frame(cx);
+                assert_eq!(w.find("index-summary").label(), Some(expected.as_str()));
+                let row = w.find("index-details").bounds();
+                assert_eq!(*bounds.get_or_insert(row), row);
+                assert!(w.try_find("index-excluded").is_none());
+            }
+            w.click("index-details", cx);
+            w.render_frame(cx);
+            w.find("index-watch");
+            assert!(w.try_find("index-recursive").is_none());
+            assert!(w.try_find("index-excluded").is_none());
+            assert!(w.try_find("folder-access-denied").is_none());
+            let label = w.find("index-details").label().unwrap().to_owned();
+            let locale = app.view.read(cx).locale;
+            assert!(label.contains(&expected));
+            for key in [text::INDEX_CURRENT, text::FOLDER_ACCESS_DENIED] {
+                assert!(!label.contains(locale.text(key)));
+            }
+            assert_eq!(
+                cx.global::<Service>().state().locations[0]
+                    .omissions()
+                    .len(),
+                2
+            );
+            w.click("index-details", cx);
+            w.render_frame(cx);
+        }
     })
     .unwrap();
 }

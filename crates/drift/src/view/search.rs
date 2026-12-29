@@ -35,48 +35,6 @@ impl Explorer {
             .child(self.toolbar_button(keys::Tool::Search, show_keys.then_some(p), cx))
     }
 
-    pub(super) fn search_coverage(&self, cx: &Context<Self>) -> Option<String> {
-        let state = cx.try_global::<Service>()?.state();
-        if state.paused || !state.loaded {
-            return None;
-        }
-        let mut enabled = 0;
-        let mut searched = 0;
-        let mut partial = false;
-        let mut pending = false;
-        let mut scanning = state.collecting();
-        for loc in state.locations.iter().filter(|l| l.enabled) {
-            enabled += 1;
-            if loc.verified() {
-                searched += 1;
-                pending |= loc.pending();
-                for omission in loc.omissions() {
-                    use drift_core::v1::IndexOmission;
-                    match omission {
-                        IndexOmission::Excluded => {}
-                        IndexOmission::Scanning => scanning = true,
-                        _ => partial = true,
-                    }
-                }
-            }
-        }
-        if enabled == 0 {
-            return None;
-        }
-        let mut summary = text::search_coverage(self.locale, enabled, searched);
-        if scanning || pending || partial {
-            summary.push_str("  ·  ");
-            summary.push_str(self.locale.text(if scanning {
-                text::SEARCH_INDEXING
-            } else if partial {
-                text::INDEX_PARTIAL
-            } else {
-                text::INDEX_PENDING
-            }));
-        }
-        Some(summary)
-    }
-
     pub(super) fn query_bar(
         &self,
         field: &QueryField,

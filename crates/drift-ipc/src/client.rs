@@ -1,8 +1,7 @@
-//! One ephemeral pipe per read. Send the query only after checking the app PID.
-use crate::{ACTIVATED, Endpoint, MAX_REPLY, MAX_REQUEST, message, peer::Peer};
+//! One ephemeral pipe per operation. No window, peer or result is pinned across calls.
+use crate::{ACTIVATED, CATALOG, Endpoint, MAX_REPLY, MAX_REQUEST, mcp_message, peer::Peer};
 use drift_context::v1::{
-    ContextError, CurrentContextReply, NoContextReason, ReadResource, context_result::Outcome,
-    read_resource::Query,
+    ContextError, McpReply, McpRequest, mcp_reply::Outcome, mcp_request::Operation,
 };
 use prost::Message;
 use std::{os::windows::io::AsRawHandle, process, time::Duration};
@@ -20,16 +19,23 @@ use windows::{
     core::{BOOL, GUID},
 };
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct ActiveWindow {
+/// An untrusted hint for list invalidation. Never use it to authorize a request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Catalog {
     hwnd: usize,
     pid: u32,
+    generation: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ActiveWindow {
+    catalog: Catalog,
     activated: usize,
 }
 
 unsafe extern "system" fn visit(hwnd: HWND, data: LPARAM) -> BOOL {
-    // SAFETY: EnumWindows borrows the slot synchronously. The activation
-    // property is an integer, never dereferenced as a pointer.
+    // SAFETY: EnumWindows borrows the slot synchronously. Window properties
+    // are integers, never dereferenced as pointers.
     unsafe {
         let latest = &mut *(data.0 as *mut Option<ActiveWindow>);
         let activated = GetPropW(hwnd, ACTIVATED).0 as usize;
@@ -40,8 +46,11 @@ unsafe extern "system" fn visit(hwnd: HWND, data: LPARAM) -> BOOL {
             let mut pid = 0;
             GetWindowThreadProcessId(hwnd, Some(&mut pid));
             *latest = Some(ActiveWindow {
-                hwnd: hwnd.0 as usize,
-                pid,
+                catalog: Catalog {
+                    hwnd: hwnd.0 as usize,
+                    pid,
+                    generation: GetPropW(hwnd, CATALOG).0 as usize,
+                },
                 activated,
             });
         }
@@ -63,14 +72,27 @@ fn current_window() -> Result<Option<ActiveWindow>, ContextError> {
     Ok(latest)
 }
 
+pub fn catalog() -> Option<Catalog> {
+    // Select the newest window *before* checking discovery support.
+    current_window()
+        .ok()
+        .flatten()
+        .map(|w| w.catalog)
+        .filter(|c| c.generation != 0)
+}
+
 impl Endpoint {
     fn new(hwnd: usize) -> Result<Self, ContextError> {
+        let nonce = GUID::new()
+            .map_err(|_| ContextError::Unavailable)?
+            .to_u128() as usize;
+        if nonce == 0 {
+            return Err(ContextError::Unavailable);
+        }
         Ok(Self {
             hwnd,
             pid: process::id(),
-            nonce: GUID::new()
-                .map_err(|_| ContextError::Unavailable)?
-                .to_u128() as usize,
+            nonce,
         })
     }
 
@@ -85,7 +107,7 @@ impl Endpoint {
     }
 
     fn post(&self) -> Result<(), ContextError> {
-        let msg = message::<ReadResource>().ok_or(ContextError::Unavailable)?;
+        let msg = mcp_message().ok_or(ContextError::Unavailable)?;
         // SAFETY: no pointer is shared. A destroyed window fails the request.
         unsafe {
             PostMessageW(
@@ -108,11 +130,11 @@ impl Endpoint {
         &self,
         mut pipe: NamedPipeServer,
         pid: u32,
-        query: Query,
+        request: &McpRequest,
+        check: impl Fn() -> Result<(), ContextError>,
     ) -> Result<Outcome, ContextError> {
-        pipe.connect()
-            .await
-            .map_err(|_| ContextError::Unavailable)?;
+        let invalid = ContextError::Unavailable;
+        pipe.connect().await.map_err(|_| invalid)?;
         let mut owner = 0;
         // SAFETY: the connected pipe is borrowed until the read completes.
         unsafe { GetNamedPipeClientProcessId(HANDLE(pipe.as_raw_handle()), &mut owner) }
@@ -120,106 +142,76 @@ impl Endpoint {
         if owner != pid {
             return Err(ContextError::AccessDenied);
         }
-        let request = ReadResource { query: Some(query) };
+        // Verification and pipe setup can take time. Do not dispatch a call
+        // after losing the target, and never retry it against another window.
+        check()?;
         let bytes = request.encode_to_vec();
-        if bytes.len() > MAX_REQUEST {
-            return Err(ContextError::Unavailable);
-        }
         pipe.write_u32_le(bytes.len() as u32)
             .await
-            .map_err(|_| ContextError::Unavailable)?;
-        pipe.write_all(&bytes)
-            .await
-            .map_err(|_| ContextError::Unavailable)?;
-        let size = pipe
-            .read_u32_le()
-            .await
-            .map_err(|_| ContextError::Unavailable)? as usize;
+            .map_err(|_| invalid)?;
+        pipe.write_all(&bytes).await.map_err(|_| invalid)?;
+        let size = pipe.read_u32_le().await.map_err(|_| invalid)? as usize;
         if !(1..=MAX_REPLY).contains(&size) {
-            return Err(ContextError::Unavailable);
+            return Err(invalid);
         }
         let mut bytes = vec![0; size];
-        pipe.read_exact(&mut bytes)
-            .await
-            .map_err(|_| ContextError::Unavailable)?;
-        let reply =
-            CurrentContextReply::decode(bytes.as_slice()).map_err(|_| ContextError::Unavailable)?;
-        reply.for_request(
-            self.nonce as u64,
-            request.query.as_ref().ok_or(ContextError::Unavailable)?,
-        )
+        pipe.read_exact(&mut bytes).await.map_err(|_| invalid)?;
+        let reply = McpReply::decode(bytes.as_slice()).map_err(|_| invalid)?;
+        check()?;
+        if reply.request_id != self.nonce as u64 {
+            return Err(invalid);
+        }
+        reply.outcome.ok_or(invalid)
     }
 }
 
-async fn read(query: Query) -> Result<Outcome, ContextError> {
+async fn send(
+    operation: Operation,
+    version: &str,
+) -> Result<Option<(Catalog, Outcome)>, ContextError> {
     let Some(window) = current_window()? else {
-        return Ok(Outcome::NoContext(NoContextReason::NoWindow.into()));
+        return Ok(None);
     };
-    // The first read of a new process hashes its image off the stdio runtime.
-    let peer = tokio::task::spawn_blocking(move || Peer::explorer(window.pid))
+    let endpoint = Endpoint::new(window.catalog.hwnd)?;
+    let request = McpRequest {
+        request_id: endpoint.nonce as u64,
+        activation: window.activated as u64,
+        bridge_version: version.into(),
+        operation: Some(operation),
+    };
+    if request.encoded_len() > MAX_REQUEST {
+        return Err(ContextError::RequestTooLarge);
+    }
+    let pid = window.catalog.pid;
+    let peer = tokio::task::spawn_blocking(move || Peer::explorer(pid))
         .await
         .map_err(|_| ContextError::Unavailable)?
         .ok_or(ContextError::AccessDenied)?;
-    let request = Endpoint::new(window.hwnd)?;
-    let pipe = request.create_pipe()?;
-    request.post()?;
-    let result = request.receive(pipe, window.pid, query).await?;
-    // Fail closed if the original process died, or even briefly lost focus
-    // to another Drift window, during the read.
-    if !peer.alive() || current_window()? != Some(window) {
-        return Err(ContextError::WindowNotFound);
+    let check = || {
+        if !peer.alive() || current_window()? != Some(window) {
+            return Err(ContextError::WindowNotFound);
+        }
+        Ok(())
+    };
+    check()?;
+    if window.catalog.generation == 0 {
+        return Err(ContextError::UpgradeRequired);
     }
-    Ok(result)
+    let pipe = endpoint.create_pipe()?;
+    endpoint.post()?;
+    let outcome = endpoint.receive(pipe, pid, &request, check).await?;
+    Ok(Some((window.catalog, outcome)))
 }
 
-pub async fn read_resource(query: Query) -> Result<Outcome, ContextError> {
-    timeout(Duration::from_secs(2), read(query))
+/// None means there is no visible Drift window, including tray-only mode.
+pub async fn exchange(
+    operation: Operation,
+    version: &str,
+) -> Result<Option<(Catalog, Outcome)>, ContextError> {
+    timeout(Duration::from_secs(2), send(operation, version))
         .await
         .unwrap_or(Err(ContextError::TimedOut))
 }
 
 #[cfg(all(test, feature = "host"))]
-#[tokio::test]
-async fn a_reply_is_bound_to_its_pipe_process_and_request() {
-    let result = Outcome::NoContext(NoContextReason::Settings.into());
-    let query = Query::Tab(drift_context::v1::ReadTabContext {
-        tab: Some(drift_context::v1::TabRef {
-            window_id: "0123456789abcdef0123456789abcdef".into(),
-            tab_id: u64::MAX,
-        }),
-    });
-    for (pid, change_nonce, expected) in [
-        (process::id(), false, Ok(result.clone())),
-        (0, false, Err(ContextError::AccessDenied)),
-        (process::id(), true, Err(ContextError::Unavailable)),
-    ] {
-        let mut endpoint = Endpoint::new(1).unwrap();
-        let pipe = endpoint.create_pipe().unwrap();
-        assert!(endpoint.create_pipe().is_err());
-        let mut reply = endpoint.open_reply(false).unwrap();
-        let sent = drift_context::v1::ContextResult {
-            outcome: Some(result.clone()),
-        };
-        let request = query.clone();
-        let worker = tokio::task::spawn_blocking(move || {
-            if pid == 0 {
-                assert!(reply.read_query().is_err());
-            } else {
-                assert_eq!(reply.read_query().unwrap(), request);
-                reply.send(sent).unwrap();
-            }
-        });
-        if change_nonce {
-            endpoint.nonce ^= 1;
-        }
-        assert_eq!(endpoint.receive(pipe, pid, query.clone()).await, expected);
-        worker.await.unwrap();
-    }
-    let mut endpoint = Endpoint::new(1).unwrap();
-    endpoint.pid = 0;
-    let _pipe = endpoint.create_pipe().unwrap();
-    assert_eq!(
-        endpoint.open_reply(false).err().unwrap().kind(),
-        std::io::ErrorKind::PermissionDenied
-    );
-}
+mod tests;

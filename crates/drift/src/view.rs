@@ -3,6 +3,7 @@ mod analysis;
 mod capacity;
 mod caption;
 pub(crate) mod columns;
+pub(crate) mod confirmation;
 mod details;
 mod drag;
 mod item_list;
@@ -464,7 +465,7 @@ impl Explorer {
             )
     }
 
-    fn status(&self, retry_pages: bool, cx: &Context<Self>) -> String {
+    fn status(&self, retry_pages: bool) -> String {
         if self.page.is_some() {
             return self.locale.text(text::TABS_BACK_STATUS).into();
         }
@@ -488,12 +489,6 @@ impl Explorer {
         } else {
             text::item_count(self.locale, view.rows.len())
         };
-        if view.search().is_some()
-            && let Some(summary) = self.search_coverage(cx)
-        {
-            status.push_str("   ·   ");
-            status.push_str(&summary);
-        }
         let count = self.indicated_selection().ordinals.len();
         if count > 0 {
             status.push_str("   ·   ");
@@ -513,9 +508,7 @@ impl Explorer {
             };
             status.push_str(&hint);
         }
-        if matches!(tab.directory_load(), Some(Load::Pending(_)))
-            || view.search().is_some_and(|s| s.pending())
-        {
+        if matches!(tab.directory_load(), Some(Load::Pending(_))) {
             status.push_str("   ·   ");
             status.push_str(self.locale.text(if view.waiting_for_folder {
                 text::FOLDER_WAITING
@@ -867,7 +860,7 @@ impl Render for Explorer {
                     .secondary_text()
                     .text_color(p.dim)
                     .when_some(analysis, |bar, a| bar.children(self.analysis_total(a, p)))
-                    .child(status_text("status-text", self.status(retry_pages, cx)).test_support())
+                    .child(status_text("status-text", self.status(retry_pages)).test_support())
                     .when(retry_pages, |bar| {
                         bar.child(
                             Button::new("retry-pages")

@@ -14,8 +14,7 @@ use drift_core::v1::{
     event::Action,
 };
 use gpui_kit::{
-    AppContext, Context, Entity, Focusable, PromptButton, PromptLevel, ScrollStrategy,
-    SharedString, Subscription, Window,
+    AppContext, Context, Entity, Focusable, ScrollStrategy, SharedString, Subscription, Window,
     component::input::{InputEvent, InputState},
 };
 use std::path::{Path, PathBuf};
@@ -352,22 +351,16 @@ impl Explorer {
             Proposal::Apply(item) => return self.transfer(Transfer::Rename(item), window, cx),
             Proposal::ConfirmExtension(item) => Transfer::Rename(item),
         };
-        let answer = window.prompt(
-            PromptLevel::Warning,
-            self.locale.text(text::RENAME_EXTENSION),
-            Some(self.locale.text(text::RENAME_EXTENSION_WARNING)),
-            &[
-                PromptButton::cancel(self.locale.text(text::FILE_CANCEL)),
-                PromptButton::new(self.locale.text(text::RENAME_CHANGE)),
-            ],
-            cx,
-        );
-        cx.spawn_in(window, async move |this, cx| {
-            if matches!(answer.await, Ok(1)) {
-                let _ = this.update_in(cx, |this, window, cx| this.transfer(request, window, cx));
-            }
-        })
-        .detach();
+        let owner = cx.weak_entity();
+        crate::view::confirmation::Confirmation {
+            title: text::RENAME_EXTENSION,
+            detail: text::RENAME_EXTENSION_WARNING,
+            action: text::RENAME_CHANGE,
+            target: None,
+        }
+        .open(self.locale, window, cx, move |window, cx| {
+            let _ = owner.update(cx, |this, cx| this.transfer(request, window, cx));
+        });
     }
 
     pub(super) fn renamed(

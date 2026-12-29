@@ -264,9 +264,15 @@ fn rename_ignores_multiple_targets_and_respects_escape_and_extension_cancel(
     })
     .unwrap();
     cx.run_until_parked();
-    assert!(cx.has_pending_prompt() && app.transfers.is_empty());
-    let cancel = cx.update(|cx| app.view.read(cx).locale.text(text::FILE_CANCEL));
-    cx.simulate_prompt_answer(cancel);
+    assert!(app.transfers.is_empty());
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        w.find("confirm-action");
+        w.press("escape", cx);
+        w.render_frame(cx);
+        assert!(w.try_find("confirm-action").is_none());
+    })
+    .unwrap();
     cx.run_until_parked();
     assert!(app.transfers.is_empty());
 }

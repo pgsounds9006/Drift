@@ -68,15 +68,22 @@ impl Confirm<'_> {
             Self::Clear => None,
             Self::Remove(loc) | Self::Rebuild(loc) => Some(loc.root.clone()),
         };
-        let (label, hint, command) = match self {
-            Self::Clear => (text::INDEX_CLEAR, text::INDEX_CLEAR_HINT, Command::Clear),
+        let (label, title, hint, command) = match self {
+            Self::Clear => (
+                text::INDEX_CLEAR,
+                text::INDEX_CLEAR_TITLE,
+                text::INDEX_CLEAR_HINT,
+                Command::Clear,
+            ),
             Self::Remove(loc) => (
                 text::INDEX_REMOVE,
+                text::INDEX_REMOVE_TITLE,
                 text::INDEX_REMOVE_HINT,
                 Command::Remove(loc.id),
             ),
             Self::Rebuild(loc) => (
                 text::INDEX_REBUILD,
+                text::INDEX_REBUILD_TITLE,
                 text::INDEX_REBUILD_HINT,
                 Command::Rebuild(loc.id),
             ),
@@ -86,28 +93,16 @@ impl Confirm<'_> {
             .small()
             .label(name)
             .on_click(cx.listener(move |_, _, window, cx| {
-                let detail = target
-                    .as_ref()
-                    .map(|path| format!("{}\n\n{}", path.display(), locale.text(hint)));
-                let reply = window.prompt(
-                    PromptLevel::Warning,
-                    name,
-                    Some(detail.as_deref().unwrap_or_else(|| locale.text(hint))),
-                    &[
-                        PromptButton::cancel(locale.text(text::FILE_CANCEL)),
-                        PromptButton::new(name),
-                    ],
-                    cx,
-                );
                 let command = command.clone();
-                cx.spawn_in(window, async move |this, cx| {
-                    if matches!(reply.await, Ok(1)) {
-                        let _ = this.update(cx, |_, cx| {
-                            Service::send(cx, Command::At(revision, Box::new(command)))
-                        });
-                    }
-                })
-                .detach();
+                crate::view::confirmation::Confirmation {
+                    title,
+                    detail: hint,
+                    action: label,
+                    target: target.clone(),
+                }
+                .open(locale, window, cx, move |_, cx| {
+                    Service::send(cx, Command::At(revision, Box::new(command)));
+                });
             }))
     }
 }
@@ -123,17 +118,6 @@ fn problem(error: Problem) -> Message {
         Problem::Cancelled => text::FOLDER_READ_CANCELLED,
         Problem::Folder(DirectoryError::UnsupportedLocation) => text::INDEX_UNSUPPORTED,
         Problem::Folder(error) => folder_error(error),
-    }
-}
-
-fn reason(reason: IndexOmission) -> Message {
-    match reason {
-        IndexOmission::AccessDenied => text::FOLDER_ACCESS_DENIED,
-        IndexOmission::Excluded => text::INDEX_EXCLUDED,
-        IndexOmission::SizeUnknown => text::INDEX_UNKNOWN_SIZE,
-        IndexOmission::Unavailable => text::INDEX_UNAVAILABLE,
-        IndexOmission::Overflow => text::INDEX_OVERFLOW,
-        _ => text::INDEX_READ_FAILED,
     }
 }
 
@@ -268,13 +252,14 @@ impl Explorer {
             locale,
             crate::listing::size_label(state.disk_bytes, locale).to_string(),
         );
+        let scanning = state.collecting();
         let summary = if paused {
             locale.text(text::INDEX_PAUSED).to_owned()
         } else if empty {
             locale.text(text::INDEX_LOCATIONS).to_owned()
-        } else if state.collecting() && count == 0 {
+        } else if scanning && count == 0 {
             locale.text(text::INDEX_PREPARING).to_owned()
-        } else if state.collecting() {
+        } else if scanning {
             text::index_search_ready(locale, region::number(&count.to_string(), true))
         } else {
             items(locale, count)
@@ -442,11 +427,10 @@ impl Explorer {
         let section = IndexSection::Location(key);
         let expanded = self.settings.index_page.expanded.contains(&section);
         let active = loc.enabled && !state.paused;
-        let progress = state.progress(key);
-        let busy = progress.is_some() || loc.queued;
-        let ready = active && !busy;
+        let scan = scan(state, loc);
+        let ready = active && scan.is_none();
         let wide = layout.width >= px(620.) * p.zoom;
-        let (status, details) = summary(state, loc, locale);
+        let (status, details) = summary(state, loc, scan, locale);
         let policy = refresh_label(loc.refresh, locale);
         let success = loc
             .success()
@@ -480,7 +464,7 @@ impl Explorer {
             } else {
                 p.ink
             })
-            .when(active && progress.is_some(), |line| {
+            .when(active && matches!(scan, Some(Scan::Reading(_))), |line| {
                 line.child(Spinner::new().xsmall().color(p.dim))
             })
             .child(div().min_w_0().child(status));
@@ -679,16 +663,6 @@ impl Explorer {
             ))
             .child(schedule)
             .child(switch_row(
-                locale.text(text::INDEX_RECURSIVE),
-                None,
-                Switch::new("index-recursive")
-                    .checked(loc.recursive)
-                    .on_change(cx.listener(move |_, &recursive, _, cx| {
-                        Service::send(cx, Command::Recursive(key, recursive))
-                    })),
-                p,
-            ))
-            .child(switch_row(
                 locale.text(text::INDEX_RETAIN),
                 None,
                 Switch::new("index-retain")
@@ -701,7 +675,30 @@ impl Explorer {
     }
 }
 
-fn summary(state: &State, loc: &Status, locale: Locale) -> (String, Option<String>) {
+#[derive(Clone, Copy)]
+enum Scan {
+    Queued,
+    Reading(usize),
+}
+
+// Keep watch updates out of the settings progress UI without changing how
+// search and storage operations determine whether a worker is active.
+fn scan(state: &State, loc: &Status) -> Option<Scan> {
+    if loc.refreshing {
+        return None;
+    }
+    state
+        .progress(loc.id)
+        .map(Scan::Reading)
+        .or_else(|| loc.queued.then_some(Scan::Queued))
+}
+
+fn summary(
+    state: &State,
+    loc: &Status,
+    scan: Option<Scan>,
+    locale: Locale,
+) -> (String, Option<String>) {
     let status_only = |key| (locale.text(key).to_owned(), None);
     if !loc.enabled {
         return status_only(text::INDEX_INACTIVE);
@@ -709,13 +706,13 @@ fn summary(state: &State, loc: &Status, locale: Locale) -> (String, Option<Strin
     if state.paused {
         return status_only(text::INDEX_PAUSED);
     }
-    if let Some(count) = state.progress(loc.id) {
+    if let Some(Scan::Reading(count)) = scan {
         return (
             text::analysis_visited(locale, region::number(&count.to_string(), true)),
             None,
         );
     }
-    if loc.queued {
+    if matches!(scan, Some(Scan::Queued)) {
         return status_only(text::INDEX_QUEUED);
     }
     if let Some(error) = loc.problem() {
@@ -724,36 +721,24 @@ fn summary(state: &State, loc: &Status, locale: Locale) -> (String, Option<Strin
     let no_watch = loc.verified() && loc.refresh.watch_changes && !loc.watching;
     let status = if loc.pending() {
         text::INDEX_PENDING
+    } else if !loc.verified() {
+        text::INDEX_MANUAL_IDLE
+    } else if no_watch {
+        text::INDEX_NO_WATCH
     } else if loc
         .omissions()
         .iter()
         .any(|r| *r != IndexOmission::Excluded)
     {
-        text::INDEX_PARTIAL
-    } else if !loc.verified() {
-        text::INDEX_MANUAL_IDLE
-    } else if no_watch {
-        text::INDEX_NO_WATCH
+        return (items(locale, loc.count()), None);
     } else if !loc.watching {
         text::INDEX_SYNCED
     } else {
         text::INDEX_CURRENT
     };
-    let mut parts = Vec::new();
-    if loc.verified() {
-        parts.push(items(locale, loc.count()));
-    }
-    if no_watch && status != text::INDEX_NO_WATCH {
-        parts.push(locale.text(text::INDEX_NO_WATCH).to_owned());
-    }
-    parts.extend(
-        loc.omissions()
-            .iter()
-            .map(|r| locale.text(reason(*r)).to_owned()),
-    );
     (
         locale.text(status).to_owned(),
-        (!parts.is_empty()).then(|| parts.join("  ·  ")),
+        loc.verified().then(|| items(locale, loc.count())),
     )
 }
 

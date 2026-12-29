@@ -29,7 +29,9 @@ impl Source for DetailRows {
         let list = v.active();
         if let Some(search) = list.search() {
             let hit = search.hit(index)?;
-            let probe = Scan::Search(list.displayed.sequence())
+            let probe = hit
+                .icon_scan
+                .clone()
                 .probe(hit.item.directory, hit.file.may_be_placeholder);
             return Some(Item {
                 row: hit.file.clone(),

@@ -1,13 +1,13 @@
 //! Explicit public projection. Internal revisions and future protobuf fields
 //! do not automatically become part of the resource.
-use crate::{APPEARANCE, INTERACTION, SETTINGS, SHORTCUTS, TAB_SETTINGS};
+use super::{ABOUT, APPEARANCE, INTERACTION, SETTINGS, SHORTCUTS, TAB_SETTINGS};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use drift_context::v1::{
+use drift_core::v1::{
     ContextError, ContextItem, ItemKind, NoContextReason, PathValue,
     SelectionUnavailableReason as Reason, context_result::Outcome, context_selection::State,
     context_target::Kind, path_value::Representation,
 };
-use drift_context::v1::{SettingsContext, TabRef};
+use drift_core::v1::{SettingsContext, TabRef};
 use serde_json::{Value, json};
 
 fn path(path: Option<PathValue>) -> Option<Value> {
@@ -117,10 +117,14 @@ fn pointer(window: &str, id: u64) -> Result<Value, ContextError> {
     Ok(json!({"tabId": tab.key(), "uri": tab.uri()}))
 }
 
-// The resource layout has its own version. IPC v1 remains readable by older servers.
+// The resource layout has its own version, independent of the IPC envelope.
 const SCHEMA: u32 = 2;
 
-pub(super) fn project(uri: &str, outcome: Outcome) -> Result<Value, ContextError> {
+pub(super) fn project(
+    uri: &str,
+    outcome: Outcome,
+    bridge_version: &str,
+) -> Result<Value, ContextError> {
     let invalid = ContextError::Unavailable;
     let mut value = match outcome {
         Outcome::Error(reason) => {
@@ -149,7 +153,7 @@ pub(super) fn project(uri: &str, outcome: Outcome) -> Result<Value, ContextError
                         | APPEARANCE
                         | TAB_SETTINGS
                         | SHORTCUTS
-                        | crate::ABOUT
+                        | ABOUT
                         | TabRef::COLLECTION
                 ) {
                     return Err(invalid);
@@ -198,7 +202,7 @@ pub(super) fn project(uri: &str, outcome: Outcome) -> Result<Value, ContextError
             json!({"visits": visits})
         }
         Outcome::About(a) => {
-            json!({"version":a.version, "mcpVersion":env!("CARGO_PKG_VERSION")})
+            json!({"version":a.version, "mcpVersion":bridge_version})
         }
     };
     value["schemaVersion"] = json!(SCHEMA);
@@ -208,34 +212,37 @@ pub(super) fn project(uri: &str, outcome: Outcome) -> Result<Value, ContextError
 
 #[cfg(test)]
 mod tests {
+    use super::super::{CURRENT, ReadTabContext, TABS, query};
     use super::*;
-    use crate::TABS;
-    use drift_context::v1::{ContextResult, CurrentContextReply, read_resource::Query};
+    use drift_core::v1::{
+        ContextResult, ContextSelection, ContextTarget, RecentContext, ResolvedSelection, TabRef,
+        WorkContext, read_resource::Query,
+    };
 
     fn from_wire(uri: &str, query: Query, result: ContextResult) -> Result<Value, ContextError> {
-        let reply = CurrentContextReply {
-            request_id: 1,
-            result: Some(result),
-        };
-        super::project(uri, reply.for_request(1, &query)?)
+        super::project(uri, result.for_query(&query)?, "test")
     }
-    use drift_context::v1::{
-        ContextSelection, ContextTarget, RecentContext, ResolvedSelection, TabRef, WorkContext,
-    };
+
+    #[test]
+    fn offline_reply_uses_the_same_no_window_shape() {
+        let offline: Value = serde_json::from_str(NoContextReason::NO_WINDOW_JSON).unwrap();
+        let result = Outcome::NoContext(NoContextReason::NoWindow.into());
+        assert_eq!(super::project(CURRENT, result, "test").unwrap(), offline);
+    }
 
     #[test]
     fn current_and_tab_list_link_to_the_same_detail_without_disclosing_selection() {
-        use drift_context::v1::{OpenTab, OpenTabsContext};
+        use drift_core::v1::{OpenTab, OpenTabsContext};
         let window = "0123456789abcdef0123456789abcdef".to_string();
         let tab = TabRef {
             window_id: window.clone(),
             tab_id: u64::MAX,
         };
         let link = from_wire(
-            crate::CURRENT,
+            CURRENT,
             Query::Current(Default::default()),
             ContextResult {
-                outcome: Some(Outcome::Current(drift_context::v1::CurrentView {
+                outcome: Some(Outcome::Current(drift_core::v1::CurrentView {
                     tab: Some(tab.clone()),
                     page: None,
                 })),
@@ -262,8 +269,8 @@ mod tests {
         assert_eq!(link["uri"], index["tabs"][0]["uri"]);
         assert!(link.get("selection").is_none() && link.get("target").is_none());
         let uri = link["uri"].as_str().unwrap();
-        let lookup = crate::query(uri).unwrap();
-        assert_eq!(lookup, Query::Tab(crate::ReadTabContext { tab: Some(tab) }));
+        let lookup = query(uri).unwrap();
+        assert_eq!(lookup, Query::Tab(ReadTabContext { tab: Some(tab) }));
         assert_eq!(
             from_wire(
                 uri,
@@ -275,7 +282,7 @@ mod tests {
             Err(ContextError::Unavailable)
         );
         for suffix in ["?query=x", "/other", "#fragment", "0"] {
-            assert!(crate::query(&format!("{uri}{suffix}")).is_none());
+            assert!(query(&format!("{uri}{suffix}")).is_none());
         }
     }
 
@@ -290,24 +297,15 @@ mod tests {
                 ..Default::default()
             })),
         };
-        let value = from_wire(
-            APPEARANCE,
-            crate::query(APPEARANCE).unwrap(),
-            result.clone(),
-        )
-        .unwrap();
+        let value = from_wire(APPEARANCE, query(APPEARANCE).unwrap(), result.clone()).unwrap();
         assert_eq!(value["appearance"]["uiScale"], 125);
         assert!(value.get("tabs").is_none() && value.get("general").is_none());
-        let interaction = from_wire(
-            INTERACTION,
-            crate::query(INTERACTION).unwrap(),
-            result.clone(),
-        )
-        .unwrap();
+        let interaction =
+            from_wire(INTERACTION, query(INTERACTION).unwrap(), result.clone()).unwrap();
         assert_eq!(interaction["interaction"]["showNavigationButtons"], true);
         assert_eq!(interaction["interaction"]["dragExtraWidth"], 0);
         assert!(interaction.get("appearance").is_none() && interaction.get("general").is_none());
-        let all = from_wire(SETTINGS, crate::query(SETTINGS).unwrap(), result).unwrap();
+        let all = from_wire(SETTINGS, query(SETTINGS).unwrap(), result).unwrap();
         assert_eq!(interaction["interaction"], all["interaction"]);
         assert_eq!(value["appearance"], all["appearance"]);
         assert_eq!(all["tabs"]["alwaysShowNumbers"], true);
@@ -325,7 +323,7 @@ mod tests {
             selection: Some(ContextSelection { state: Some(state) }),
             revision: Some(987),
         };
-        let query = Query::Tab(crate::ReadTabContext {
+        let query = Query::Tab(ReadTabContext {
             tab: work.tab.clone(),
         });
         from_wire(

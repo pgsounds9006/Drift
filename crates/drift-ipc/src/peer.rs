@@ -173,16 +173,16 @@ impl Peer {
     }
 
     fn matches_pin(&self, path: &Path, pin: &str) -> bool {
-        // Cache only a live process. Re-read its path and installation pin on
-        // every access. No image file handle or exit-blocking lock is retained.
-        static VERIFIED: Mutex<Option<(Peer, String)>> = Mutex::new(None);
+        // Alternating between two processes must not rehash the entire image
+        // on every focus change. Keep only live process handles and digests,
+        // never image files. The caller checks path, logon and pin every time.
+        const MAX_PROCESSES: usize = 8;
+        static VERIFIED: Mutex<Vec<(Peer, String)>> = Mutex::new(Vec::new());
         let Ok(mut cache) = VERIFIED.lock() else {
             return false;
         };
-        if let Some((peer, hash)) = cache.as_ref()
-            && peer.pid == self.pid
-            && peer.alive()
-        {
+        cache.retain(|(peer, _)| peer.alive());
+        if let Some((_, hash)) = cache.iter().find(|(peer, _)| peer.pid == self.pid) {
             return hash.eq_ignore_ascii_case(pin);
         }
         if pin.len() != 64
@@ -195,7 +195,10 @@ impl Peer {
             return false;
         }
         if let Ok(process) = self.process.try_clone() {
-            *cache = Some((
+            if cache.len() == MAX_PROCESSES {
+                cache.remove(0);
+            }
+            cache.push((
                 Peer {
                     pid: self.pid,
                     process,

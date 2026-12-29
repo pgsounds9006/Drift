@@ -78,7 +78,6 @@ pub(crate) enum Command {
     Pause(bool),
     Enable(Uuid, bool),
     Refresh(Uuid, IndexRefreshPolicy),
-    Recursive(Uuid, bool),
     Retain(Uuid, bool),
     Rules(Option<Uuid>, Box<IndexRules>),
     Hide(Uuid, PathBuf, bool),
@@ -120,8 +119,7 @@ impl Command {
                 };
                 rules.collection.as_ref() != old.and_then(|r| r.collection.as_ref())
             }
-            Self::Recursive(id, _)
-            | Self::Enable(id, false)
+            Self::Enable(id, false)
             | Self::Remove(id)
             | Self::Exclude(id, _)
             | Self::Include(id, _)
@@ -163,16 +161,22 @@ pub(crate) struct Status {
     pub excluded: Vec<PathBuf>,
     pub enabled: bool,
     pub refresh: IndexRefreshPolicy,
-    pub recursive: bool,
     pub retain: bool,
     pub hidden: Vec<PathBuf>,
     pub watching: bool,
     pub next_scan: Option<i64>,
     pub queued: bool,
+    // Applying watch events keeps the published snapshot available. A queued
+    // full verification takes precedence even while a refresh is finishing.
+    pub refreshing: bool,
     observation: Observation,
 }
 
 impl Status {
+    #[cfg(test)]
+    pub fn set_omissions(&mut self, reasons: Vec<IndexOmission>) {
+        self.observation.omissions = reasons;
+    }
     pub fn count(&self) -> usize {
         self.observation.count.unwrap_or_default()
     }
@@ -216,7 +220,9 @@ impl State {
         !self.reading.is_empty()
     }
     pub fn collecting(&self) -> bool {
-        self.busy() || self.locations.iter().any(|loc| loc.queued)
+        self.locations
+            .iter()
+            .any(|loc| !loc.refreshing && (loc.queued || self.progress(loc.id).is_some()))
     }
     pub fn progress(&self, id: Uuid) -> Option<usize> {
         self.reading
@@ -371,18 +377,24 @@ impl Manager {
                 last_success_unix_ms: observation.success,
                 next_scan_unix_ms: next_scan,
             });
+            let queued = self
+                .queue
+                .iter()
+                .find(|(key, _)| *key == id)
+                .map(|(_, work)| *work);
+            let running = self.reading.get(&id).map(|job| job.work);
             state.locations.push(Status {
                 id,
                 root: root(loc),
                 excluded: loc.excluded.iter().filter_map(|p| path(p).ok()).collect(),
                 enabled: loc.enabled,
                 refresh: loc.refresh.unwrap(),
-                recursive: loc.recursive,
                 retain: loc.retain_when_disconnected,
                 hidden: loc.hidden.iter().filter_map(|p| path(p).ok()).collect(),
                 watching: observation.watching,
                 next_scan,
-                queued: self.queue.iter().any(|(key, _)| *key == id),
+                queued: queued.is_some(),
+                refreshing: running.max(queued) == Some(Work::Refresh),
                 observation,
             });
         }
@@ -598,7 +610,6 @@ impl Manager {
             }
             Command::Enable(key, _)
             | Command::Refresh(key, _)
-            | Command::Recursive(key, _)
             | Command::Retain(key, _)
             | Command::Hide(key, _, _)
             | Command::Exclude(key, _)
@@ -609,17 +620,13 @@ impl Manager {
                     .find(|l| id(l) == key)
                     .ok_or(Problem::Invalid)?;
                 let hide = matches!(command, Command::Hide(..));
-                let invalidate = matches!(
-                    command,
-                    Command::Recursive(..) | Command::Exclude(..) | Command::Include(..)
-                );
+                let invalidate = matches!(command, Command::Exclude(..) | Command::Include(..));
                 let restart = matches!(command, Command::Enable(..));
                 let was_watching = matches!(command, Command::Refresh(..))
                     .then(|| loc.refresh.as_ref().unwrap().watch_changes);
                 match command {
                     Command::Enable(_, value) => loc.enabled = value,
                     Command::Refresh(_, refresh) => loc.refresh = Some(refresh),
-                    Command::Recursive(_, value) => loc.recursive = value,
                     Command::Retain(_, value) => loc.retain_when_disconnected = value,
                     Command::Hide(_, folder, true) | Command::Exclude(_, folder) => {
                         if !contains(&root(loc), &folder) || contains(&folder, &root(loc)) {

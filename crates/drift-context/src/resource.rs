@@ -1,11 +1,18 @@
 //! Bind the decoded reply to the read before a caller can project it.
 use crate::v1::{
-    ContextError, CurrentContextReply, ItemKind, NoContextReason, OpenTabsContext, PathValue,
-    ResolvedSelection, SelectionUnavailableReason, TabRef, WorkContext, context_result::Outcome,
-    context_selection::State, context_target::Kind, read_resource::Query,
+    ContextError, ContextResult, CurrentContextReply, ItemKind, NoContextReason, OpenTabsContext,
+    PathValue, ResolvedSelection, SelectionUnavailableReason, TabRef, WorkContext,
+    context_result::Outcome, context_selection::State, context_target::Kind, read_resource::Query,
 };
 use prost::Message;
 use std::collections::HashSet;
+
+impl NoContextReason {
+    // The sole resource response that must be available with no app at all.
+    // A missing window cannot establish that a requested URI exists.
+    pub const NO_WINDOW_JSON: &'static str =
+        r#"{"schemaVersion":2,"status":"no_context","reason":"no_window"}"#;
+}
 
 impl Query {
     pub fn valid(&self) -> bool {
@@ -19,10 +26,20 @@ impl Query {
 impl CurrentContextReply {
     pub fn for_request(self, id: u64, query: &Query) -> Result<Outcome, ContextError> {
         let invalid = ContextError::Unavailable;
-        if id == 0 || self.request_id != id || !query.valid() {
+        if id == 0 || self.request_id != id {
             return Err(invalid);
         }
-        let outcome = self.result.and_then(|r| r.outcome).ok_or(invalid)?;
+        self.result.ok_or(invalid)?.for_query(query)
+    }
+}
+
+impl ContextResult {
+    pub fn for_query(self, query: &Query) -> Result<Outcome, ContextError> {
+        let invalid = ContextError::Unavailable;
+        if !query.valid() {
+            return Err(invalid);
+        }
+        let outcome = self.outcome.ok_or(invalid)?;
         let matches =
             match (query, &outcome) {
                 (_, Outcome::Error(code)) => {

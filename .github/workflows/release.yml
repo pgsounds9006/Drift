@@ -163,6 +163,7 @@ jobs:
               cargo test --locked -p drift-mcp
               cargo test --locked -p drift-ipc --all-features
           }
+          cargo test --locked -p drift-ipc --all-features newest_visible_window_across_processes_and_reopen -- --ignored --test-threads=1
 
       - name: Build Windows x64
         run: |

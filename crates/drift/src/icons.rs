@@ -101,7 +101,12 @@ struct Key {
 #[derive(Clone, Eq, Hash, PartialEq)]
 pub enum Scan {
     Directory(u64),
-    Search(u64),
+    Search {
+        epoch: u64,
+        object: Arc<[u8]>,
+        modified: Option<i64>,
+        size: Option<u64>,
+    },
 }
 
 impl Scan {
@@ -291,6 +296,14 @@ fn file_icons_coalesce_within_a_scan_but_refresh_per_path_and_source() {
     request("first.pdf", Scan::Directory(1));
     request("second.pdf", Scan::Directory(1));
     request("first.pdf", Scan::Directory(2));
-    request("first.pdf", Scan::Search(2));
+    request(
+        "first.pdf",
+        Scan::Search {
+            epoch: 2,
+            object: std::sync::Arc::default(),
+            modified: None,
+            size: None,
+        },
+    );
     assert_eq!(requests.len(), 4);
 }

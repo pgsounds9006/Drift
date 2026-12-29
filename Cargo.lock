@@ -1513,9 +1513,10 @@ checksum = "75b325c5dbd37f80359721ad39aca5a29fb04c89279657cffdda8736d0c0b9d2"
 
 [[package]]
 name = "drift"
-version = "0.19.1"
+version = "0.20.0"
 dependencies = [
  "async-channel",
+ "base64 0.22.1",
  "chrono",
  "clipboard-win",
  "dirs 6.0.0",
@@ -1541,6 +1542,7 @@ dependencies = [
  "roxmltree",
  "rusqlite",
  "rust-i18n",
+ "serde_json",
  "sha2",
  "smol",
  "tempfile",
@@ -1608,14 +1610,13 @@ dependencies = [
 
 [[package]]
 name = "drift-mcp"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
- "base64 0.22.1",
  "drift-context",
  "drift-ipc",
  "embed-resource",
- "prost",
  "rmcp",
+ "serde",
  "serde_json",
  "tokio",
 ]

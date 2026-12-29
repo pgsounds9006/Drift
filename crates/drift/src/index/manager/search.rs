@@ -125,7 +125,16 @@ impl State {
                 .iter()
                 .zip(&other.status.locations)
                 .all(|(a, b)| {
-                    a.registration_id == b.registration_id && a.availability == b.availability
+                    // A coverage report or a new observation time alone cannot
+                    // change the rows of an already published generation.
+                    a.registration_id == b.registration_id
+                        && match (&a.availability, &b.availability) {
+                            (
+                                Some(Availability::Readable(old)),
+                                Some(Availability::Readable(new)),
+                            ) => old.revision == new.revision,
+                            _ => a.availability == b.availability,
+                        }
                 })
             && self
                 .configuration
@@ -253,14 +262,44 @@ impl Catalog {
                     }
                     let reference = times.get_or_insert(request.query_id, chrono::Local::now);
                     let active = || !reply.is_closed() && !rx.is_closed();
-                    let result = self
-                        .check_access(&commands, &reply)
-                        .and_then(|_| self.read(&mut pages, &request, reference, active));
+                    let result = self.check_access(&commands, &reply).and_then(|_| {
+                        let result = self.read(&mut pages, &request, reference, active);
+                        // A writer can advance the tree before the manager publishes
+                        // its revision. Let publication cancel the stale request.
+                        // Access failures above must never wait for publication.
+                        if matches!(result, Err(SearchError::Expired))
+                            && active()
+                            && self.advanced()
+                        {
+                            smol::block_on(smol::future::or(reply.closed(), async {
+                                smol::Timer::after(Duration::from_secs(2)).await;
+                            }));
+                        }
+                        result
+                    });
                     let _ = reply.try_send(result.unwrap_or_else(|e| request.reply(Err(e))));
                 }
             })
             .ok()?;
         Some(tx)
+    }
+
+    pub(super) fn advanced(&self) -> bool {
+        let mut newer = false;
+        for scope in &self.scopes {
+            let Some(index) = scope.index.upgrade() else {
+                return false;
+            };
+            let Ok(index) = index.lock() else {
+                return false;
+            };
+            let revision = index.engine.revision();
+            if revision.scope_id != scope.revision.scope_id {
+                return false;
+            }
+            newer |= revision.generation > scope.revision.generation;
+        }
+        newer
     }
 
     pub(super) fn read(

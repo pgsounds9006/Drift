@@ -101,6 +101,7 @@ pub struct SearchRow {
     pub item: Hit,
     object: Vec<u8>,
     pub file: std::sync::Arc<crate::listing::Row>,
+    pub icon_scan: crate::icons::Scan,
 }
 
 impl SearchRow {
@@ -185,6 +186,9 @@ fn changed_page(selected: &BTreeMap<usize, SelectedHit>, start: usize, rows: &[S
 
 pub struct Search {
     revision: u64,
+    // Observation changes the query ID, but not the user's search.
+    icon_epoch: u64,
+    replacement: Option<Task<()>>,
     pub total: Option<usize>,
     pub(crate) selected: BTreeMap<usize, SelectedHit>,
     pending_selection: Option<usize>,
@@ -199,6 +203,8 @@ impl Default for Search {
     fn default() -> Self {
         Self {
             revision: 0,
+            icon_epoch: 0,
+            replacement: None,
             total: None,
             selected: BTreeMap::new(),
             pending_selection: None,
@@ -237,8 +243,13 @@ impl Listing {
             self.scroll = Default::default();
         }
         let revision = self.context_revision();
+        let icon_epoch = self
+            .search()
+            .filter(|_| observing)
+            .map_or(snapshot.sequence(), |s| s.icon_epoch);
         *self.source.search_mut().unwrap() = Search {
             revision,
+            icon_epoch,
             select_first,
             sort_selection,
             ..Default::default()
@@ -455,6 +466,12 @@ impl Search {
                 .filter(|p| p.is_absolute())
                 .ok_or(SearchError::InvalidResult)?;
             hits.push(SearchRow {
+                icon_scan: crate::icons::Scan::Search {
+                    epoch: self.icon_epoch,
+                    object: hit.object_id.clone().into(),
+                    modified: hit.modified_unix_ms,
+                    size: hit.size_bytes,
+                },
                 object: hit.object_id.clone(),
                 file: std::sync::Arc::new(crate::listing::Row::new(
                     platform::folder_name(&path).to_owned(),
@@ -683,7 +700,7 @@ impl Explorer {
                 PageRead::Replace,
                 cx,
             );
-            search.loading.insert(page, task);
+            search.replacement = Some(task);
             return;
         }
         view.begin_search(snapshot, reason);
@@ -691,16 +708,22 @@ impl Explorer {
             self.retire_listing_inputs();
         }
         if !empty {
-            self.fetch_pages_in(id, 0..1, cx);
+            self.fetch_pages_in(id, 0..1, !observe, cx);
         }
         cx.notify();
     }
 
     pub fn fetch_pages(&mut self, range: Range<usize>, cx: &mut Context<Self>) {
-        self.fetch_pages_in(self.tabs.active_id(), range, cx);
+        self.fetch_pages_in(self.tabs.active_id(), range, false, cx);
     }
 
-    fn fetch_pages_in(&mut self, id: u64, range: Range<usize>, cx: &mut Context<Self>) {
+    fn fetch_pages_in(
+        &mut self,
+        id: u64,
+        range: Range<usize>,
+        debounce: bool,
+        cx: &mut Context<Self>,
+    ) {
         let Some((tab, view)) = self.tabs.pair_mut(id) else {
             return;
         };
@@ -751,7 +774,7 @@ impl Explorer {
                 order: session.order,
                 descending: session.descending,
             };
-            let read = if search.total.is_none() {
+            let read = if debounce {
                 PageRead::First
             } else {
                 PageRead::More
