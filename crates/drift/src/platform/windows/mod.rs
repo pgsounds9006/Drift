@@ -63,7 +63,9 @@ pub use cloud::{checked_artwork, sync_roots};
 #[cfg(test)]
 pub(crate) use context_menu::isolated_menu_provider;
 pub use context_menu::menu_provider;
-pub(crate) use drives::{AnalysisDrive, directory_slots, drive_info, drives, watch_drives};
+pub(crate) use drives::{
+    AnalysisDrive, IndexDrive, directory_slots, drive_info, drives, watch_drives,
+};
 pub(crate) use identity::{entries, index};
 #[cfg(test)]
 pub(crate) use incoming::tests::drop_messages;

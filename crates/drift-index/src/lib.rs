@@ -7,6 +7,7 @@ mod filter;
 mod query;
 mod store;
 mod validate;
+mod verification;
 
 pub use filter::NameFilter;
 pub use query::Search;
@@ -29,6 +30,9 @@ type Id = u64;
 
 #[derive(PartialEq)]
 enum Phase {
+    // A restored generation predates this walk. It does not prove that
+    // the collector has observed even the root of the current tree.
+    AwaitingBatch,
     Scanning,
     Tracking,
     Complete,
@@ -37,6 +41,7 @@ enum Phase {
 
 pub struct Engine {
     store: Store,
+    verification: Option<Box<verification::Verification>>,
     mode: Mode,
     phase: Phase,
     revision: IndexRevision,
@@ -54,8 +59,9 @@ impl Engine {
         store.folders.insert(0, Default::default());
         Ok(Self {
             store,
+            verification: None,
             mode,
-            phase: Phase::Scanning,
+            phase: Phase::AwaitingBatch,
             revision: IndexRevision {
                 scope_id,
                 generation: 0,
@@ -84,6 +90,7 @@ impl Engine {
                     seed.next_entry_id,
                     seed.entries,
                     seed.reports,
+                    false,
                 )?;
                 if engine.snapshot() != snapshot {
                     return Err(invalid);
@@ -102,6 +109,7 @@ impl Engine {
         next_id: Id,
         entries: Vec<IndexedEntry>,
         reports: Vec<IndexFolderReport>,
+        recheck: bool,
     ) -> Result<Self, Rejection> {
         let mut engine = Self::new(revision.scope_id.clone(), Mode::Track)?;
         if revision.generation == 0
@@ -110,16 +118,29 @@ impl Engine {
         {
             return Err(Rejection::InvalidTree);
         }
-        engine.batch(IndexBatch {
+        let mut batch = IndexBatch {
             upserts: entries,
             reports,
             removed_ids: vec![],
-        })?;
-        if engine.next_id > next_id || engine.freshness == Freshness::Recheck {
+        };
+        let required_next = engine.validate(&mut batch)?;
+        let root = batch
+            .reports
+            .iter()
+            .find(|r| r.folder_id == 0)
+            .ok_or(Rejection::InvalidTree)?;
+        let freshness = root.coverage.as_ref().unwrap().freshness();
+        if required_next > next_id || freshness == Freshness::Recheck {
             return Err(Rejection::InvalidTree);
         }
         engine.next_id = next_id;
-        engine.phase = Phase::Tracking;
+        if recheck {
+            engine.verification = Some(Box::new(verification::Verification::new(batch)));
+        } else {
+            engine.freshness = freshness;
+            engine.store.apply(batch);
+            engine.phase = Phase::Tracking;
+        }
         engine.revision = revision;
         engine.observed = observed;
         Ok(engine)
@@ -180,11 +201,15 @@ impl Engine {
         let terminal = match event.update.unwrap() {
             Update::Batch(batch) => {
                 self.batch(batch)?;
+                if self.phase == Phase::AwaitingBatch {
+                    self.phase = Phase::Scanning;
+                }
                 None
             }
-            Update::ScanFinished(_)
-                if self.phase == Phase::Scanning && self.revision.generation != 0 =>
-            {
+            Update::ScanFinished(_) if self.phase == Phase::Scanning => {
+                if let Some(previous) = self.verification.take() {
+                    previous.finish(&mut self.store);
+                }
                 self.phase = if self.mode == Mode::Track {
                     Phase::Tracking
                 } else {
@@ -207,6 +232,7 @@ impl Engine {
             self.phase = Phase::Aborted;
             self.freshness = Freshness::Recheck;
             self.store = Store::default();
+            self.verification = None;
             return Ok(outcome);
         }
         Ok(Outcome::Published(self.snapshot()))
@@ -224,6 +250,9 @@ impl Engine {
             self.freshness = freshness;
         }
         self.store.apply(batch);
+        if let Some(previous) = &mut self.verification {
+            previous.applied(&mut self.store);
+        }
         Ok(())
     }
 
@@ -245,14 +274,14 @@ impl Engine {
             coverage.omissions.insert(0, IndexOmission::Scanning.into());
         }
         IndexSnapshot {
-            revision: (self.revision.generation != 0).then(|| self.revision.clone()),
+            revision: (self.phase != Phase::AwaitingBatch).then(|| self.revision.clone()),
             observed_unix_ms: self.observed,
             coverage: Some(coverage),
         }
     }
 
     fn readable(&self, revision: &IndexRevision) -> bool {
-        self.revision.generation != 0
+        self.phase != Phase::AwaitingBatch
             && self.freshness != Freshness::Recheck
             && revision == &self.revision
     }
@@ -308,7 +337,7 @@ impl Engine {
     }
 
     pub fn scanning(&self) -> bool {
-        self.phase == Phase::Scanning
+        matches!(self.phase, Phase::AwaitingBatch | Phase::Scanning)
     }
 
     pub fn freshness(&self) -> Freshness {
@@ -336,13 +365,8 @@ impl Engine {
             .map(|id| &self.store.entries[&id])
     }
 
-    pub fn aliases(&self, key: &[u8]) -> impl Iterator<Item = &IndexedEntry> {
-        self.store
-            .links
-            .get(key)
-            .into_iter()
-            .flatten()
-            .map(|id| &self.store.entries[id])
+    pub fn aliases<'a>(&'a self, key: &'a [u8]) -> impl Iterator<Item = &'a IndexedEntry> {
+        self.store.aliases(key)
     }
 
     pub fn child_folder(&self, parent: Id, name: &PathValue) -> Option<Id> {

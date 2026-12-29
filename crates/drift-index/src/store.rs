@@ -5,9 +5,11 @@ use drift_core::v1::{
     FolderSize, FolderTotals, IndexBatch, IndexCoverage, IndexOmission, IndexedEntry, ItemKind,
     PathValue, index_coverage::Freshness,
 };
+use hashbrown::HashTable;
 use std::{
     cell::OnceCell,
     collections::{BTreeMap, HashMap, HashSet},
+    hash::{BuildHasher, RandomState},
 };
 
 #[derive(Default)]
@@ -16,8 +18,10 @@ pub(super) struct Store {
     pub dirty: Option<HashSet<Id>>,
     pub entries: HashMap<Id, IndexedEntry>,
     pub folders: HashMap<Id, Folder>,
-    // A directory entry is distinct from the object whose metadata it names.
-    pub(super) links: HashMap<Vec<u8>, Vec<Id>>,
+    // Most files have exactly one name. Store only the entry ID in the
+    // reverse index, and compare the original identity even on a hash hit.
+    links: HashTable<Id>,
+    objects: RandomState,
 }
 
 #[derive(Default)]
@@ -174,6 +178,13 @@ impl Store {
         }
     }
 
+    pub fn aliases<'a>(&'a self, key: &'a [u8]) -> impl Iterator<Item = &'a IndexedEntry> {
+        self.links
+            .iter_hash(self.objects.hash_one(key))
+            .map(|id| &self.entries[id])
+            .filter(move |row| row.object_id == key)
+    }
+
     fn forget(&mut self, id: Id) {
         let mut removed = vec![id];
         while let Some(id) = removed.pop() {
@@ -183,12 +194,10 @@ impl Store {
             let entry = self.entries.remove(&id).unwrap();
             if let Some(folder) = self.folders.remove(&id) {
                 removed.extend(folder.members());
-            } else if linked(&entry)
-                && let Some(links) = self.links.get_mut(&entry.object_id)
-            {
-                links.retain(|&other| other != id);
-                if links.is_empty() {
-                    self.links.remove(&entry.object_id);
+            } else if linked(&entry) {
+                let hash = self.objects.hash_one(&entry.object_id);
+                if let Ok(slot) = self.links.find_entry(hash, |other| *other == id) {
+                    slot.remove();
                 }
             }
         }
@@ -260,14 +269,16 @@ impl Store {
             if !linked(row) {
                 continue;
             }
-            let Some(ids) = self.links.get(&row.object_id) else {
-                continue;
-            };
-            if !propagated.insert(&row.object_id) {
+            let hash = self.objects.hash_one(&row.object_id);
+            let mut ids = self.links.iter_hash(hash).peekable();
+            if ids.peek().is_none() || !propagated.insert(&row.object_id) {
                 continue;
             }
             for other in ids {
                 let alias = self.entries.get_mut(other).unwrap();
+                if alias.object_id != row.object_id {
+                    continue;
+                }
                 if (alias.logical_bytes, alias.modified_unix_ms)
                     != (row.logical_bytes, row.modified_unix_ms)
                 {
@@ -298,9 +309,9 @@ impl Store {
             } else {
                 if linked(&row) {
                     self.links
-                        .entry(row.object_id.clone())
-                        .or_default()
-                        .push(id);
+                        .insert_unique(self.objects.hash_one(&row.object_id), id, |other| {
+                            self.objects.hash_one(&self.entries[other].object_id)
+                        });
                 }
                 self.folders
                     .get_mut(&row.parent_id)

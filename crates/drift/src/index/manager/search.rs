@@ -202,11 +202,11 @@ impl Catalog {
                     let _ = tx.try_send(checked);
                 },
             );
-            checks.push((access.key, &scope.revision, rx));
+            checks.push((access.key, scope, rx));
         }
         let limit = Instant::now() + Duration::from_secs(2);
         let mut lost = false;
-        for (key, revision, wait) in checks {
+        for (key, scope, wait) in checks {
             let result = smol::block_on(smol::future::or(
                 async { wait.recv().await.map_err(|_| SearchError::Unavailable) },
                 smol::future::or(
@@ -222,7 +222,12 @@ impl Catalog {
             ))?;
             if let Err(reason) = result {
                 lost = true;
-                let _ = commands.try_send(Command::Revoke(key, revision.clone(), reason));
+                let _ = commands.try_send(Command::Revoke(
+                    key,
+                    scope.index.clone(),
+                    scope.revision.clone(),
+                    reason,
+                ));
             }
         }
         if lost {

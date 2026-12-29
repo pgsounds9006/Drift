@@ -932,6 +932,21 @@ fn ctrl_p_searches_the_registered_tree_and_retracts_hidden_results(cx: &mut Test
     .unwrap();
     publish(cx);
     answer(cx);
+    cx.update_window(app.window.into(), |_, w, cx| {
+        let locale = app.view.read(cx).locale;
+        let mut state = cx.global::<Service>().state().clone();
+        for (queued, message) in [
+            (true, text::SEARCH_NO_RESULTS_YET),
+            (false, text::SEARCH_NO_RESULTS),
+        ] {
+            state.locations[0].queued = queued;
+            cx.global_mut::<Service>().publish(state.clone());
+            w.refresh();
+            w.render_frame(cx);
+            assert_eq!(w.find("search-message").label(), Some(locale.text(message)));
+        }
+    })
+    .unwrap();
     cx.update(|cx| {
         assert!(
             app.view

@@ -44,10 +44,9 @@ impl Explorer {
         let mut searched = 0;
         let mut partial = false;
         let mut pending = false;
-        let mut scanning = state.busy();
+        let mut scanning = state.collecting();
         for loc in state.locations.iter().filter(|l| l.enabled) {
             enabled += 1;
-            scanning |= loc.queued;
             if loc.verified() {
                 searched += 1;
                 pending |= loc.pending();
@@ -174,13 +173,11 @@ impl Explorer {
             } else if state.locations.is_empty() {
                 Some(text::SEARCH_ADD_LOCATIONS)
             } else if !state.locations.iter().any(|loc| loc.verified()) {
-                Some(
-                    if state.busy() || state.locations.iter().any(|l| l.queued) {
-                        text::SEARCH_INDEXING
-                    } else {
-                        text::SEARCH_UNAVAILABLE
-                    },
-                )
+                Some(if state.collecting() {
+                    text::SEARCH_INDEXING
+                } else {
+                    text::SEARCH_UNAVAILABLE
+                })
             } else {
                 None
             }
@@ -195,12 +192,16 @@ impl Explorer {
             Some(_) => self.locale.text(text::SEARCH_INVALID),
             None if session.query.is_empty() => self.locale.text(text::SEARCH_PROMPT),
             None if search.total.is_none() => self.locale.text(text::SEARCH_IN_PROGRESS),
+            None if search.total == Some(0) && state.as_ref().is_some_and(|s| s.collecting()) => {
+                self.locale.text(text::SEARCH_NO_RESULTS_YET)
+            }
             None if search.total == Some(0) => self.locale.text(text::SEARCH_NO_RESULTS),
             None => unreachable!("populated searches render in the shared list"),
         };
         body.mr(PANE_INSET).child(
             div()
                 .id("search-message")
+                .aria_label(message)
                 .size_full()
                 .flex()
                 .flex_col()

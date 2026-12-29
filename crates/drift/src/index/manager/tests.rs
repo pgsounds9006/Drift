@@ -10,12 +10,23 @@ impl Manager {
         progress: Arc<Progress>,
         publish: &dyn Fn(State) -> bool,
     ) {
-        self.collect(key, work, progress, |manager, scan| {
+        let loc = self
+            .catalog
+            .profile
+            .registrations
+            .iter()
+            .find(|l| id(l) == key)
+            .unwrap();
+        let drive = platform::IndexDrive::letter(&root(loc))
+            .map(platform::IndexDrive::probe)
+            .unwrap_or_default();
+        let result = self.begin(key, work, drive, progress).and_then(|scan| {
             scan.run(|item| {
-                manager.observations.insert(key, item);
-                publish(manager.state())
+                self.observations.insert(key, item);
+                publish(self.state())
             })
         });
+        self.complete(key, result);
     }
 }
 
@@ -249,7 +260,7 @@ fn failed_checkpoint_keeps_previous_generation_and_retry_persists_only_the_chang
         idx.save(&mut saved, &loc.root_identity, Some(1)),
         Err(Error::Storage)
     );
-    branch.restore(&saved, &loc.root_identity).unwrap();
+    branch.restore(&saved, &loc.root_identity, false).unwrap();
     assert_eq!(branch.engine.revision(), &before);
     assert_eq!(branch.engine.entries().len(), 3);
     assert_eq!(
@@ -266,7 +277,7 @@ fn failed_checkpoint_keeps_previous_generation_and_retry_persists_only_the_chang
     idx.save(&mut saved, &loc.root_identity, Some(2)).unwrap();
     let mut restored = LocalIndex::open(idx.request.clone()).unwrap();
     assert_eq!(
-        restored.restore(&saved, &loc.root_identity).unwrap(),
+        restored.restore(&saved, &loc.root_identity, false).unwrap(),
         Some(2)
     );
     assert_eq!(restored.engine.revision(), idx.engine.revision());
@@ -817,11 +828,44 @@ fn measure_registered_search() {
     drop(m);
     let started = Instant::now();
     let mut m = Manager::open(cache).unwrap();
-    finish(&mut m);
+    let (key, work) = m.queue.pop_front().unwrap();
+    request.query = ".rs".into();
+    first.set(None);
+    m.process(key, work, Arc::default(), &|partial| {
+        if first.get().is_none() {
+            let page = partial
+                .published()
+                .read(
+                    &mut drift_index::Search::default(),
+                    &request,
+                    &chrono::Local::now(),
+                    || true,
+                )
+                .unwrap();
+            first.set(Some((
+                started.elapsed(),
+                request.check_page(&page).unwrap().total,
+            )));
+        }
+        true
+    });
     assert_eq!(state.locations[0].count(), m.state().locations[0].count());
+    assert_eq!(
+        m.live[&key]
+            .lock()
+            .unwrap()
+            .engine
+            .size(0)
+            .unwrap()
+            .confirmed_totals()
+            .unwrap()
+            .logical_bytes,
+        expected[&root]
+    );
     println!(
-        "reopen_and_verify={:?} direct_folders={} direct_bytes={}",
+        "reopen_and_verify={:?} first={:?} direct_folders={} direct_bytes={}",
         started.elapsed(),
+        first.get(),
         expected.len(),
         expected[&root]
     );

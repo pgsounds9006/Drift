@@ -822,6 +822,20 @@ fn index_page_routes_folder_selection_and_confirms_only_index_deletion(cx: &mut 
             app.view.read(cx).address.read(cx).value().as_ref(),
             "drift://settings/index"
         );
+        let locale = app.view.read(cx).locale;
+        let mut state = cx.global::<Service>().state().clone();
+        for queued in [true, false] {
+            state.locations[0].queued = queued;
+            cx.global_mut::<Service>().publish(state.clone());
+            w.refresh();
+            w.render_frame(cx);
+            let expected = if queued {
+                text::index_search_ready(locale, "42".to_owned())
+            } else {
+                text::index_verified(locale, "42".to_owned())
+            };
+            assert_eq!(w.find("index-summary").label(), Some(expected.as_str()));
+        }
         assert!(commands.try_recv().is_err());
         w.click("index-common-search", cx);
         w.render_frame(cx);

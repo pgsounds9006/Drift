@@ -1,15 +1,16 @@
+mod registered;
+
 use super::{Id, LocalIndex, Progress, Reader, name};
 use crate::{filesystem, platform};
 use drift_core::v1::{
-    DirectoryError, IndexBatch, IndexOmission, index_coverage::Freshness, index_event::Update,
+    DirectoryError, IndexBatch, IndexFolderReport, IndexOmission, IndexedEntry,
+    index_coverage::Freshness, index_event::Update,
 };
-use drift_index::{Engine, NameFilter, linked, traversable};
+use drift_index::{NameFilter, linked, traversable};
 use std::{
     collections::{HashMap, HashSet},
     io,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
-    time::{Duration, Instant},
 };
 
 pub(super) fn omission(error: &io::Error) -> IndexOmission {
@@ -210,137 +211,80 @@ impl LocalIndex {
         batch: &mut IndexBatch,
         verify_tree: bool,
     ) -> Result<Option<i64>, DirectoryError> {
-        DirectoryRead {
+        let mut previous: HashMap<_, _> = self
+            .engine
+            .members(id)
+            .map(|child| (child.name.as_ref().unwrap(), child))
+            .collect();
+        let listing = DirectoryRead {
             reader: &mut self.reader,
-            previous: Some(&self.engine),
-            next_id: self.engine.next_entry_id(),
             filters: &self.filters,
             excluded: &self.excluded,
             progress: self.progress.as_deref(),
         }
-        .observe(path, id, expected, batch, verify_tree)
-    }
-
-    // Publish only a fresh tree incrementally. A restored tree can still
-    // contain inaccessible descendants, so it stays private until verified.
-    pub(super) fn scan_registered(
-        mut self,
-        batch_limit: usize,
-        mut observed: impl FnMut(&Arc<Mutex<Self>>) -> Result<(), DirectoryError>,
-    ) -> Result<Arc<Mutex<Self>>, DirectoryError> {
-        if !self.engine.scanning() || !self.recursive {
-            self.scan()?;
-            return Ok(Arc::new(Mutex::new(self)));
-        }
-        let mut reader = std::mem::take(&mut self.reader);
-        let (excluded, filters, progress) = (
-            self.excluded.clone(),
-            self.filters.clone(),
-            self.progress.clone(),
-        );
-        let mut read = DirectoryRead {
-            reader: &mut reader,
-            previous: None,
-            next_id: self.engine.next_entry_id(),
-            filters: &filters,
-            excluded: &excluded,
-            progress: progress.as_deref(),
-        };
-        let mut pending = vec![(0, self.root.clone(), None::<Vec<u8>>)];
-        let index = Arc::new(Mutex::new(self));
-        // Enumerate without holding the published tree's lock. The pending
-        // stack retains only folders, never copies of the tree's file rows.
-        while !pending.is_empty() {
-            let mut batch = IndexBatch::default();
-            let mut stamps = Vec::new();
-            let start = Instant::now();
-            while let Some((id, path, object)) = pending.pop() {
-                let first = batch.upserts.len();
-                if let Some(stamp) = read.observe(&path, id, object.as_deref(), &mut batch, true)?
-                    && id != 0
-                {
-                    if let Some(offset) = id.checked_sub(read.next_id) {
-                        batch.upserts[offset as usize].modified_unix_ms = Some(stamp);
-                    } else {
-                        stamps.push((id, stamp));
-                    }
-                }
-                for child in &batch.upserts[first..] {
-                    if traversable(child) {
-                        pending.push((
-                            child.id,
-                            path.join(name(child)),
-                            Some(child.object_id.clone()),
-                        ));
-                    }
-                }
-                if batch.upserts.len() + batch.reports.len() >= batch_limit
-                    || start.elapsed() >= Duration::from_millis(750)
-                {
-                    break;
-                }
+        .list(path, id, expected)?;
+        for mut row in listing.entries {
+            let component = row.name.as_ref().unwrap();
+            let same = previous.get(component).copied().filter(|old| {
+                !row.object_id.is_empty()
+                    && old.object_id == row.object_id
+                    && old.kind == row.kind
+                    && old.link == row.link
+                    && old.may_be_placeholder == row.may_be_placeholder
+            });
+            if same.is_some() {
+                previous.remove(component);
             }
-            if let Some(progress) = &progress {
-                progress.check()?;
-            }
-            {
-                let mut current = index.lock().unwrap();
-                for (id, stamp) in stamps {
-                    if let Some(row) = current.engine.entry(id)
-                        && row.modified_unix_ms != Some(stamp)
-                    {
-                        let mut row = row.clone();
-                        row.modified_unix_ms = Some(stamp);
-                        batch.upserts.push(row);
-                    }
-                }
-                current.confirm_aliases(&mut batch)?;
-                current.publish(Update::Batch(batch))?;
-                read.next_id = current.engine.next_entry_id();
-            }
-            if !pending.is_empty() {
-                observed(&index)?;
+            row.id = match same {
+                Some(old) => old.id,
+                None => self
+                    .engine
+                    .next_entry_id()
+                    .checked_add(batch.upserts.len() as u64)
+                    .ok_or(DirectoryError::Io)?,
+            };
+            if (verify_tree && traversable(&row)) || same != Some(&row) {
+                batch.upserts.push(row);
             }
         }
-        {
-            let mut current = index.lock().unwrap();
-            current.reader = reader;
-            current.finish_scan()?;
-        }
-        Ok(index)
+        batch
+            .removed_ids
+            .extend(previous.into_values().map(|row| row.id));
+        batch.reports.push(listing.report);
+        Ok(listing.modified)
     }
 }
 
-// Both initial collection and reconciliation enforce the same exclusions,
-// identity checks, interrupted reads and per-directory coverage reports.
+// A reader owns only its directory buffer. The collector assigns entry IDs
+// and updates the tree, regardless of how many readers list its children.
 struct DirectoryRead<'a> {
     reader: &'a mut Reader,
-    previous: Option<&'a Engine>,
-    next_id: Id,
     filters: &'a [NameFilter],
     excluded: &'a HashSet<Vec<u8>>,
     progress: Option<&'a Progress>,
 }
 
+struct Listing {
+    entries: Vec<IndexedEntry>,
+    report: IndexFolderReport,
+    modified: Option<i64>,
+}
+
 impl DirectoryRead<'_> {
-    fn observe(
+    fn list(
         &mut self,
         path: &Path,
         id: Id,
         expected: Option<&[u8]>,
-        batch: &mut IndexBatch,
-        verify_tree: bool,
-    ) -> Result<Option<i64>, DirectoryError> {
+    ) -> Result<Listing, DirectoryError> {
         if let Some(progress) = &self.progress {
             progress.check()?;
         }
-        let mut previous: HashMap<_, _> = self
-            .previous
-            .into_iter()
-            .flat_map(|engine| engine.members(id))
-            .map(|child| (name(child), child))
-            .collect();
-        let mut observed = 0;
+        let check_paths = !self.excluded.is_empty() && {
+            let parent = platform::path_key(path);
+            self.excluded.iter().any(|key| key.starts_with(&parent))
+        };
+        let mut rows = Vec::new();
         let mut omissions = Vec::new();
         let mut modified = None;
         let read = (|| -> io::Result<()> {
@@ -353,11 +297,10 @@ impl DirectoryRead<'_> {
                     return Err(io::ErrorKind::Interrupted.into());
                 }
                 let mut row = row?;
-                let component = name(&row);
-                let excluded = !self.excluded.is_empty()
+                let excluded = check_paths
                     && self
                         .excluded
-                        .contains(&platform::path_key(&path.join(&component)));
+                        .contains(&platform::path_key(&path.join(name(&row))));
                 let allowed = self.filters.iter().try_fold(!excluded, |keep, rule| {
                     if keep { rule.allows(&row) } else { Ok(false) }
                 });
@@ -374,28 +317,8 @@ impl DirectoryRead<'_> {
                     }
                     continue;
                 }
-                observed += 1;
-                let same = previous.get(&*component).copied().filter(|old| {
-                    !row.object_id.is_empty()
-                        && old.object_id == row.object_id
-                        && old.kind == row.kind
-                        && old.link == row.link
-                        && old.may_be_placeholder == row.may_be_placeholder
-                });
-                if same.is_some() {
-                    previous.remove(&*component);
-                }
-                row.id = match same {
-                    Some(old) => old.id,
-                    None => self
-                        .next_id
-                        .checked_add(batch.upserts.len() as u64)
-                        .ok_or(io::ErrorKind::InvalidData)?,
-                };
                 row.parent_id = id;
-                if (verify_tree && traversable(&row)) || same != Some(&row) {
-                    batch.upserts.push(row);
-                }
+                rows.push(row);
             }
             Ok(())
         })();
@@ -403,7 +326,7 @@ impl DirectoryRead<'_> {
             progress.check()?;
             progress
                 .seen
-                .fetch_add(observed, std::sync::atomic::Ordering::Relaxed);
+                .fetch_add(rows.len(), std::sync::atomic::Ordering::Relaxed);
         }
         if let Err(error) = read {
             if id == 0 {
@@ -411,10 +334,10 @@ impl DirectoryRead<'_> {
             }
             omissions.push(omission(&error).into());
         }
-        batch
-            .removed_ids
-            .extend(previous.into_values().map(|row| row.id));
-        batch.reports.push(LocalIndex::report(id, omissions));
-        Ok(modified)
+        Ok(Listing {
+            entries: rows,
+            report: LocalIndex::report(id, omissions),
+            modified,
+        })
     }
 }

@@ -1,4 +1,4 @@
-//! Pure replay tests. No temp directory, native path conversion or clock.
+//! Pure replay tests. Only the opt-in checkpoint benchmark touches disk.
 use drift_core::v1::{
     collect_index::Mode,
     index_apply_result::{Outcome, Rejection},
@@ -524,17 +524,121 @@ fn jumping_between_unsorted_pages_preserves_long_ties_and_source_order() {
 }
 
 #[test]
+fn object_lookup_preserves_each_name_across_growth_deletion_and_reinsertion() {
+    let mut engine = Engine::new(vec![1], Mode::Track).unwrap();
+    let file = |id: u64, size: u64| {
+        let mut item = row(id, 0, &format!("name-{id}"), Some(size));
+        item.object_id = (id % 1024).to_le_bytes().to_vec();
+        item
+    };
+    let names = |index: &Engine, object: u64| {
+        let mut ids = index
+            .aliases(&object.to_le_bytes())
+            .map(|r| r.id)
+            .collect::<Vec<_>>();
+        ids.sort_unstable();
+        ids
+    };
+    let batch = IndexBatch {
+        upserts: (1..=4096).map(|id| file(id, 3)).collect(),
+        reports: vec![report(0, Freshness::Current)],
+        ..Default::default()
+    };
+    submit(&mut engine, event(1, 1, Update::Batch(batch)));
+    submit(&mut engine, event(1, 2, Update::ScanFinished(Empty {})));
+    assert_eq!(names(&engine, 1), [1, 1025, 2049, 3073]);
+    submit(
+        &mut engine,
+        event(1, 3, changes(vec![file(2049, 8)], vec![1, 1025])),
+    );
+    assert_eq!(names(&engine, 1), [2049, 3073]);
+    assert_eq!(bytes(&engine, 0), 4092 * 3 + 2 * 8);
+    submit(
+        &mut engine,
+        event(1, 4, changes(vec![file(4097, 5)], vec![])),
+    );
+    assert_eq!(names(&engine, 1), [2049, 3073, 4097]);
+    assert_eq!(bytes(&engine, 0), 4092 * 3 + 3 * 5);
+    for id in 2..=1023 {
+        assert_eq!(names(&engine, id), [id, id + 1024, id + 2048, id + 3072]);
+    }
+}
+
+fn checkpoint_request() -> CollectIndex {
+    CollectIndex {
+        scope_id: vec![1],
+        mode: Mode::Track.into(),
+        root: Some(text("scope")),
+        excluded: vec![],
+    }
+}
+
+#[test]
+fn saved_generations_cannot_complete_a_new_walk_or_reserve_unmatched_ids() {
+    use drift_index::checkpoint::Checkpoint;
+    use std::path::Path;
+    let mut db = Checkpoint::open(Path::new(":memory:")).unwrap();
+    let mut index = initial(1, Mode::Track);
+    let request = checkpoint_request();
+    db.save(&mut index, &request, b"root", Some(4), None)
+        .unwrap();
+    let (mut scan, _) = db
+        .recheck(&request, b"root", None, |_| true)
+        .unwrap()
+        .unwrap();
+    assert!(scan.scanning());
+    assert!(scan.snapshot().revision.is_none());
+    assert_eq!(scan.entries().len(), 0);
+    assert_eq!(
+        scan.apply(event(1, 3, Update::ScanFinished(Empty {})))
+            .outcome,
+        Some(Outcome::Rejected(Rejection::InvalidEvent.into()))
+    );
+    let mut directory = row(1, 0, "A", None);
+    let addition = |entry| event(1, 3, changes(vec![entry], vec![]));
+    assert_eq!(
+        scan.apply(addition(directory.clone())).outcome,
+        Some(Outcome::Rejected(Rejection::InvalidTree.into()))
+    );
+    directory.id = 0;
+    scan.match_saved_entries(0, std::slice::from_mut(&mut directory));
+    assert_eq!(directory.id, 1);
+    directory.name = Some(text("changed"));
+    assert_eq!(
+        scan.apply(addition(directory)).outcome,
+        Some(Outcome::Rejected(Rejection::InvalidTree.into()))
+    );
+    assert!(scan.seed().is_none());
+    assert!(db.save(&mut scan, &request, b"root", None, None).is_err());
+    let (saved, _) = db.restore(&request, b"root", None).unwrap().unwrap();
+    assert_eq!(saved.seed(), index.seed());
+}
+
+#[test]
+fn sparse_ids_survive_full_and_incremental_checkpoint_writes() {
+    use drift_index::checkpoint::Checkpoint;
+    use std::path::Path;
+    let request = checkpoint_request();
+    let mut db = Checkpoint::open(Path::new(":memory:")).unwrap();
+    let mut index = initial(1, Mode::Track);
+    for (n, id, old) in [(3, 1_000_001, 3), (4, 2_000_001, 1_000_001)] {
+        let change = changes(vec![row(id, 1, "replacement", Some(100))], vec![old]);
+        submit(&mut index, event(1, n, change));
+        db.save(&mut index, &request, b"root", None, None).unwrap();
+        let (saved, _) = db.restore(&request, b"root", None).unwrap().unwrap();
+        assert_eq!(saved.seed(), index.seed());
+        assert_eq!(saved.next_entry_id(), id + 1);
+        assert!(saved.entry(old).is_none());
+    }
+}
+
+#[test]
 fn sqlite_checkpoint_preserves_pending_state_even_when_no_entry_changed() {
     use drift_index::checkpoint::Checkpoint;
     use std::path::Path;
     let mut db = Checkpoint::open(Path::new(":memory:")).unwrap();
     let mut index = initial(1, Mode::Track);
-    let request = CollectIndex {
-        scope_id: vec![1],
-        mode: Mode::Track.into(),
-        root: Some(text("scope")),
-        excluded: vec![],
-    };
+    let request = checkpoint_request();
     db.save(&mut index, &request, b"root", Some(4), None)
         .unwrap();
     for (n, state) in [(3, Freshness::Pending), (4, Freshness::Current)] {
@@ -908,12 +1012,8 @@ fn folder_conditions_and_duplicates_consider_only_visible_rows() {
 
 /// Broad matches exercise the time to the first screen and a later page
 /// separately. This fixture has no dependency on a machine's drives.
-#[test]
-#[ignore = "release-mode latency measurement with one million entries"]
-fn measure_large_queries() {
-    use std::time::Instant;
+fn million_entries() -> Engine {
     let mut engine = Engine::new(vec![1], Mode::Track).unwrap();
-    let begin = Instant::now();
     let mut id = 0;
     for batch in 1..=40 {
         let mut data = IndexBatch::default();
@@ -939,6 +1039,46 @@ fn measure_large_queries() {
         submit(&mut engine, event(1, batch, Update::Batch(data)));
     }
     submit(&mut engine, event(1, 41, Update::ScanFinished(Empty {})));
+    engine
+}
+
+#[test]
+#[ignore = "release-mode SQLite write and reload cost with one million entries"]
+fn measure_large_checkpoint() {
+    use drift_index::checkpoint::Checkpoint;
+    use std::time::Instant;
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("index.sqlite");
+    let mut db = Checkpoint::open(&path).unwrap();
+    let request = checkpoint_request();
+    let mut engine = million_entries();
+    let started = Instant::now();
+    db.save(&mut engine, &request, b"root", Some(1), None)
+        .unwrap();
+    let write = started.elapsed();
+    let end = engine.next_entry_id();
+    drop((engine, db));
+    let bytes = path.metadata().unwrap().len();
+    let started = Instant::now();
+    let db = Checkpoint::open(&path).unwrap();
+    let (index, _) = db
+        .recheck(&request, b"root", None, PathValue::valid)
+        .unwrap()
+        .unwrap();
+    assert_eq!(index.next_entry_id(), end);
+    assert_eq!(index.entries().len(), 0);
+    eprintln!(
+        "write={write:?} bytes={bytes} read_and_validate={:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+#[ignore = "release-mode latency measurement with one million entries"]
+fn measure_large_queries() {
+    use std::time::Instant;
+    let begin = Instant::now();
+    let engine = million_entries();
     let packed = Instant::now();
     engine.prepare_search(|| true);
     eprintln!(

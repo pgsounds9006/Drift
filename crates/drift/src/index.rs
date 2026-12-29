@@ -173,26 +173,31 @@ impl LocalIndex {
         &mut self,
         db: &checkpoint::Checkpoint,
         identity: &[u8],
+        recheck: bool,
     ) -> Result<Option<i64>, checkpoint::Error> {
-        let Some((engine, last)) = db.restore(
-            &self.request,
-            identity,
-            self.progress.as_ref().map(|p| &p.cancelled),
-        )?
-        else {
+        fn valid(value: &PathValue) -> bool {
+            let Some(component) = platform::decode(value) else {
+                return false;
+            };
+            matches!(Path::new(&component).components().next(), Some(Component::Normal(part)) if part == component)
+                && platform::encode(&component) == *value
+        }
+        let cancel = self.progress.as_ref().map(|p| &p.cancelled);
+        let saved = if recheck {
+            db.recheck(&self.request, identity, cancel, valid)?
+        } else {
+            db.restore(&self.request, identity, cancel)?
+        };
+        let Some((engine, last)) = saved else {
             return Ok(None);
         };
-        if engine.revision().scope_id.len() != 16 {
+        if engine.revision().scope_id.len() != 16
+            || (!recheck
+                && engine
+                    .entries()
+                    .any(|row| !row.name.as_ref().is_some_and(valid)))
+        {
             return Err(checkpoint::Error::Corrupt);
-        }
-        for row in engine.entries() {
-            let value = row.name.as_ref().ok_or(checkpoint::Error::Corrupt)?;
-            let component = platform::decode(value).ok_or(checkpoint::Error::Corrupt)?;
-            if !matches!(Path::new(&component).components().next(),Some(Component::Normal(part)) if part == component)
-                || platform::encode(&component) != *value
-            {
-                return Err(checkpoint::Error::Corrupt);
-            }
         }
         self.request.scope_id = engine.revision().scope_id.clone();
         self.engine = engine;

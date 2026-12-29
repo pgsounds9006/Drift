@@ -296,6 +296,7 @@ search-invalid = The search results changed or are invalid.
 search-prompt = Enter a file or folder name, for example project ext:pdf.
 search-in-progress = Searching…
 search-no-results = No results found.
+search-no-results-yet = No matches yet. Results may appear as indexing continues.
 search-hit-missing = Couldn't find the search result in this folder.
 
 ## Context menu
@@ -565,6 +566,8 @@ index-start = Start indexing
 index-later = Later
 index-offer-failed = Could not register these drives. Change your selection or try again in Settings.
 index-verified = { $count } verified items
+index-preparing = Preparing search…
+index-search-ready = { $count } items indexed · Search available
 index-disk = Index data { $size }
 index-pause = Pause all
 index-resume = Resume

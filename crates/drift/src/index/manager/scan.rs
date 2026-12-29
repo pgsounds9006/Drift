@@ -10,6 +10,7 @@ pub(super) struct Scan {
     live: Option<Arc<Mutex<LocalIndex>>>,
     progress: Arc<Progress>,
     success: Option<i64>,
+    readers: usize,
 }
 
 pub(super) struct Completed {
@@ -73,6 +74,13 @@ impl Manager {
             live,
             progress,
             success: self.observations.get(&key).and_then(|o| o.success),
+            readers: if self.reading[&key].drive.parallel {
+                std::thread::available_parallelism()
+                    .map_or(2, usize::from)
+                    .min(6)
+            } else {
+                1
+            },
         })
     }
 }
@@ -90,6 +98,7 @@ impl Scan {
             live,
             progress,
             mut success,
+            readers,
         } = self;
         progress.check()?;
         let folder = absolute(policy.scope.as_ref().unwrap().root.as_ref().unwrap())
@@ -113,14 +122,14 @@ impl Scan {
             index.progress = Some(progress.clone());
 
             if work != Work::Rebuild {
-                match index.restore(&db, &binding) {
+                match index.restore(&db, &binding, index.recursive) {
                     Ok(last) => success = last.or(success),
                     // No rows or IDs have been published on a failed restore.
                     Err(Error::Corrupt) => {}
                     Err(error) => return Err(error.into()),
                 }
             }
-            index.scan_registered(32_768, |scope| {
+            index.scan_registered(32_768, readers, |scope| {
                 progress.check()?;
                 if platform::index::root_token(&folder)? != identity {
                     return Err(DirectoryError::AccessDenied);

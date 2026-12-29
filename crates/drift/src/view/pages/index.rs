@@ -256,7 +256,7 @@ impl Explorer {
             );
         }
         let revision = state.configuration.revision;
-        let count = state.locations.iter().map(Status::count).sum();
+        let count: usize = state.locations.iter().map(Status::count).sum();
         let paused = state.paused;
         let empty = state.locations.is_empty();
         let pause = if paused {
@@ -272,6 +272,10 @@ impl Explorer {
             locale.text(text::INDEX_PAUSED).to_owned()
         } else if empty {
             locale.text(text::INDEX_LOCATIONS).to_owned()
+        } else if state.collecting() && count == 0 {
+            locale.text(text::INDEX_PREPARING).to_owned()
+        } else if state.collecting() {
+            text::index_search_ready(locale, region::number(&count.to_string(), true))
         } else {
             items(locale, count)
         };
@@ -282,7 +286,14 @@ impl Explorer {
                     .flex_wrap()
                     .gap(GROUP_GAP)
                     .justify_between()
-                    .child(div().font_weight(FontWeight::SEMIBOLD).child(summary))
+                    .child(
+                        div()
+                            .id("index-summary")
+                            .aria_label(summary.clone())
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(summary)
+                            .test_support(),
+                    )
                     .child(
                         horizontal()
                             .flex_wrap()

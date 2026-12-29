@@ -202,7 +202,7 @@ impl Drop for Service {
     fn drop(&mut self) {
         // Providers may still hold senders while their windows are closing.
         self.commands.close();
-        if let Some((_, progress)) = &self.state.borrow().reading {
+        for progress in self.state.borrow().reading.values() {
             progress.cancelled.store(true, Ordering::Relaxed);
         }
     }
@@ -256,134 +256,28 @@ fn run(base: PathBuf, rx: async_channel::Receiver<Command>, tx: async_channel::S
             }
         }
     };
-    if first.is_none() && !publish(manager.state()) {
-        return;
+    if let Some(command) = first {
+        manager.problem = manager.apply(command).err();
     }
-    loop {
-        // Drain control requests between locations. No periodic UI refresh
-        // or polling when disabled, paused, or using manual locations only.
-        let command = if first.is_some() {
-            first.take()
-        } else if !manager.queue.is_empty() {
-            match rx.try_recv() {
-                Ok(c) => Some(c),
-                Err(async_channel::TryRecvError::Empty) => None,
-                Err(_) => return,
-            }
-        } else if let Some(timeout) = manager.next_wakeup() {
-            match smol::block_on(smol::future::or(
-                async { rx.recv().await.map(Some) },
-                async {
-                    smol::Timer::after(timeout).await;
-                    Ok(None)
-                },
-            )) {
-                Ok(Some(c)) => Some(c),
-                Ok(None) => {
-                    if !manager.tick() {
-                        continue;
-                    }
-                    None
-                }
-                Err(_) => return,
-            }
-        } else {
-            match rx.recv_blocking() {
-                Ok(c) => Some(c),
-                Err(_) => return,
-            }
-        };
-        if let Some(command) = command {
-            manager.problem = manager.apply(command).err();
-        } else if let Some((key, work)) = manager.queue.pop_front() {
-            first = collect(&mut manager, key, work, &rx, &publish);
-            if first.is_some() {
-                continue;
-            }
-        }
-        if !publish(manager.state()) {
-            return;
-        }
-    }
-}
-
-// A single reader owns collection and its SQLite connection. The manager
-// stays responsive to the welcome dialog, policy and revocation requests
-// even when the reader is waiting on a slow share.
-fn collect(
-    manager: &mut Manager,
-    key: Uuid,
-    work: Work,
-    commands: &async_channel::Receiver<Command>,
-    publish: &dyn Fn(State) -> bool,
-) -> Option<Command> {
-    let progress = Arc::new(Progress::default());
-    let mut deferred = None;
-    manager.collect(key, work, progress.clone(), |manager, scan| {
-        if !publish(manager.state()) {
-            return Err(Problem::Cancelled);
-        }
-        thread::scope(|scope| {
-            let (send, reports) = async_channel::bounded(1);
-            let worker = thread::Builder::new()
-                .name("drift-index-read".into())
-                .spawn_scoped(scope, move || {
-                    scan.run(|item| send.send_blocking(item).is_ok())
-                })?;
-            let mut revoked = None;
-            loop {
-                let event = smol::block_on(smol::future::or(
-                    async { Ok(reports.recv().await) },
-                    async { Err(commands.recv().await) },
-                ));
-                match event {
-                    Ok(Ok(item)) => {
-                        manager.observations.insert(key, item);
-                    }
-                    Ok(Err(_)) => return worker.join().unwrap_or(Err(Problem::Storage)),
-                    Err(Err(_)) => break,
-                    Err(Ok(command)) => {
-                        if let Command::Revoke(id, rev, reason) = &command
-                            && *id == key
-                            && manager.current_revision(key) == Some(rev)
-                        {
-                            revoked = Some(*reason);
-                            break;
-                        }
-                        if command.interrupts(key, &manager.catalog.profile) {
-                            deferred = Some(command);
-                            break;
-                        }
-                        manager.problem = manager.change(command).err();
-                    }
-                }
-                if !publish(manager.state()) {
-                    break;
-                }
-            }
-            progress.cancelled.store(true, Ordering::Relaxed);
-            reports.close();
-            // A blocked OS read may outlive the right to display this scope.
-            if let Some(last) = manager.observations.get_mut(&key)
-                && last.snapshot.is_some()
-            {
-                last.stop();
-                last.problem = revoked;
-                publish(manager.state());
-            }
-            // No policy edit can remove a database until its writer has exited.
-            let _ = worker.join();
-            Err(revoked.unwrap_or(Problem::Cancelled))
-        })
-    });
-    manager.resume();
-    deferred
+    dispatch::Dispatch::new().run(&mut manager, &rx, &publish);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::{env, fs, process, time::Instant};
+
+    fn collect(
+        manager: &mut Manager,
+        key: Uuid,
+        work: Work,
+        commands: &async_channel::Receiver<Command>,
+        publish: &dyn Fn(State) -> bool,
+    ) {
+        manager.enqueue(key, work, false);
+        dispatch::Dispatch::for_test(manager)
+            .run(manager, commands, &|state| state.busy() && publish(state));
+    }
 
     fn block_reader(
         index: Arc<Mutex<LocalIndex>>,
@@ -431,7 +325,7 @@ mod tests {
             }),
         ))
         .unwrap();
-        let deferred = collect(&mut manager, key, Work::Refresh, &commands, &|state| {
+        collect(&mut manager, key, Work::Refresh, &commands, &|state| {
             if state.configuration.common.is_some() {
                 assert!(state.busy());
                 assert!(state.configuration.introduction_seen);
@@ -440,7 +334,6 @@ mod tests {
             true
         });
         gate.join().unwrap();
-        assert!(deferred.is_none());
         assert!(manager.queue.is_empty());
         assert_eq!(manager.state().locations[0].count(), 1);
         assert_eq!(
@@ -470,9 +363,10 @@ mod tests {
         collect(&mut manager, key, work, &commands, &|_| true);
         let index = manager.live[&key].clone();
         let revision = manager.current_revision(key).unwrap().clone();
+        let observed = Arc::downgrade(&index);
         let (release, gate) = block_reader(index);
         let reason = Problem::Folder(DirectoryError::AccessDenied);
-        send.try_send(Command::Revoke(key, revision, reason))
+        send.try_send(Command::Revoke(key, observed, revision, reason))
             .unwrap();
         // The scan can return only after the manager has withdrawn the old page.
         collect(&mut manager, key, Work::Refresh, &commands, &|state| {

@@ -1,5 +1,16 @@
 # Add one bilingual entry with each user-visible change. At release time
 # rename [unreleased] to ["x.y.z"]. Keep published entries unchanged.
+["0.19.1"]
+improvements = [
+  { ko = "서로 다른 물리 디스크를 동시에 색인하고 같은 디스크의 위치는 차례로 처리", en = "Index separate physical disks concurrently and process locations on each disk in turn." },
+  { ko = "SSD에서 여러 폴더를 동시에 읽어 색인 시간 단축", en = "Read folders in parallel on SSDs for faster indexing." },
+  { ko = "Ctrl+P에서 첫 색인과 재검사 중에도 확인된 항목부터 검색", en = "Search verified items with Ctrl+P as the first scan or a rescan progresses." },
+  { ko = "설정>파일 색인에 검색 준비 상태와 색인된 항목 수 표시", en = "Settings > File index shows search readiness and the indexed item count." },
+  { ko = "색인 중 검색 결과가 없을 때 확인이 진행 중임을 안내", en = "Show when indexing is still in progress if a search has no matches yet." },
+  { ko = "첫 색인과 재구축 시 대량의 항목을 더 빠르게 저장", en = "Save large indexes faster on the first scan and when rebuilding." },
+  { ko = "파일이 많은 위치의 색인 메모리 사용량 절감", en = "Reduce index memory use for locations with many files." },
+]
+
 ["0.19.0"]
 features = [
   { ko = "확장 명령 호버·핀 클릭으로 대상별 고정 전환", en = "Hover and click the pin to toggle per target." },

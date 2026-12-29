@@ -2,7 +2,7 @@
 //! visible on disk without all of its entry, report and identity changes.
 use crate::{Engine, Id, Phase, traversable};
 use drift_core::v1::{
-    CollectIndex, IndexCoverage, IndexFolderReport, IndexRevision, IndexedEntry,
+    CollectIndex, IndexCoverage, IndexFolderReport, IndexRevision, IndexedEntry, PathValue,
     collect_index::Mode, index_coverage::Freshness,
 };
 use prost::Message;
@@ -116,6 +116,28 @@ impl Checkpoint {
         identity: &[u8],
         cancel: Option<&AtomicBool>,
     ) -> Result<Option<(Engine, Option<i64>)>, Error> {
+        self.load(request, identity, cancel, None)
+    }
+
+    /// Keep the saved entries separate from searchable rows while the
+    /// collector confirms each directory, including its current access.
+    pub fn recheck(
+        &self,
+        request: &CollectIndex,
+        identity: &[u8],
+        cancel: Option<&AtomicBool>,
+        valid_name: fn(&PathValue) -> bool,
+    ) -> Result<Option<(Engine, Option<i64>)>, Error> {
+        self.load(request, identity, cancel, Some(valid_name))
+    }
+
+    fn load(
+        &self,
+        request: &CollectIndex,
+        identity: &[u8],
+        cancel: Option<&AtomicBool>,
+        valid_name: Option<fn(&PathValue) -> bool>,
+    ) -> Result<Option<(Engine, Option<i64>)>, Error> {
         check(cancel)?;
         let Some(header) = self.0.query_row(
             "SELECT request,identity,generation,next_id,observed,success,count FROM head WHERE id=1", [],
@@ -138,18 +160,22 @@ impl Checkpoint {
         let mut rows = stmt.query([])?;
         let mut entries = Vec::new();
         let mut reports = Vec::new();
+        let mut count = 0usize;
         while let Some(row) = rows.next()? {
-            let id: Id = row.get(0)?;
-            if id.is_multiple_of(1024) {
+            if count.is_multiple_of(1024) {
                 check(cancel)?;
             }
+            count += 1;
+            let id: Id = row.get(0)?;
             let folder = if id == 0 {
                 true
             } else {
                 let entry =
                     IndexedEntry::decode(row.get_ref(1)?.as_blob().map_err(|_| Error::Corrupt)?)
                         .map_err(|_| Error::Corrupt)?;
-                if entry.id != id {
+                if entry.id != id
+                    || valid_name.is_some_and(|valid| !entry.name.as_ref().is_some_and(valid))
+                {
                     return Err(Error::Corrupt);
                 }
                 let folder = traversable(&entry);
@@ -171,7 +197,7 @@ impl Checkpoint {
                 });
             }
         }
-        if entries.len() != header.count {
+        if entries.len() != header.count || !reports.iter().any(|r| r.folder_id == 0) {
             return Err(Error::Corrupt);
         }
         let mut engine = Engine::restore(
@@ -183,6 +209,7 @@ impl Checkpoint {
             header.next_id,
             entries,
             reports,
+            valid_name.is_some(),
         )
         .map_err(|_| Error::Corrupt)?;
         engine.store.dirty = Some(HashSet::new());
@@ -222,10 +249,12 @@ impl Checkpoint {
                 tx.prepare("INSERT OR REPLACE INTO entries(id,entry,report) VALUES(?,?,?)")?;
             let mut remove = tx.prepare("DELETE FROM entries WHERE id=?")?;
             let mut data = Vec::new();
+            let mut written = 0usize;
             let mut write = |id: Id| -> Result<(), Error> {
-                if id.is_multiple_of(1024) {
+                if written.is_multiple_of(1024) {
                     check(cancel)?;
                 }
+                written += 1;
                 data.clear();
                 if let Some(row) = index.store.entries.get(&id) {
                     row.encode(&mut data).map_err(|_| Error::Storage)?;
@@ -243,16 +272,22 @@ impl Checkpoint {
                 upsert.execute(params![id, &data, report])?;
                 Ok(())
             };
-            if let Some(dirty) = index.store.dirty.as_ref().filter(|_| incremental) {
-                for &id in dirty {
-                    write(id)?;
-                }
-            } else {
+            // Write in primary-key order so a large first scan does not
+            // repeatedly evict and reload random SQLite pages. A fresh
+            // walk normally has consecutive IDs and needs no sort buffer.
+            if !incremental {
                 tx.execute("DELETE FROM entries", [])?;
                 write(0)?;
-                for &id in index.store.entries.keys() {
-                    write(id)?;
-                }
+            }
+            if !incremental && index.next_id - 1 == index.store.entries.len() as u64 {
+                (1..index.next_id).try_for_each(write)?;
+            } else {
+                let mut ids: Vec<_> = match index.store.dirty.as_ref().filter(|_| incremental) {
+                    Some(dirty) => dirty.iter().copied().collect(),
+                    None => index.store.entries.keys().copied().collect(),
+                };
+                ids.sort_unstable();
+                ids.into_iter().try_for_each(write)?;
             }
         }
         tx.execute(

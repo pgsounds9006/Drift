@@ -94,7 +94,7 @@ fn initial_pages_are_searchable_without_certifying_an_incomplete_tree() {
     };
     let mut revisions = vec![];
     let live = open()
-        .scan_registered(1, |scope| {
+        .scan_registered(1, 1, |scope| {
             let mut index = scope
                 .try_lock()
                 .expect("a page does not hold the collector lock");
@@ -127,12 +127,180 @@ fn initial_pages_are_searchable_without_certifying_an_incomplete_tree() {
     drop(index);
 
     let mut partial = None;
-    let result = open().scan_registered(1, |scope| {
+    let result = open().scan_registered(1, 1, |scope| {
         partial = Some(Arc::downgrade(scope));
         Err(DirectoryError::Io)
     });
     assert!(result.is_err());
     assert!(partial.unwrap().upgrade().is_none());
+}
+
+#[test]
+fn rechecking_never_searches_saved_children_or_commits_a_partial_walk() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("files");
+    let sub = root.join("nested");
+    fs::create_dir_all(sub.join("removed")).unwrap();
+    fs::write(root.join("front.txt"), b"keep").unwrap();
+    fs::write(sub.join("removed/stale.txt"), b"gone").unwrap();
+    fs::write(sub.join("stable.txt"), b"kept").unwrap();
+    fs::write(sub.join("replace.txt"), b"first").unwrap();
+    let identity = platform::index::root_token(&root).unwrap();
+    let mut db = checkpoint::Checkpoint::open(&temp.path().join("state.sqlite")).unwrap();
+    let open = || {
+        LocalIndex::registered(CollectRegisteredIndex {
+            scope: Some(CollectIndex {
+                root: Some(value(&root)),
+                scope_id: vec![12; 16],
+                mode: Mode::Track.into(),
+                excluded: Vec::new(),
+            }),
+            recursive: true,
+            root_identity: identity.clone(),
+            ..Default::default()
+        })
+        .unwrap()
+    };
+    let mut old = open();
+    old.scan().unwrap();
+    old.save(&mut db, &identity, Some(7)).unwrap();
+    let lookup = |tree: &LocalIndex, filename: &str| {
+        tree.engine
+            .entries()
+            .find(|r| name(r) == OsStr::new(filename))
+            .unwrap()
+            .id
+    };
+    let stable = lookup(&old, "stable.txt");
+    let replaced = lookup(&old, "replace.txt");
+    let saved = old.engine.seed().unwrap();
+    drop(old);
+    fs::remove_file(sub.join("removed/stale.txt")).unwrap();
+    fs::remove_dir(sub.join("removed")).unwrap();
+    fs::rename(sub.join("replace.txt"), temp.path().join("previous")).unwrap();
+    fs::write(sub.join("replace.txt"), b"replacement").unwrap();
+    fs::write(sub.join("new.txt"), b"new").unwrap();
+
+    let mut cancelled = open();
+    assert_eq!(cancelled.restore(&db, &identity, true).unwrap(), Some(7));
+    let mut show_first = |tree: &Arc<std::sync::Mutex<LocalIndex>>| {
+        let mut tree = tree.try_lock().unwrap();
+        assert_eq!(tree.engine.entries().len(), 2);
+        assert!(tree.engine.seed().is_none());
+        assert_eq!(
+            tree.save(&mut db, &identity, None),
+            Err(checkpoint::Error::Corrupt)
+        );
+        for (term, total) in [
+            ("front.txt", 1),
+            ("stable.txt", 0),
+            ("stale.txt", 0),
+            ("replace.txt", 0),
+        ] {
+            let request = query(&mut tree, term);
+            assert_eq!(search(&mut tree, &request).total, total);
+        }
+        Err(DirectoryError::Io)
+    };
+    assert!(cancelled.scan_registered(1, 4, &mut show_first).is_err());
+    let mut restored = open();
+    restored.restore(&db, &identity, false).unwrap();
+    assert_eq!(restored.engine.seed().unwrap(), saved);
+
+    let mut index = open();
+    index.restore(&db, &identity, true).unwrap();
+    let mut partial = false;
+    let live = index
+        .scan_registered(1, 4, |tree| {
+            partial = true;
+            let mut tree = tree.lock().unwrap();
+            let request = query(&mut tree, "ext:txt");
+            assert_eq!(search(&mut tree, &request).total, 1);
+            Ok(())
+        })
+        .unwrap();
+    assert!(partial);
+    let mut index = live.lock().unwrap();
+    assert_matches_disk(&mut index, &root);
+    assert_eq!(lookup(&index, "stable.txt"), stable);
+    assert_ne!(lookup(&index, "replace.txt"), replaced);
+    assert!(lookup(&index, "new.txt") >= saved.next_entry_id);
+    assert!(index.engine.entry(replaced).is_none());
+    index.save(&mut db, &identity, Some(9)).unwrap();
+    let mut restored = open();
+    assert_eq!(restored.restore(&db, &identity, false).unwrap(), Some(9));
+    assert_eq!(restored.engine.seed(), index.engine.seed());
+}
+
+#[test]
+fn parallel_and_serial_walks_publish_the_same_names_and_totals() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    for i in 0..36 {
+        let child = root.join(format!("branch-{i}/nested"));
+        fs::create_dir_all(&child).unwrap();
+        fs::write(child.join("item.bin"), vec![42; i + 1]).unwrap();
+    }
+    fs::hard_link(
+        root.join("branch-0/nested/item.bin"),
+        root.join("alias.bin"),
+    )
+    .unwrap();
+    let open = || {
+        LocalIndex::registered(CollectRegisteredIndex {
+            scope: Some(CollectIndex {
+                root: Some(value(root)),
+                scope_id: vec![1; 16],
+                mode: Mode::Track.into(),
+                excluded: vec![],
+            }),
+            root_identity: platform::index::root_token(root).unwrap(),
+            recursive: true,
+            ..Default::default()
+        })
+        .unwrap()
+    };
+    let scan = |readers| {
+        let index = open();
+        let mut last = 0;
+        let live = index
+            .scan_registered(7, readers, |tree| {
+                let mut index = tree.try_lock().unwrap();
+                let request = query(&mut index, "ext:bin");
+                let count = search(&mut index, &request).total;
+                assert!(count >= last);
+                last = count;
+                assert!(index.engine.scanning());
+                assert!(index.engine.seed().is_none());
+                Ok(())
+            })
+            .unwrap();
+        let mut index = live.lock().unwrap();
+        assert!(last > 0);
+        assert_matches_disk(&mut index, root);
+        let request = query(&mut index, "ext:bin");
+        assert_eq!(search(&mut index, &request).total, 37);
+        index
+            .engine
+            .entries()
+            .map(|row| (index.path(row.id), row.logical_bytes))
+            .collect::<BTreeMap<_, _>>()
+    };
+    assert_eq!(scan(1), scan(4));
+
+    // Fail publication after the pool starts, with other listings in flight.
+    // Closing both bounded queues must release every worker.
+    let mut updates = 0;
+    let result = open().scan_registered(1, 4, |_| {
+        updates += 1;
+        if updates == 2 {
+            Err(DirectoryError::Io)
+        } else {
+            Ok(())
+        }
+    });
+    assert!(matches!(result, Err(DirectoryError::Io)));
+    assert_eq!(updates, 2);
 }
 
 // Feed deterministic bursts to the same reconciliation path as the real watcher.

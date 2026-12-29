@@ -1,6 +1,6 @@
 //! Validate the final graph, including moves, before touching aggregates.
 //! Only changed directories and their ancestor chains need inspection.
-use crate::{Engine, linked, traversable};
+use crate::{Engine, Phase, linked, traversable};
 use drift_core::v1::{
     IndexBatch, IndexCoverage, IndexFolderReport, IndexOmission, ItemKind,
     index_apply_result::Rejection::{self, *},
@@ -20,7 +20,7 @@ impl Engine {
         let mut next = self.next_id;
         let mut changed = HashMap::with_capacity(batch.upserts.len());
         let mut names = HashSet::with_capacity(batch.upserts.len());
-        let mut objects = HashMap::new();
+        let mut objects = HashMap::with_capacity(batch.upserts.len());
         let mut parents = HashSet::new();
         let mut renamed = HashSet::new();
         for row in &batch.upserts {
@@ -49,7 +49,12 @@ impl Engine {
                 {
                     return Err(InvalidTree);
                 }
-            } else if id < self.next_id {
+            } else if id < self.next_id
+                && !self
+                    .verification
+                    .as_ref()
+                    .is_some_and(|saved| saved.permits(row))
+            {
                 return Err(InvalidTree);
             }
             if !old.entries.contains_key(&id) && old.folders.contains_key(&row.parent_id) {
@@ -114,7 +119,7 @@ impl Engine {
             rooted.extend(path.drain());
         }
         // Lack of an explicit direct report cannot certify an empty folder.
-        let new_root = (self.revision.generation == 0).then_some(0);
+        let new_root = (self.phase == Phase::AwaitingBatch).then_some(0);
         let new_folders = batch
             .upserts
             .iter()

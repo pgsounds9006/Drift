@@ -293,6 +293,7 @@ search-invalid = 검색 결과가 변경되었거나 올바르지 않습니다.
 search-prompt = 파일이나 폴더 이름을 입력하세요. 예를 들어 설계 ext:pdf로 도면을 찾을 수 있습니다.
 search-in-progress = 검색 중…
 search-no-results = 검색 결과가 없습니다.
+search-no-results-yet = 아직 일치하는 항목이 없습니다. 색인이 진행되면 결과가 추가될 수 있습니다.
 search-hit-missing = 이 폴더에서 검색한 항목을 찾을 수 없습니다.
 
 ## Context menu
@@ -544,6 +545,8 @@ index-start = 색인 시작
 index-later = 나중에
 index-offer-failed = 선택한 디스크를 등록하지 못했습니다. 선택을 바꾸거나 설정에서 다시 시도하세요.
 index-verified = 확인된 항목 { $count }개
+index-preparing = 검색 준비 중…
+index-search-ready = { $count }개 색인됨 · 검색 가능
 index-disk = 색인 데이터 { $size }
 index-pause = 전체 일시 중지
 index-resume = 재개

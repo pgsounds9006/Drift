@@ -1,5 +1,8 @@
 //! Drive visibility is a shell presentation policy. Never apply it to path
 //! resolution, explicit navigation or filesystem access.
+mod collection;
+pub(crate) use collection::IndexDrive;
+
 use std::path::{Component, Path, PathBuf, Prefix};
 
 use super::registry_watch::RegistryWatch;

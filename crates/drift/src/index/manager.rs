@@ -2,6 +2,7 @@
 //! never start a collector merely by visiting a folder.
 mod catalog;
 mod configuration;
+mod dispatch;
 mod scan;
 mod schedule;
 mod search;
@@ -89,8 +90,14 @@ pub(crate) enum Command {
     Move(Option<PathBuf>),
     Retry,
     Clear,
-    // A late access check can revoke only the generation it actually saw.
-    Revoke(Uuid, drift_core::v1::IndexRevision, Problem),
+    // A cancelled recheck can restart from the same saved generation.
+    // A late access check must match both the instance and the revision.
+    Revoke(
+        Uuid,
+        Weak<Mutex<LocalIndex>>,
+        drift_core::v1::IndexRevision,
+        Problem,
+    ),
 }
 
 impl Command {
@@ -201,18 +208,21 @@ pub(crate) struct State {
     pub unavailable: Option<Problem>,
     pub custom_storage: bool,
     pub problem: Option<Problem>,
-    reading: Option<(Uuid, Arc<Progress>)>,
+    reading: HashMap<Uuid, Arc<Progress>>,
 }
 
 impl State {
     pub fn busy(&self) -> bool {
-        self.reading.is_some()
+        !self.reading.is_empty()
+    }
+    pub fn collecting(&self) -> bool {
+        self.busy() || self.locations.iter().any(|loc| loc.queued)
     }
     pub fn progress(&self, id: Uuid) -> Option<usize> {
         self.reading
-            .as_ref()
-            .filter(|(current, _)| *current == id)
-            .map(|(_, p)| p.seen.load(Ordering::Relaxed))
+            .get(&id)
+            .filter(|p| !p.cancelled.load(Ordering::Relaxed))
+            .map(|p| p.seen.load(Ordering::Relaxed))
     }
 }
 
@@ -223,12 +233,20 @@ enum Work {
     Rebuild,
 }
 
+struct Reading {
+    drive: platform::IndexDrive,
+    progress: Arc<Progress>,
+    work: Work,
+    refresh: IndexRefreshPolicy,
+    revoked: Option<Problem>,
+}
+
 struct Manager {
     catalog: Catalog,
     observations: HashMap<Uuid, Observation>,
     live: HashMap<Uuid, Arc<Mutex<LocalIndex>>>,
     queue: VecDeque<(Uuid, Work)>,
-    reading: Option<(Uuid, Arc<Progress>)>,
+    reading: HashMap<Uuid, Reading>,
     deadlines: HashMap<Uuid, i64>,
     anchors: HashMap<Uuid, i64>,
     problem: Option<Problem>,
@@ -264,7 +282,7 @@ impl Manager {
             observations: HashMap::new(),
             live: HashMap::new(),
             queue: VecDeque::new(),
-            reading: None,
+            reading: HashMap::new(),
             deadlines: HashMap::new(),
             anchors: HashMap::new(),
             problem: None,
@@ -295,7 +313,11 @@ impl Manager {
         let mut state = State {
             loaded: true,
             configuration: self.catalog.profile.clone(),
-            reading: self.reading.clone(),
+            reading: self
+                .reading
+                .iter()
+                .map(|(&key, job)| (key, job.progress.clone()))
+                .collect(),
             status: IndexStatus {
                 configuration_revision: self.catalog.profile.revision,
                 locations: vec![],
@@ -371,10 +393,18 @@ impl Manager {
         let now = chrono::Utc::now().timestamp_millis();
         let after = self
             .deadlines
-            .values()
+            .iter()
+            .filter(|(key, _)| {
+                !self.reading.contains_key(*key) && !self.queue.iter().any(|(k, _)| k == *key)
+            })
+            .map(|(_, deadline)| deadline)
             .min()
             .map(|deadline| duration_until(*deadline, now).min(Duration::from_secs(60)));
-        if self.observations.values().any(|o| o.watching) {
+        if self
+            .observations
+            .iter()
+            .any(|(key, o)| o.watching && self.live.contains_key(key))
+        {
             Some(after.unwrap_or(Duration::MAX).min(Duration::from_secs(2)))
         } else {
             after
@@ -422,6 +452,7 @@ impl Manager {
             if loc.enabled
                 && schedule::automatic(loc)
                 && !self.live.contains_key(&key)
+                && !self.reading.contains_key(&key)
                 && !self.deadlines.contains_key(&key)
                 && !self.queue.iter().any(|(k, _)| *k == key)
             {
@@ -446,12 +477,21 @@ impl Manager {
             .as_ref()
     }
 
+    fn published_instance(
+        &self,
+        key: Uuid,
+        index: &Weak<Mutex<LocalIndex>>,
+        revision: &drift_core::v1::IndexRevision,
+    ) -> bool {
+        self.current_revision(key) == Some(revision) && self.observations[&key].index.ptr_eq(index)
+    }
+
     fn change(&mut self, command: Command) -> Result<(), Problem> {
         let mut profile = self.catalog.profile.clone();
         match command {
             Command::Retry => {}
-            Command::Revoke(key, revision, reason) => {
-                if self.current_revision(key) != Some(&revision) {
+            Command::Revoke(key, index, revision, reason) => {
+                if !self.published_instance(key, &index, &revision) {
                     return Ok(());
                 }
                 let loc = profile
@@ -628,7 +668,7 @@ impl Manager {
     fn replan(&mut self, key: Uuid, was_watching: bool) {
         // A running reader owns its watch until it returns. Apply the
         // latest schedule when publishing its result.
-        if self.reading.as_ref().is_some_and(|(id, _)| *id == key) {
+        if self.reading.contains_key(&key) {
             return;
         }
         let Some(live) = self.live.get(&key) else {
@@ -687,6 +727,9 @@ impl Manager {
         let keys: Vec<_> = self.catalog.profile.registrations.iter().map(id).collect();
         let mut queued = false;
         for key in keys {
+            if self.reading.contains_key(&key) || self.queue.iter().any(|(k, _)| *k == key) {
+                continue;
+            }
             let mut work = self
                 .deadlines
                 .get(&key)
@@ -710,41 +753,56 @@ impl Manager {
         queued
     }
 
-    fn collect(
+    fn begin(
         &mut self,
         key: Uuid,
         work: Work,
+        drive: platform::IndexDrive,
         progress: Arc<Progress>,
-        run: impl FnOnce(&mut Manager, scan::Scan) -> Result<scan::Completed, Problem>,
-    ) {
-        let Some(loc) = self
+    ) -> Result<scan::Scan, Problem> {
+        let loc = self
             .catalog
             .profile
             .registrations
             .iter()
             .find(|l| id(l) == key)
-            .cloned()
-        else {
-            return;
-        };
-        if !loc.enabled || self.catalog.profile.paused {
-            return;
-        }
-
-        let previous = self.observations.get(&key).and_then(|o| o.success);
-        // A verification replaces the tree. Never advertise a weak pointer
-        // to the retired tree while restoring or walking its replacement.
+            .expect("only registered locations can be queued")
+            .clone();
+        debug_assert!(
+            loc.enabled && !self.catalog.profile.paused && !self.reading.contains_key(&key)
+        );
+        // A verification replaces the tree. Withdraw its old generation before
+        // exposing the first observation from the replacement.
         if work != Work::Refresh
             && let Some(last) = self.observations.get_mut(&key)
         {
             last.stop();
         }
-        self.reading = Some((key, progress.clone()));
-        let result = self
-            .prepare(key, &loc, work, progress.clone())
-            .and_then(|scan| run(self, scan));
-        self.reading = None;
-        let original_refresh = loc.refresh.unwrap();
+        self.reading.insert(
+            key,
+            Reading {
+                drive,
+                work,
+                progress: progress.clone(),
+                refresh: loc.refresh.unwrap(),
+                revoked: None,
+            },
+        );
+        self.prepare(key, &loc, work, progress)
+    }
+
+    fn complete(&mut self, key: Uuid, result: Result<scan::Completed, Problem>) {
+        let Reading {
+            progress,
+            work,
+            refresh: original_refresh,
+            revoked,
+            ..
+        } = self
+            .reading
+            .remove(&key)
+            .expect("one completion per reader");
+        let previous = self.observations.get(&key).and_then(|o| o.success);
         let loc = self
             .catalog
             .profile
@@ -753,6 +811,11 @@ impl Manager {
             .find(|l| id(l) == key)
             .expect("a registration cannot be removed while its reader is active")
             .clone();
+        let result = if progress.cancelled.load(Ordering::Relaxed) {
+            Err(revoked.unwrap_or(Problem::Cancelled))
+        } else {
+            result
+        };
         let reschedule = work != Work::Refresh || result.is_err();
         let now = chrono::Utc::now().timestamp_millis();
         if reschedule {
@@ -770,14 +833,7 @@ impl Manager {
             }
             Err(error) => {
                 self.live.remove(&key);
-                let problem = if error == Problem::Folder(DirectoryError::Io)
-                    && progress.cancelled.load(Ordering::Relaxed)
-                {
-                    Problem::Cancelled
-                } else {
-                    error
-                };
-                self.failure(&loc, problem, previous)
+                self.failure(&loc, error, previous)
             }
         };
         self.observations.insert(key, state);

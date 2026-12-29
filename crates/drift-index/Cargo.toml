@@ -7,8 +7,12 @@ publish = false
 
 [dependencies]
 drift-core = { path = "../drift-core" }
+hashbrown = { version = "0.17", default-features = false }
 prost = "0.14"
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 regex = "1"
 unicode-normalization = "0.1"
 rusqlite = { version = "0.44", features = ["bundled", "fallible_uint"] }
+
+[dev-dependencies]
+tempfile = "3"
