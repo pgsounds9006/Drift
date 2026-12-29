@@ -548,15 +548,12 @@ fn preview_tests_distances_across_rows_without_touching_the_live_selection(
         w.render_frame(cx);
         let last = w.find(("file-name-text", 2_u64)).bounds();
         let locale = app.view.read(cx).locale;
-        let example = w
-            .find("sample-result")
-            .label()
-            .unwrap()
-            .replace(['\u{2068}', '\u{2069}'], "");
-        assert!(
-            example.contains(locale.text(text::SETTINGS_SAMPLE_FOLDER)) && example.contains("32px"),
-            "{example}"
+        let expected = text::settings_sample_example(
+            locale,
+            32.to_string(),
+            locale.text(text::SETTINGS_SAMPLE_FOLDER),
         );
+        assert_eq!(w.find("sample-result").label().unwrap(), expected);
         let corner = last.bottom_right();
         let inside = corner + point(px(19.), px(25.));
         let outside = corner + point(px(24.), px(24.));
