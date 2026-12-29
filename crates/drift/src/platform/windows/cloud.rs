@@ -71,7 +71,7 @@ pub(super) fn needs_check(attributes: u32) -> bool {
     attributes & (FILE_ATTRIBUTE_REPARSE_POINT | RECALL | FILE_ATTRIBUTE_PINNED) != 0
 }
 
-// Enumeration gives us the attributes cheaply, but std::fs and Everything
+// Enumeration gives us the attributes cheaply, but other sources
 // do not supply the reparse tag. Check only visible candidates on the icon
 // worker. FindFirstFileW gets both values without opening the file's stream.
 pub fn checked_artwork(path: &Path, pixels: u16) -> Artwork {

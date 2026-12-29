@@ -1,4 +1,4 @@
-use crate::{INDEX, SETUP, invalid};
+use crate::{INDEX, NOTES, SETUP, invalid};
 use reqwest::{blocking::Client, redirect};
 use std::{
     fs::File,
@@ -74,7 +74,7 @@ impl Source {
 
 impl Assets for Source {
     fn open(&self, name: &str) -> io::Result<Box<dyn Read>> {
-        if !matches!(name, INDEX | SETUP) {
+        if !matches!(name, INDEX | NOTES | SETUP) {
             return Err(invalid());
         }
         match &self.0 {
@@ -83,7 +83,7 @@ impl Assets for Source {
                 let response = Client::builder()
                     .https_only(true)
                     .connect_timeout(Duration::from_secs(8))
-                    .timeout(Duration::from_secs(if name == INDEX { 20 } else { 180 }))
+                    .timeout(Duration::from_secs(if name == SETUP { 180 } else { 20 }))
                     .user_agent("Drift-Updater")
                     .redirect(redirect::Policy::custom(|attempt| {
                         let url = attempt.url();

@@ -1,5 +1,13 @@
 use super::*;
 
+fn menu_bitmap() -> drift_core::v1::menu_item::Icon {
+    drift_core::v1::menu_item::Icon::Bitmap(drift_core::v1::MenuBitmap {
+        width: 1,
+        height: 1,
+        rgba: vec![7, 8, 9, 255],
+    })
+}
+
 fn menu_click(app: &Fixture, cx: &mut TestAppContext, label: &str) {
     cx.update_window(app.window.into(), |_, w, cx| {
         w.render_frame(cx);
@@ -10,6 +18,419 @@ fn menu_click(app: &Fixture, cx: &mut TestAppContext, label: &str) {
     })
     .unwrap();
     cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+fn menu_header_uses_the_selected_shortcuts_own_image(cx: &mut TestAppContext) {
+    use crate::icons::{Artwork, Probe, Scan, SystemIcons, render_rgba};
+    let app = open(cx, &[LOCAL]);
+    scan(&app, vec![entry(1, "Editor.lnk"), entry(2, "Other.lnk")]);
+    cx.run_until_parked();
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view.update(cx, |view, _| {
+            let scan = Scan::Directory(view.active().displayed.sequence());
+            view.host.icons = Some(Rc::new(SystemIcons::with_artwork(
+                PathBuf::from(LOCAL).join("Editor.lnk"),
+                w.scale_factor() * view.settings.scale(),
+                Probe::File(scan),
+                Artwork {
+                    image: Some(render_rgba(image::RgbaImage::from_pixel(
+                        16,
+                        16,
+                        image::Rgba([7, 90, 175, 255]),
+                    ))),
+                    ..Default::default()
+                },
+            )));
+        });
+        w.render_frame(cx);
+        w.within(("entry-name", 1_u64)).find("shell-icon");
+        for (ordinal, has_image) in [(1_u64, true), (2, false)] {
+            w.right_click(("entry-name", ordinal), cx);
+            w.render_frame(cx);
+            let header = w.within("menu-target");
+            assert_eq!(header.try_find("menu-target-image").is_some(), has_image);
+            w.press("escape", cx);
+            w.render_frame(cx);
+        }
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn location_commands_paint_multiple_colors_in_each_icon(cx: &mut TestAppContext) {
+    use gpui_kit::WindowAppearance;
+    let app = open(cx, &[LOCAL]);
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view.update(cx, |view, cx| {
+            view.put_shortcut(r"C:\Plans".as_ref(), 0, cx)
+        });
+        let locale = app.view.read(cx).locale;
+        for appearance in [WindowAppearance::Light, WindowAppearance::Dark] {
+            crate::theme::apply(appearance, None, cx);
+            w.render_frame(cx);
+            w.right_click("place-2", cx);
+            w.render_frame(cx);
+            let colors =
+                crate::theme::tokens::menu_icon_colors(appearance == WindowAppearance::Dark);
+            for (message, pair) in [
+                (text::WRAP_SECTION, [colors.violet, colors.teal]),
+                (text::WRAP_GROUP, [colors.blue, colors.amber]),
+            ] {
+                let bounds = w
+                    .find_by_label(locale.text(message))
+                    .bounds()
+                    .scale(w.scale_factor());
+                for tone in pair {
+                    assert!(
+                        w.painted_quads().iter().any(|q| {
+                            bounds.contains(&q.bounds.center())
+                                && q.background.as_solid() == Some(tone.into())
+                        }),
+                        "{}",
+                        message.id()
+                    );
+                }
+            }
+            let chart = w
+                .find_by_label(locale.text(text::MENU_ANALYZE))
+                .bounds()
+                .scale(w.scale_factor());
+            let mut paints = Vec::new();
+            for path in &w.painted_scene().paths {
+                if chart.contains(&path.painted_bounds().center()) {
+                    path.append_to(&mut paints, &mut Vec::new(), &mut Vec::new());
+                }
+            }
+            for tone in [colors.blue, colors.teal, colors.amber] {
+                assert!(
+                    paints
+                        .iter()
+                        .any(|p| p.color.as_solid() == Some(tone.into()))
+                );
+            }
+            w.press("escape", cx);
+        }
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn hover_pin_moves_only_the_command_and_keeps_the_current_request(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = || crate::shortcuts::Store::new(dir.path().join("shortcuts.pb"));
+    let app = open_with_store(cx, &[LOCAL], Some(store()));
+    scan(
+        &app,
+        vec![
+            entry(1, "secret.txt"),
+            DirectoryEntry {
+                directory: true,
+                ..entry(2, "sub")
+            },
+        ],
+    );
+    cx.run_until_parked();
+    let locale = cx.update(|cx| app.view.read(cx).locale);
+    let show = |ordinal: u64, cx: &mut TestAppContext| {
+        cx.update_window(app.window.into(), |_, w, cx| {
+            w.render_frame(cx);
+            w.right_click(("entry-name", ordinal), cx);
+            w.render_frame(cx);
+            w.find("menu-primary");
+            assert!(w.try_find("menu-extensions").is_none());
+        })
+        .unwrap();
+        let (request, tx) = app.menus.try_recv().unwrap();
+        let id = request.request_id;
+        let mut commands = page(id, "First", true);
+        for (token, label) in [(2, "Editor"), (3, "Last")] {
+            commands.items.push(MenuItem {
+                choice: Some(MenuChoice {
+                    request_id: id,
+                    token,
+                }),
+                label: label.into(),
+                enabled: true,
+                ..Default::default()
+            });
+        }
+        commands.items[1].icon = Some(menu_bitmap());
+        commands.items[1].visibility_key = "classic:edit".into();
+        commands.items[1].settings_label = "Editor".into();
+        tx.try_send(commands).unwrap();
+        cx.run_until_parked();
+        id
+    };
+    let toggle = |pin: bool, cx: &mut TestAppContext| {
+        cx.update_window(app.window.into(), |_, w, cx| {
+            w.render_frame(cx);
+            let label = locale.text(if pin {
+                text::MENU_PIN_COMMAND
+            } else {
+                text::MENU_UNPIN_COMMAND
+            });
+            w.hover("menu-target", cx);
+            w.render_frame(cx);
+            assert!(w.find("menu-bitmap").visible());
+            assert!(w.try_find_by_label(label).is_none_or(|b| !b.visible()));
+            let row = w.find_by_label("Editor").bounds();
+            let icon = w.find("menu-bitmap").bounds();
+            assert!(row.contains(&icon.center()));
+            w.simulate_mouse_move(row.center(), cx);
+            w.render_frame(cx);
+            assert!(w.try_find("menu-bitmap").is_none_or(|b| !b.visible()));
+            let button = w.find_by_label(label);
+            assert!(button.visible());
+            assert!(
+                button.bounds().contains(&icon.center()),
+                "{:?} {icon:?}",
+                button.bounds()
+            );
+            assert_eq!(w.find_by_label("Editor").bounds(), row);
+            let popup = w.find("popup-menu").bounds();
+            w.click_at("popup-menu", icon.center() - popup.origin, cx);
+            app.view.update(cx, |view, _| view.settings.flush_config());
+            w.render_frame(cx);
+            assert!(app.invoked.is_empty());
+            let left = w.find("menu-primary").bounds();
+            let right = w.find("menu-extensions").bounds();
+            assert_eq!(left.right(), right.left());
+            assert_eq!(left.top(), right.top());
+            let moved = w.find_by_label("Editor").bounds();
+            assert_eq!(left.contains(&moved.center()), pin);
+            assert_eq!(right.contains(&moved.center()), !pin);
+            assert_eq!(w.find_all("menu-bitmap").len(), 1);
+            if pin {
+                assert_eq!(
+                    w.find("menu-bitmap").bounds().left(),
+                    w.find("menu-target").bounds().left()
+                );
+            } else {
+                assert!(w.find_by_label("First").bounds().bottom() <= moved.top());
+                assert!(moved.bottom() <= w.find_by_label("Last").bounds().top());
+            }
+        })
+        .unwrap();
+        cx.run_until_parked();
+    };
+    show(1, cx);
+    for theme in [
+        gpui_kit::WindowAppearance::Light,
+        gpui_kit::WindowAppearance::Dark,
+    ] {
+        cx.update(|cx| crate::theme::apply(theme, None, cx));
+        toggle(true, cx);
+        toggle(false, cx);
+    }
+    toggle(true, cx);
+    keys(&app, cx, &["escape"]);
+    let saved = crate::settings::Settings::load(Some(&store()));
+    assert_eq!(
+        saved.values.pinned_menu_commands,
+        ["file:command:classic:edit"]
+    );
+    cx.update(|cx| {
+        app.view.update(cx, |view, cx| {
+            view.set_menu_visible("classic:edit", false, cx);
+            view.settings.flush_config();
+        });
+    });
+    show(1, cx);
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        assert!(w.try_find_by_label("Editor").is_none());
+        w.press("escape", cx);
+        app.view.update(cx, |view, cx| {
+            view.set_menu_visible("classic:edit", true, cx);
+            view.settings.flush_config();
+        });
+    })
+    .unwrap();
+    show(2, cx);
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        w.within("menu-extensions").find_by_label("Editor");
+        w.press("escape", cx);
+    })
+    .unwrap();
+    let id = show(1, cx);
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        w.within("menu-primary").find_by_label("Editor");
+    })
+    .unwrap();
+    menu_click(&app, cx, "Editor");
+    assert_eq!(
+        app.invoked.try_recv().unwrap(),
+        MenuChoice {
+            request_id: id,
+            token: 2
+        }
+    );
+    assert!(app.invoked.is_empty());
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        w.click("settings", cx);
+        w.click("drift://settings/context-menu", cx);
+        w.click("reset-context-menu", cx);
+        app.view.update(cx, |view, _| view.settings.flush_config());
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(
+        crate::settings::Settings::load(Some(&store()))
+            .values
+            .pinned_menu_commands
+            .is_empty()
+    );
+}
+
+#[gpui_kit::test]
+fn pinned_branch_keeps_its_child_after_late_commands_and_keyboard_navigation(
+    cx: &mut TestAppContext,
+) {
+    let app = open(cx, &[LOCAL]);
+    scan(
+        &app,
+        vec![DirectoryEntry {
+            directory: true,
+            ..entry(1, "sample")
+        }],
+    );
+    let tools = "More tools for working with the selected folder and its contents";
+    cx.run_until_parked();
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        w.right_click(("entry-name", 1_u64), cx);
+    })
+    .unwrap();
+    let (request, tx) = app.menus.try_recv().unwrap();
+    let id = request.request_id;
+    let mut menu = page(id, tools, true);
+    menu.items[0].submenu = true;
+    menu.items[0].visibility_key = "tools".into();
+    menu.items[0].settings_label = tools.into();
+    tx.try_send(MenuPage::progress(id, menu.items.clone()))
+        .unwrap();
+    cx.run_until_parked();
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        w.simulate_mouse_move(w.find_by_label(tools).bounds().center(), cx);
+        w.render_frame(cx);
+        let label = app.view.read(cx).locale.text(text::MENU_PIN_COMMAND);
+        let pin = w.find_by_label(label).bounds().center();
+        w.click_at(
+            "menu-extensions",
+            pin - w.find("menu-extensions").bounds().origin,
+            cx,
+        );
+        w.render_frame(cx);
+        assert!(w.try_find("menu-extensions").is_none());
+        let locale = app.view.read(cx).locale;
+        let primary = w.within("menu-primary");
+        let info = primary
+            .find_by_label(locale.text(text::MENU_ANALYZE))
+            .bounds();
+        let pinned = primary.find_by_label(tools).bounds();
+        let header = primary.find_by_label(locale.text(text::MENU_OPEN)).bounds();
+        assert_eq!(info.left(), header.left());
+        assert_eq!(info.right(), header.right());
+        assert_eq!(pinned.left(), info.left());
+        assert_eq!(pinned.right(), info.right());
+        assert!(pinned.size.height > info.size.height);
+        assert!(pinned.bottom() <= w.find("menu-primary").bounds().bottom());
+        w.hover("menu-target", cx);
+    })
+    .unwrap();
+    menu.items.push(MenuItem {
+        label: "Late".into(),
+        enabled: true,
+        choice: Some(MenuChoice {
+            request_id: id,
+            token: 3,
+        }),
+        ..Default::default()
+    });
+    tx.try_send(menu).unwrap();
+    cx.run_until_parked();
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        w.within("menu-primary").find_by_label(tools);
+        w.within("menu-extensions").find_by_label("Late");
+        w.simulate_mouse_move(gpui_kit::point(px(1.), px(1.)), cx);
+    })
+    .unwrap();
+    keys(&app, cx, &["up", "up", "right"]);
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        w.find_by_label(CHILD_LABEL);
+    })
+    .unwrap();
+    keys(&app, cx, &["enter"]);
+    assert_eq!(
+        app.invoked.try_recv().unwrap(),
+        MenuChoice {
+            request_id: id,
+            token: 2
+        }
+    );
+    assert!(app.invoked.is_empty());
+}
+
+#[gpui_kit::test]
+fn shorter_column_leaves_the_list_clickable_and_small_screens_stack_commands(
+    cx: &mut TestAppContext,
+) {
+    let app = open(cx, &[LOCAL]);
+    scan(&app, vec![entry(1, "one.txt"), entry(2, "two.txt")]);
+    cx.run_until_parked();
+    for width in [1200., 430.] {
+        cx.update_window(app.window.into(), |_, w, cx| {
+            w.simulate_popup_room(Some(gpui_kit::Bounds::new(
+                Default::default(),
+                size(px(width), px(600.)),
+            )));
+            w.render_frame(cx);
+            w.right_click(("entry-name", 1_u64), cx);
+        })
+        .unwrap();
+        let (request, tx) = app.menus.try_recv().unwrap();
+        tx.try_send(page(request.request_id, "Tool", true)).unwrap();
+        cx.run_until_parked();
+        cx.update_window(app.window.into(), |_, w, cx| {
+            w.render_frame(cx);
+            let primary = w.find("menu-primary").bounds();
+            let popup = w.find("popup-menu").bounds();
+            let tool = w.find_by_label("Tool").bounds();
+            assert!(popup.right() <= px(width), "{width}: {popup:?}");
+            if width > 500. {
+                let right = w.find("menu-extensions").bounds();
+                assert!(right.bottom() < primary.bottom());
+                let at = gpui_kit::point(tool.center().x, primary.bottom() - px(10.));
+                w.click_at("popup-menu", at - popup.origin, cx);
+            } else {
+                assert!(w.try_find("menu-extensions").is_none());
+                assert!(tool.top() >= w.find("menu-edit").bounds().bottom());
+                w.click_at("popup-menu", tool.center() - popup.origin, cx);
+                assert_eq!(
+                    app.invoked.try_recv().unwrap().request_id,
+                    request.request_id
+                );
+            }
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(app.window.into(), |_, w, cx| {
+            w.render_frame(cx);
+            assert!(w.try_find("popup-menu").is_none(), "{width}");
+            if width > 500. {
+                assert!(app.view.read(cx).active().selection.ordinals.is_empty());
+                assert!(app.invoked.is_empty());
+            }
+        })
+        .unwrap();
+    }
 }
 
 #[gpui_kit::test]
@@ -284,7 +705,7 @@ fn context_menu_settings_fit_a_narrow_window_at_every_scale(cx: &mut TestAppCont
 #[gpui_kit::test]
 fn discovery_keeps_only_confirmed_templates_and_merges_window_updates(cx: &mut TestAppContext) {
     use crate::localization::Locale;
-    use drift_core::v1::{MenuBitmap, MenuCatalog};
+    use drift_core::v1::MenuCatalog;
     use prost::Message;
 
     let dir = tempfile::tempdir().unwrap();
@@ -318,11 +739,7 @@ fn discovery_keeps_only_confirmed_templates_and_merges_window_updates(cx: &mut T
             ..Default::default()
         };
         let mut first = command(1, &format!("Open {name}"), key, label, false);
-        first.icon = Some(drift_core::v1::menu_item::Icon::Bitmap(MenuBitmap {
-            width: 1,
-            height: 1,
-            rgba: vec![7, 8, 9, 255],
-        }));
+        first.icon = Some(menu_bitmap());
         let items = vec![
             first,
             command(2, "Unconfirmed", "test:preview", "Unconfirmed", true),
@@ -450,7 +867,9 @@ fn cached_rows_keep_position_and_choice_across_delayed_replacement(cx: &mut Test
                 w.render_frame(cx);
                 w.right_click(("entry-name", 1_u64), cx);
                 w.render_frame(cx);
-                w.find("menu-progress");
+                let session = app.view.read(cx).menu_session.as_ref().unwrap();
+                assert!(session.is_loading() && !session.waiting_for_first_command());
+                assert!(w.try_find("menu-progress").is_none());
                 (
                     w.find("popup-menu").bounds(),
                     w.find_by_label("Cached tools").bounds(),
@@ -467,7 +886,6 @@ fn cached_rows_keep_position_and_choice_across_delayed_replacement(cx: &mut Test
             cx.run_until_parked();
             cx.update_window(app.window.into(), |_, w, cx| {
                 w.render_frame(cx);
-                assert!(w.try_find("menu-progress").is_none());
                 assert_eq!(w.find("popup-menu").bounds().origin, before.0.origin);
                 assert_eq!(w.find_by_label("Cached tools").bounds(), before.1);
                 assert!(w.find_by_label("Changed command").bounds().top() >= before.1.bottom());
@@ -545,6 +963,7 @@ fn a_layout_only_preview_waits_for_a_new_live_button_in_place(cx: &mut TestAppCo
         let mut result = page(id, "Native command", true);
         result.items[0].choice.as_mut().unwrap().token = 27;
         result.items[0].preview_slot = 1;
+        result.items[0].icon = Some(menu_bitmap());
         tx.try_send(result).unwrap();
         cx.run_until_parked();
         cx.update_window(app.window.into(), |_, w, cx| {
@@ -552,6 +971,11 @@ fn a_layout_only_preview_waits_for_a_new_live_button_in_place(cx: &mut TestAppCo
             assert_eq!(w.find("popup-menu").bounds(), before.0);
             let button = w.find_by_label("Native command");
             assert_eq!(button.bounds(), before.1);
+            assert!(
+                button
+                    .bounds()
+                    .contains(&w.find("menu-bitmap").bounds().center())
+            );
             assert_ne!(button.disabled(), Some(true));
             if keyboard {
                 for _ in 0..10 {
@@ -708,6 +1132,19 @@ fn context_menu_targets_the_clicked_item_and_distinguishes_background(cx: &mut T
         assert!(app.opened.is_empty());
         call
     };
+    let (target, pending) = right_click(cx, ("entry-name", 1_u64).into());
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        w.click("menu-target", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let (opened, done) = app.opened.try_recv().unwrap();
+    assert_eq!(opened, menu_path(&target));
+    assert!(pending.is_closed() && app.invoked.is_empty());
+    done.try_send(ActionResult::completed()).unwrap();
+    cx.run_until_parked();
+
     cx.update_window(app.window.into(), |_, window, cx| {
         window.render_frame(cx);
         window.click(("entry-name", 2_u64), cx);
@@ -737,23 +1174,24 @@ fn context_menu_targets_the_clicked_item_and_distinguishes_background(cx: &mut T
         window.render_frame(cx);
         let open = window.find_by_label(locale.text(text::MENU_OPEN)).bounds();
         let actions = [
-            text::FILE_CUT,
             text::FILE_COPY,
+            text::FILE_CUT,
             text::FILE_COPY_PATH,
             text::FILE_RENAME,
             text::FILE_DELETE,
         ]
         .map(|action| window.find_by_label(locale.text(action)).bounds());
-        assert!(
-            actions
-                .iter()
-                .all(|button| button.bottom() <= open.origin.y)
-        );
-        assert!(
-            actions
-                .windows(2)
-                .all(|pair| pair[0].right() <= pair[1].origin.x)
-        );
+        let clipboard = window.find("menu-toolbar").bounds();
+        let edit = window.find("menu-edit").bounds();
+        assert!(open.bottom() <= clipboard.top() && clipboard.bottom() <= edit.top());
+        for (band, buttons) in [(clipboard, &actions[..3]), (edit, &actions[3..])] {
+            assert!(buttons.iter().all(|b| band.contains(&b.center())));
+            assert!(
+                buttons
+                    .windows(2)
+                    .all(|pair| pair[0].right() <= pair[1].left())
+            );
+        }
     })
     .unwrap();
     let (background, copy) = right_click(cx, ("contents", request.request_id).into());
@@ -886,7 +1324,9 @@ fn submenu_settings_show_only_observed_children_and_keep_parent_context(cx: &mut
         cx.run_until_parked();
         cx.update_window(app.window.into(), |_, w, cx| {
             w.render_frame(cx);
-            let at = w.find_by_label("Tools").bounds().center();
+            let parent = w.find_by_label("Tools").bounds();
+            assert!(parent.contains(&w.find("menu-submenu-default").bounds().center()));
+            let at = parent.center();
             w.simulate_mouse_move(at, cx);
             w.render_frame(cx);
         })
@@ -914,6 +1354,7 @@ fn submenu_settings_show_only_observed_children_and_keep_parent_context(cx: &mut
             crate::theme::apply(theme, None, cx);
             w.render_frame(cx);
             let parent = w.find("menu-command:tools").bounds();
+            assert!(parent.contains(&w.find("menu-submenu-default").bounds().center()));
             let child = w.find_by_label(CHILD_LABEL).bounds();
             assert!(child.left() > parent.left() && child.top() >= parent.bottom());
             assert!(parent.contains(&w.find("menu-submenu:tools:Tools").bounds().center()));
@@ -947,6 +1388,60 @@ fn submenu_settings_show_only_observed_children_and_keep_parent_context(cx: &mut
 }
 
 #[gpui_kit::test]
+fn late_parent_artwork_preserves_an_open_submenu(cx: &mut TestAppContext) {
+    let app = open(cx, &[LOCAL]);
+    scan(&app, vec![entry(1, "example.txt")]);
+    cx.run_until_parked();
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        w.right_click(("entry-name", 1_u64), cx);
+    })
+    .unwrap();
+    let (query, tx) = app.menus.try_recv().unwrap();
+    let mut menu = page(query.request_id, "Tools", true);
+    menu.items[0].submenu = true;
+    menu.items[0].visibility_key = "tools".into();
+    tx.try_send(MenuPage::progress(query.request_id, menu.items.clone()))
+        .unwrap();
+    cx.run_until_parked();
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        w.simulate_mouse_move(w.find_by_label("Tools").bounds().center(), cx);
+        w.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let before = cx
+        .update_window(app.window.into(), |_, w, cx| {
+            w.render_frame(cx);
+            w.find("menu-submenu-default");
+            assert_eq!(w.find_all("menu-bitmap").len(), 1);
+            w.find_by_label(CHILD_LABEL).bounds()
+        })
+        .unwrap();
+    menu.items[0].icon = Some(drift_core::v1::menu_item::Icon::Deferred(Default::default()));
+    tx.try_send(menu).unwrap();
+    cx.run_until_parked();
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        assert_eq!(w.find_by_label(CHILD_LABEL).bounds(), before);
+        assert!(w.try_find("menu-submenu-default").is_none());
+        assert_eq!(w.find_all("menu-bitmap").len(), 2);
+    })
+    .unwrap();
+    keys(&app, cx, &["right", "left"]);
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        assert!(w.try_find_by_label(CHILD_LABEL).is_none());
+        assert_eq!(w.find_by_label("Tools").selected(), Some(true));
+    })
+    .unwrap();
+    keys(&app, cx, &["right", "enter"]);
+    assert_eq!(app.invoked.try_recv().unwrap().token, 2);
+    assert!(app.invoked.is_empty());
+}
+
+#[gpui_kit::test]
 fn menu_commands_and_submenus_share_metrics(cx: &mut TestAppContext) {
     let app = open(cx, &[LOCAL]);
     scan(&app, vec![entry(1, "example.txt")]);
@@ -969,6 +1464,7 @@ fn menu_commands_and_submenus_share_metrics(cx: &mut TestAppContext) {
         page.items[0].icon = Some(drift_core::v1::menu_item::Icon::Deferred(Default::default()));
         page.items.push(MenuItem {
             label: "More actions".into(),
+            icon: Some(menu_bitmap()),
             submenu: true,
             enabled: true,
             choice: Some(MenuChoice {
@@ -985,13 +1481,33 @@ fn menu_commands_and_submenus_share_metrics(cx: &mut TestAppContext) {
             let open = w.find_by_label(locale.text(text::MENU_OPEN)).bounds();
             let leaf = w.find_by_label("Open in editor").bounds();
             let branch = w.find_by_label("More actions").bounds();
-            let slot = w.find("menu-bitmap").bounds();
+            let slots = w.find_all("menu-bitmap");
+            assert_eq!(slots.len(), 2);
+            assert!(w.try_find("menu-submenu-default").is_none());
+            let slot = slots
+                .iter()
+                .map(|s| s.bounds())
+                .find(|b| leaf.contains(&b.center()))
+                .unwrap();
+            let other = slots
+                .iter()
+                .map(|s| s.bounds())
+                .find(|b| branch.contains(&b.center()))
+                .unwrap();
+            assert_eq!(slot.size, other.size);
             let rem = w.rem_size();
             let pixel = px(1.) / w.scale_factor();
-            assert_eq!(w.find("menu-toolbar").bounds().size, before, "{scale}%");
-            for height in [open.size.height, branch.size.height] {
-                assert!((height - leaf.size.height).abs() <= pixel, "{scale}%");
-            }
+            let toolbar = w.find("menu-toolbar").bounds();
+            let edit = w.find("menu-edit").bounds();
+            assert_eq!(toolbar.size, before, "{scale}%");
+            let within_group = branch.top() - leaf.bottom();
+            assert!(toolbar.top() - open.bottom() > within_group, "{scale}%");
+            assert!(edit.top() - toolbar.bottom() > within_group, "{scale}%");
+            assert!(open.right() <= leaf.left(), "{scale}%");
+            assert!(
+                (branch.size.height - leaf.size.height).abs() <= pixel,
+                "{scale}%"
+            );
             // The row padding is half a rem. A late bitmap must not reserve
             // an extra leading column or shrink relative to the menu font.
             assert!((slot.left() - leaf.left() - rem * 0.5).abs() <= pixel);
@@ -1019,8 +1535,18 @@ fn popup_keeps_partial_results_and_wraps_text_beyond_the_display(cx: &mut TestAp
     cx.update_window(app.window.into(), |_, window, cx| {
         window.render_frame(cx);
         window.right_click(("contents", request.request_id), cx);
+        window.render_frame(cx);
+        let session = app.view.read(cx).menu_session.as_ref().unwrap();
+        assert!(session.waiting_for_first_command());
+        assert!(!app.view.read(cx).feedback.busy());
+        assert!(window.try_find("menu-progress").is_none());
     })
     .unwrap();
+    cx.run_until_parked();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(200));
+    cx.run_until_parked();
+    cx.update(|cx| assert!(app.view.read(cx).feedback.busy()));
     let (query, send) = app.menus.try_recv().unwrap();
     let first = MenuPage::progress(
         query.request_id,
@@ -1031,10 +1557,11 @@ fn popup_keeps_partial_results_and_wraps_text_beyond_the_display(cx: &mut TestAp
     cx.update_window(app.window.into(), |_, window, cx| {
         window.render_frame(cx);
         window.find_by_label("먼저 준비된 명령");
-        window.find("menu-progress");
+        assert!(window.try_find("menu-progress").is_none());
         let session = app.view.read(cx).menu_session.as_ref().unwrap();
         assert!(session.is_loading());
         assert!(!session.waiting_for_first_command());
+        assert!(!app.view.read(cx).feedback.busy());
     })
     .unwrap();
     let title = "이름이 아주 긴 선택 항목의 경로를 포함한 확장 명령 ".repeat(20);
@@ -1059,7 +1586,6 @@ fn popup_keeps_partial_results_and_wraps_text_beyond_the_display(cx: &mut TestAp
                 .is_loading()
         );
         assert!(send.is_closed());
-        assert!(window.try_find("menu-progress").is_none());
         let short = window.find_by_label("먼저 준비된 명령").bounds();
         let long = window.find_by_label(&title).bounds();
         assert!(
@@ -1108,10 +1634,8 @@ fn status_stays_at_bottom_and_popup_uses_the_monitor(cx: &mut TestAppContext) {
             assert!(menu.right() <= monitor_width);
             let toolbar = window.find("menu-toolbar").bounds();
             let inset = toolbar.left() - menu.left();
-            assert!(
-                inset < window.rem_size(),
-                "unexpected icon gutter: {inset:?}"
-            );
+            assert_eq!(toolbar.left(), window.find("menu-target").bounds().left());
+            assert_eq!(inset, menu.right() - toolbar.right());
             (toolbar.size.width, inset, menu.size.width)
         })
         .unwrap();

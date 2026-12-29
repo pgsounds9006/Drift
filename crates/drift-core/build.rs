@@ -9,6 +9,8 @@ fn main() -> Result<(), Box<dyn Error>> {
             root.join("drift/v1/session.proto"),
             root.join("drift/v1/session_legacy.proto"),
             root.join("drift/v1/index.proto"),
+            root.join("drift/v1/index_policy.proto"),
+            root.join("drift/v1/index_engine.proto"),
             root.join("drift/v1/folder_size.proto"),
             root.join("drift/v1/search.proto"),
             root.join("drift/v1/action.proto"),
@@ -33,6 +35,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     config
         .boxed(".drift.v1.ItemTarget.expected_identity")
+        .boxed(".drift.v1.IndexConfigurationResult.outcome.configuration")
         .type_attribute(
             ".drift.v1.Preferences.Design",
             "#[derive(serde::Serialize, serde::Deserialize)] #[serde(default)]",

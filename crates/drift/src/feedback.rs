@@ -14,7 +14,6 @@ const READ_DELAY: Duration = Duration::from_millis(180);
 
 #[derive(Clone, Copy)]
 pub enum Notice {
-    SearchHint,
     Copied,
     Message(Message),
     Error(Message),
@@ -85,7 +84,6 @@ impl Feedback {
     pub(crate) fn notify(&mut self, notice: Notice, cx: &mut Context<Explorer>) {
         let duration = match notice {
             Notice::Copied | Notice::Message(_) => Duration::from_millis(1800),
-            Notice::SearchHint => Duration::from_secs(4),
             Notice::Error(_) => Duration::from_secs(5),
         };
         let expiry = cx.spawn(async move |this, cx| {

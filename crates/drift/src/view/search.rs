@@ -1,6 +1,7 @@
 use super::*;
+use crate::index::manager::Service;
 use crate::search::{QueryField, Search};
-use drift_core::v1::{SearchAvailability, SearchError};
+use drift_core::v1::SearchError;
 
 pub(super) fn visit_time(locale: Locale, started_at: i64) -> String {
     use chrono::{DateTime, Local};
@@ -20,96 +21,61 @@ pub(super) fn visit_time(locale: Locale, started_at: i64) -> String {
     }
 }
 
-const DOWNLOAD: &str = "https://www.voidtools.com/downloads/";
-
 impl Explorer {
-    pub(super) fn search_tip(&self) -> Option<impl Fn() -> Tooltip + use<>> {
-        let hint = self.search_hint()?;
-        let locale = self.locale;
-        let download = self.search_availability == SearchAvailability::NotDetected;
-        let shortcut = self.settings.keyboard.chord(Control::Search);
-        Some(move || {
-            let shortcut = shortcut.clone();
-            Tooltip::element(move |_, cx| {
-                let dim = cx.theme().muted_foreground;
-                div()
-                    .id("search-hint")
-                    .occlude()
-                    .aria_label(hint)
-                    .flex()
-                    .flex_col()
-                    .w(px(246.))
-                    .py(PANE_INSET)
-                    .gap(INSET)
-                    .secondary_text()
-                    .child(
-                        horizontal()
-                            .justify_between()
-                            .gap(GROUP_GAP)
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(locale.text(text::SEARCH_GLOBAL)),
-                            )
-                            .child(div().text_color(dim).child(shortcut.clone())),
-                    )
-                    .child(div().text_color(dim).child(hint))
-                    .when(download, |el| {
-                        el.child(
-                            horizontal()
-                                .id("everything-download")
-                                .role(Role::Link)
-                                .aria_label(locale.text(text::SEARCH_DOWNLOAD))
-                                .cursor_pointer()
-                                .hover(|style| style.underline())
-                                .on_click(|_, _, cx| cx.open_url(DOWNLOAD))
-                                .gap(INSET)
-                                .child(div().min_w_0().child(locale.text(text::SEARCH_DOWNLOAD)))
-                                .child("↗")
-                                .test_support(),
-                        )
-                    })
-                    .test_support()
-            })
-        })
-    }
-
-    pub(super) fn search_hint(&self) -> Option<&'static str> {
-        match self.search_availability {
-            SearchAvailability::Ready => None,
-            SearchAvailability::Stopped => Some(self.locale.text(text::SEARCH_STOPPED)),
-            SearchAvailability::NotDetected => Some(self.locale.text(text::SEARCH_NOT_INSTALLED)),
-            SearchAvailability::Unresponsive => Some(self.locale.text(text::SEARCH_UNRESPONSIVE)),
-            SearchAvailability::Disabled => Some(self.locale.text(text::SEARCH_DISABLED)),
-            SearchAvailability::Unspecified => Some(self.locale.text(text::SEARCH_CHECKING)),
-        }
-    }
-
     pub(super) fn search_button(
         &self,
         show_keys: bool,
         p: Palette,
         cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
-        let slot = div()
-            .id(("search-trigger", self.search_availability as usize))
+        div()
+            .id("search-trigger")
             .occlude()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
-        let button = self.toolbar_button(keys::Tool::Search, show_keys.then_some(p), cx);
-        let Some(tip) = self.search_tip() else {
-            return slot.child(button);
-        };
-        // Explain a disabled search immediately. Keep the normal hover grace
-        // period so the pointer can travel from the button to the download link.
-        slot.when(
-            !matches!(self.feedback.notice(), Some(Notice::SearchHint)),
-            |el| {
-                el.tooltip_show_delay(Duration::ZERO)
-                    .hoverable_tooltip(move |window, cx| tip().build(window, cx))
-            },
-        )
-        .child(button)
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(self.toolbar_button(keys::Tool::Search, show_keys.then_some(p), cx))
+    }
+
+    pub(super) fn search_coverage(&self, cx: &Context<Self>) -> Option<String> {
+        let state = cx.try_global::<Service>()?.state();
+        if state.paused || !state.loaded {
+            return None;
+        }
+        let mut enabled = 0;
+        let mut searched = 0;
+        let mut partial = false;
+        let mut pending = false;
+        let mut scanning = state.busy();
+        for loc in state.locations.iter().filter(|l| l.enabled) {
+            enabled += 1;
+            scanning |= loc.queued;
+            if loc.verified() {
+                searched += 1;
+                pending |= loc.pending();
+                for omission in loc.omissions() {
+                    use drift_core::v1::IndexOmission;
+                    match omission {
+                        IndexOmission::Excluded => {}
+                        IndexOmission::Scanning => scanning = true,
+                        _ => partial = true,
+                    }
+                }
+            }
+        }
+        if enabled == 0 {
+            return None;
+        }
+        let mut summary = text::search_coverage(self.locale, enabled, searched);
+        if scanning || pending || partial {
+            summary.push_str("  ·  ");
+            summary.push_str(self.locale.text(if scanning {
+                text::SEARCH_INDEXING
+            } else if partial {
+                text::INDEX_PARTIAL
+            } else {
+                text::INDEX_PENDING
+            }));
+        }
+        Some(summary)
     }
 
     pub(super) fn query_bar(
@@ -197,7 +163,31 @@ impl Explorer {
         let body = div().relative().flex_1().min_h_0().overflow_hidden();
         let session = self.tabs.active_tab().unwrap().search().unwrap();
         let error = session.error();
+        let state = cx.try_global::<Service>().map(|s| s.state());
+        let setup = state.as_ref().and_then(|state| {
+            if state.unavailable.is_some() {
+                Some(text::INDEX_ERROR)
+            } else if !state.loaded {
+                Some(text::SEARCH_LOADING_INDEX)
+            } else if state.paused {
+                Some(text::INDEX_PAUSED)
+            } else if state.locations.is_empty() {
+                Some(text::SEARCH_ADD_LOCATIONS)
+            } else if !state.locations.iter().any(|loc| loc.verified()) {
+                Some(
+                    if state.busy() || state.locations.iter().any(|l| l.queued) {
+                        text::SEARCH_INDEXING
+                    } else {
+                        text::SEARCH_UNAVAILABLE
+                    },
+                )
+            } else {
+                None
+            }
+        });
         let message = match error {
+            _ if setup.is_some() => self.locale.text(setup.unwrap()),
+            Some(SearchError::UnsupportedQuery) => self.locale.text(text::SEARCH_UNSUPPORTED),
             _ if self.host.search.is_none() => self.locale.text(text::SEARCH_DISABLED),
             Some(SearchError::Unavailable) => self.locale.text(text::SEARCH_UNAVAILABLE),
             Some(SearchError::Disconnected) => self.locale.text(text::SEARCH_DISCONNECTED),
@@ -219,24 +209,44 @@ impl Explorer {
                 .gap(SECTION_GAP)
                 .px(SECTION_GAP)
                 .text_color(p.dim)
-                .child(icon(if error.is_some() {
+                .child(icon(if error.is_some() && setup.is_none() {
                     IconName::TriangleAlert
                 } else {
                     IconName::Search
                 }))
                 .child(message)
-                .when(error.is_some() && self.host.search.is_some(), |el| {
-                    el.child(
-                        Button::new("retry-search")
-                            .ghost()
-                            .small()
-                            .label(self.locale.text(text::RETRY))
-                            .icon(IconName::RefreshCw)
-                            .on_click(cx.listener(|this, _, w, cx| {
-                                this.dispatch(Intent::Refresh(Empty {}), w, cx)
-                            })),
-                    )
-                })
+                .when(
+                    state.is_some()
+                        && (setup.is_some() || session.query.is_empty() || search.total == Some(0)),
+                    |el| {
+                        el.child(
+                            Button::new("search-index-settings")
+                                .small()
+                                .label(self.locale.text(text::SETTINGS_INDEX))
+                                .icon(IconName::Database)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.show_page(Some(InternalPage::Index), window, cx)
+                                })),
+                        )
+                    },
+                )
+                .when(
+                    setup.is_none()
+                        && error.is_some_and(|e| e != SearchError::UnsupportedQuery)
+                        && self.host.search.is_some(),
+                    |el| {
+                        el.child(
+                            Button::new("retry-search")
+                                .ghost()
+                                .small()
+                                .label(self.locale.text(text::RETRY))
+                                .icon(IconName::RefreshCw)
+                                .on_click(cx.listener(|this, _, w, cx| {
+                                    this.dispatch(Intent::Refresh(Empty {}), w, cx)
+                                })),
+                        )
+                    },
+                )
                 .test_support(),
         )
     }

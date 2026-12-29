@@ -3,6 +3,7 @@ use super::*;
 pub(crate) enum Caption {
     Tab(u64),
     TreeRoot,
+    IndexLocation,
 }
 
 enum Detail<'a> {
@@ -39,7 +40,7 @@ pub(super) fn file(
     stack(label, hint, p)
 }
 
-fn path_hint(parent: &Path) -> Div {
+pub(super) fn path_hint(parent: &Path) -> Div {
     // Let text layout elide the middle while retaining the drive or share.
     let (root, tail) = crate::platform::split_root(parent);
     horizontal()
@@ -118,7 +119,7 @@ impl Caption {
     ) -> Div {
         let name = match self {
             Self::TreeRoot => name.trim_end_matches(['\\', '/']).to_owned(),
-            Self::Tab(_) => name,
+            Self::Tab(_) | Self::IndexLocation => name,
         };
         self.lines(
             name,
@@ -135,6 +136,7 @@ impl Caption {
         let (title_id, hint_id): (ElementId, ElementId) = match self {
             Self::Tab(id) => (("tab-title", id).into(), ("tab-parent", id).into()),
             Self::TreeRoot => ("place-title".into(), "place-parent".into()),
+            Self::IndexLocation => ("index-name".into(), "index-parent".into()),
         };
         let text = |label: &str| {
             let label = SharedString::from(label.to_owned());

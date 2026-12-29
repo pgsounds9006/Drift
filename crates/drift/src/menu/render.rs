@@ -1,37 +1,11 @@
 use super::*;
-
-impl MenuSession {
-    pub(crate) fn popup(&self, locale: Locale, cx: &App) -> gpui_kit::Div {
-        use crate::theme::tokens::{GROUP_GAP, ICON_GAP};
-        use gpui_kit::component::{ActiveTheme, Sizable, spinner::Spinner};
-
-        let popup = div().flex().flex_col().child(self.view.clone());
-        if !self.has_providers() {
-            return popup;
-        }
-        // Keep the anchor height when progress ends. A menu against the
-        // bottom edge would otherwise slide down and lose the hovered child.
-        if !self.is_loading() {
-            return popup.pb(scaled(ROW_HEIGHT));
-        }
-        popup.child(
-            div()
-                .flex()
-                .items_center()
-                .id("menu-progress")
-                .test_support()
-                .h(scaled(ROW_HEIGHT))
-                .px(scaled(GROUP_GAP))
-                .gap(scaled(ICON_GAP))
-                .rounded(cx.theme().radius)
-                .bg(cx.theme().popover)
-                .text_color(cx.theme().muted_foreground)
-                .body_text()
-                .child(Spinner::new().xsmall())
-                .child(locale.text(text::MENU_LOADING_MORE)),
-        )
-    }
-}
+use crate::theme::tokens::{GROUP_GAP, ICON_GAP, TWO_LINE_HEIGHT};
+use gpui_kit::{
+    FontWeight,
+    assets::IconName,
+    component::{ActiveTheme, tooltip::Tooltip},
+    prelude::*,
+};
 
 enum RowHint {
     None,
@@ -54,7 +28,7 @@ pub(crate) fn removal_demo(
 ) -> Entity<PopupMenu> {
     PopupMenu::build(window, cx, |menu, window, cx| {
         let mut menu = popup(window, cx, menu);
-        for (name, command) in local_actions(MenuKind::Folder, Some(true), false, false) {
+        for (name, command) in local_actions(MenuKind::Folder, Some(true)) {
             let hint = if matches!(command, Command::Unpin) {
                 RowHint::Pointer {
                     target: target.clone(),
@@ -94,7 +68,6 @@ fn command_row(
             }
             #[cfg(feature = "onboarding")]
             RowHint::Pointer { target, hovered } => {
-                use gpui_kit::component::ActiveTheme;
                 let target = target.clone();
                 row.when(hovered.get(), |row| {
                     row.rounded(_cx.theme().radius)
@@ -135,7 +108,10 @@ fn command_body(
         } else {
             CursorStyle::OperationNotAllowed
         })
-        .child(icon.render(enabled))
+        .child(
+            icon.render(enabled)
+                .group_hover(panel::PIN_ROW, |icon| icon.invisible()),
+        )
         .child(
             layout::label()
                 .flex_1()
@@ -191,26 +167,7 @@ impl Selection {
                 .accessibility_label(label.clone())
                 .child(command_body(&label, choice.is_some(), &icon, wrap, window))
                 .when_some(choice, |button, choice| {
-                    let selection = selection.clone();
-                    let keyboard = selection.clone();
-                    let up = menu_focus.clone();
-                    let down = menu_focus;
-                    button
-                        .on_action(move |_: &SelectUp, window, cx| {
-                            up.focus(window, cx);
-                            cx.propagate();
-                        })
-                        .on_action(move |_: &SelectDown, window, cx| {
-                            down.focus(window, cx);
-                            cx.propagate();
-                        })
-                        .on_action(move |_: &Confirm, window, cx| {
-                            keyboard.run(Command::Run(choice), window, cx);
-                        })
-                        .on_click(move |_, window, cx| {
-                            cx.stop_propagation();
-                            selection.run(Command::Run(choice), window, cx)
-                        })
+                    selection.bind_button(button, Command::Run(choice), menu_focus)
                 })
         })
         .icon(Icon::empty().hidden().invisible())
@@ -246,22 +203,167 @@ impl Selection {
         Some(self.keymap.primary(key)?.chord())
     }
 
+    fn header(&self, open: bool, tab: bool, focus: FocusHandle) -> PopupMenuItem {
+        let selection = self.clone();
+        let locale = self.locale;
+        let (icon, title) = match self.kind {
+            MenuKind::Selection => (
+                IconName::Layers,
+                text::selected_count(locale, self.items.len()),
+            ),
+            kind => (
+                if kind == MenuKind::File {
+                    IconName::FileText
+                } else {
+                    IconName::FolderOpen
+                },
+                self.path
+                    .file_name()
+                    .unwrap_or(self.path.as_os_str())
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+        };
+        let label = if open {
+            locale.text(text::MENU_OPEN).to_owned()
+        } else {
+            title.clone()
+        };
+        let row = PopupMenuItem::element(move |window, cx| {
+            // Use the list's path, scan and physical icon size, including for .lnk files.
+            let artwork = selection.owner.upgrade().and_then(|owner| {
+                if selection.kind == MenuKind::Selection {
+                    return None;
+                }
+                let view = owner.read(cx);
+                let scale = window.scale_factor() * view.settings.scale();
+                view.host
+                    .icons
+                    .as_ref()?
+                    .get(&selection.path, scale, selection.icon_probe.clone())
+                    .image
+            });
+            let name = title.clone();
+            let hint = if open {
+                format!("{} · {name}", locale.text(text::MENU_OPEN))
+            } else {
+                name.clone()
+            };
+            div()
+                .flex()
+                .flex_1()
+                .min_w_0()
+                .items_center()
+                .gap(scaled(ICON_GAP))
+                .cursor(CursorStyle::Arrow)
+                .min_h(scaled(TWO_LINE_HEIGHT))
+                .child(
+                    div()
+                        .id("menu-target")
+                        .test_support()
+                        .flex()
+                        .flex_1()
+                        .min_w_0()
+                        .items_center()
+                        .gap(scaled(GROUP_GAP))
+                        .text_color(cx.theme().popover_foreground)
+                        .tooltip(move |w, cx| Tooltip::new(hint.clone()).build(w, cx))
+                        .child(
+                            div()
+                                .size(scaled(px(20.)))
+                                .flex_shrink_0()
+                                .child(match artwork {
+                                    Some(image) => div()
+                                        .id("menu-target-image")
+                                        .test_support()
+                                        .size_full()
+                                        .child(gpui_kit::img(image).size_full())
+                                        .into_any_element(),
+                                    None => Icon::new(icon)
+                                        .size_full()
+                                        .text_color(cx.theme().caret)
+                                        .into_any_element(),
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(
+                                    layout::label()
+                                        .truncate()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(name),
+                                )
+                                .when(!selection.detail.is_empty(), |el| {
+                                    el.child(
+                                        div()
+                                            .secondary_text()
+                                            .truncate()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(selection.detail.clone()),
+                                    )
+                                }),
+                        ),
+                )
+                .when(tab, |el| {
+                    let label = locale.text(text::MENU_OPEN_TAB);
+                    let button = Button::new("menu-open-tab")
+                        .ghost()
+                        .tooltip(label)
+                        .accessibility_label(label)
+                        .child(RowIcon::local(Command::OpenTab, selection.kind).render(true));
+                    el.child(selection.bind_button(button, Command::OpenTab, focus.clone()))
+                })
+        })
+        .accessibility_label(label)
+        .icon(Icon::empty().hidden().invisible())
+        .disabled(!open);
+        let selection = self.clone();
+        row.on_click(move |_, window, cx| {
+            if open {
+                selection.run(Command::Open, window, cx);
+            }
+        })
+    }
+
+    fn bind_button(&self, button: Button, command: Command, focus: FocusHandle) -> Button {
+        let keyboard = self.clone();
+        let selection = self.clone();
+        let up = focus.clone();
+        button
+            .tab_stop(true)
+            .on_action(move |_: &SelectUp, window, cx| {
+                up.focus(window, cx);
+                cx.propagate();
+            })
+            .on_action(move |_: &SelectDown, window, cx| {
+                focus.focus(window, cx);
+                cx.propagate();
+            })
+            .on_action(move |_: &Confirm, window, cx| {
+                keyboard.run(command, window, cx);
+            })
+            .on_click(move |_, window, cx| {
+                cx.stop_propagation();
+                selection.run(command, window, cx);
+            })
+    }
+
     fn toolbar(
         &self,
-        actions: &[ToolbarAction],
-        width: Pixels,
+        actions: Vec<ToolbarAction>,
+        edit: bool,
         menu_focus: FocusHandle,
     ) -> PopupMenuItem {
         let selection = self.clone();
-        let actions = actions.to_vec();
         PopupMenuItem::element(move |_, _| {
             div()
-                .id("menu-toolbar")
+                .id(if edit { "menu-edit" } else { "menu-toolbar" })
                 .test_support()
                 .flex()
                 .flex_1()
                 .min_w_0()
-                .max_w(width)
                 .gap(scaled(TIGHT_GAP))
                 .children(actions.iter().enumerate().map(|(index, action)| {
                     let ToolbarAction {
@@ -271,13 +373,12 @@ impl Selection {
                     } = *action;
                     let label = selection.locale.text(label);
                     let icon = RowIcon::local(command, selection.kind);
-                    let selection = selection.clone();
                     Button::new(("menu-action", index))
                         .ghost()
-                        .flex_grow_1()
+                        .flex_1()
                         .min_w_0()
                         .h_auto()
-                        .px(scaled(INSET))
+                        .px(scaled(TIGHT_GAP))
                         .py(scaled(INSET))
                         .cursor(CursorStyle::Arrow)
                         .disabled(!enabled)
@@ -289,196 +390,141 @@ impl Selection {
                         .child(
                             layout::label()
                                 .flex()
-                                .flex_col()
+                                .when(!edit, |el| el.flex_col())
                                 .items_center()
-                                .gap(scaled(TIGHT_GAP))
+                                .gap(scaled(if edit { ICON_GAP } else { TIGHT_GAP }))
                                 .min_w_0()
                                 .text_center()
                                 .child(icon.render(enabled))
                                 .child(label),
                         )
                         .when(enabled, |button| {
-                            let keyboard = selection.clone();
-                            let up = menu_focus.clone();
-                            let down = menu_focus.clone();
-                            button
-                                .on_action(move |_: &SelectUp, window, cx| {
-                                    up.focus(window, cx);
-                                    cx.propagate();
-                                })
-                                .on_action(move |_: &SelectDown, window, cx| {
-                                    down.focus(window, cx);
-                                    cx.propagate();
-                                })
-                                .on_action(move |_: &Confirm, window, cx| {
-                                    keyboard.run(command, window, cx);
-                                })
-                                .on_click(move |_, window, cx| {
-                                    cx.stop_propagation();
-                                    selection.run(command, window, cx);
-                                })
+                            selection.bind_button(button, command, menu_focus.clone())
                         })
                 }))
         })
-        // A hidden icon opts this row out of the popup's shared leading column.
         .icon(Icon::empty().hidden().invisible())
         .disabled(true)
     }
 
     fn child_popup(
         &self,
-        menu: PopupMenu,
+        menu: &mut Panel,
         choice: MenuChoice,
         parent: String,
-        heading: Option<String>,
         window: &Window,
-        cx: &Context<PopupMenu>,
-    ) -> PopupMenu {
+        cx: &Context<Panel>,
+    ) {
         let selection = self.clone();
         let child = cx.weak_entity();
         let started = Cell::new(false);
-        let load = PopupMenuItem::element(move |window, cx| {
-            if !started.replace(true) {
-                let selection = selection.clone();
-                let child = child.clone();
-                let heading = heading.clone();
-                let parent = parent.clone();
-                let rx = selection.actions.clone().unwrap().expand(choice);
-                let timeout = cx.background_executor().timer(LOOKUP_LIMIT);
-                window
-                    .spawn(cx, async move |cx| {
-                        let mut page = match select(
-                            std::pin::pin!(rx.recv()),
-                            std::pin::pin!(timeout),
-                        )
-                        .await
-                        {
-                            Either::Left((Ok(page), _))
-                                if page.valid_for(choice.request_id)
-                                    && !page.is_pending()
-                                    && !page.items.is_empty() =>
-                            {
-                                Some(page)
-                            }
-                            _ => None,
-                        };
-                        if let Some(page) = &mut page {
-                            let _ = selection.owner.update(cx, |view, cx| {
-                                if view
-                                    .menu_session
-                                    .as_ref()
-                                    .is_none_or(|s| s.view.entity_id() != selection.menu)
+        let load =
+            PopupMenuItem::element(move |window, cx| {
+                if !started.replace(true) {
+                    let selection = selection.clone();
+                    let child = child.clone();
+                    let parent = parent.clone();
+                    let rx = selection.actions.clone().unwrap().expand(choice);
+                    let timeout = cx.background_executor().timer(LOOKUP_LIMIT);
+                    window
+                        .spawn(cx, async move |cx| {
+                            let mut page =
+                                match select(std::pin::pin!(rx.recv()), std::pin::pin!(timeout))
+                                    .await
                                 {
-                                    return;
-                                }
-                                view.settings.context_menu.observe_children(
-                                    &parent,
-                                    &mut page.items,
-                                    selection.actions.as_ref(),
-                                    cx,
-                                );
-                                retain_visible(
-                                    &mut page.items,
-                                    &view.settings.values.hidden_menu_commands,
-                                    false,
-                                );
-                            });
-                        }
-                        let _ = child.update_in(cx, |popup, window, cx| {
-                            popup.rebuild(window, cx, |menu, window, cx| {
+                                    Either::Left((Ok(page), _))
+                                        if page.valid_for(choice.request_id)
+                                            && !page.is_pending()
+                                            && !page.items.is_empty() =>
+                                    {
+                                        Some(page)
+                                    }
+                                    _ => None,
+                                };
+                            if let Some(page) = &mut page {
+                                let _ = selection.owner.update(cx, |view, cx| {
+                                    if view.menu_session.as_ref().is_none_or(|s| {
+                                        s.view.entity_id() != selection.menu.entity_id()
+                                    }) {
+                                        return;
+                                    }
+                                    view.settings.context_menu.observe_children(
+                                        &parent,
+                                        &mut page.items,
+                                        selection.actions.as_ref(),
+                                        cx,
+                                    );
+                                    retain_visible(
+                                        &mut page.items,
+                                        &view.settings.values.hidden_menu_commands,
+                                        false,
+                                    );
+                                });
+                            }
+                            let _ = child.update_in(cx, |popup, window, cx| {
+                                let menu = popup;
                                 let items = page.as_ref().map_or(&[][..], |p| p.items.as_slice());
-                                let labels = items
-                                    .iter()
-                                    .map(|item| item.label.as_str())
-                                    .chain(heading.as_deref());
+                                let labels = items.iter().map(|item| item.label.as_str());
                                 let size = MenuSize::child(window, cx, labels);
-                                let mut menu = size.apply(menu);
-                                if let Some(title) = heading {
-                                    let wrap = size.wrap(window, &title);
-                                    menu = menu.item(command_row(
-                                        title,
+                                menu.reset(&size);
+
+                                if let Some(page) = page.filter(|p| !p.items.is_empty()) {
+                                    selection.append(menu, &page.items, &size, window, cx);
+                                } else {
+                                    let label = selection.locale.text(text::MENU_UNAVAILABLE);
+                                    menu.item(command_row(
+                                        label.into(),
                                         false,
                                         false,
                                         RowIcon::Empty,
-                                        wrap,
+                                        None,
                                         RowHint::None,
                                     ));
                                 }
-                                let Some(page) = page.filter(|p| !p.items.is_empty()) else {
-                                    return menu
-                                        .label(selection.locale.text(text::MENU_UNAVAILABLE));
-                                };
-                                selection.append(menu, &page.items, &size, window, cx)
+                                if menu.focus_handle(cx).is_focused(window) {
+                                    menu.step(true, cx);
+                                }
+                                cx.notify();
                             });
-                        });
-                    })
-                    .detach();
-            }
-            layout::label().child(selection.locale.text(text::MENU_LOADING))
-        });
-        MenuSize::child(window, cx, std::iter::empty())
-            .apply(menu)
-            .item(load.disabled(true))
+                        })
+                        .detach();
+                }
+                layout::label().child(selection.locale.text(text::MENU_LOADING))
+            });
+        menu.reset(&MenuSize::child(window, cx, std::iter::empty()));
+        menu.item(load.disabled(true));
     }
 
     fn append(
         &self,
-        mut menu: PopupMenu,
+        menu: &mut Panel,
         items: &[MenuItem],
         size: &MenuSize,
         window: &mut Window,
-        cx: &mut Context<PopupMenu>,
-    ) -> PopupMenu {
+        cx: &mut Context<Panel>,
+    ) {
         for item in items {
-            let Some(choice) = item.choice.filter(|c| c.request_id == self.menu.as_u64()) else {
+            let Some(choice) = item
+                .choice
+                .filter(|c| c.request_id == self.menu.entity_id().as_u64())
+            else {
                 continue;
             };
             let label = item.label.clone();
             let wrap = size.wrap(window, &label);
-            if item.separator_before {
-                menu = menu.separator()
+            if item.separator_before && !menu.in_extensions() {
+                menu.separator()
             }
+            let icon = self.icon(item, choice, cx);
             if item.submenu && item.enabled && self.actions.is_some() {
-                // The child is constructed now but first rendered only when its row opens.
-                let selection = self.clone();
-                let icon = artwork::submenu_icon(item);
                 let parent = item.visibility_key.clone();
-                // The kit keeps submenu triggers on a single line. For an
-                // oversized trigger expose the full caption inside the child.
-                let heading = wrap.map(|_| label.clone());
-                menu = menu.submenu_with_icon(
-                    Some(icon),
-                    label,
-                    window,
-                    cx,
-                    move |menu, window, cx| {
-                        platform::redraw_on_change(&cx.entity(), window, cx);
-                        selection.child_popup(
-                            menu,
-                            choice,
-                            parent.clone(),
-                            heading.clone(),
-                            window,
-                            cx,
-                        )
-                    },
-                );
+                let trigger = command_row(label, true, item.checked, icon, wrap, RowHint::None);
+                menu.branch(trigger, window, cx, |child, window, cx| {
+                    self.child_popup(child, choice, parent, window, cx);
+                });
             } else {
-                // Partial snapshots retain their original token. Reuse a live
-                // row's artwork instead of decoding it again on every rebuild.
-                let icon = if cx.entity_id() == self.menu {
-                    self.icons
-                        .borrow_mut()
-                        .entry(choice.token)
-                        .or_insert_with(|| {
-                            RowIcon::provided(item, choice, self.actions.as_ref(), cx)
-                        })
-                        .clone()
-                } else {
-                    RowIcon::provided(item, choice, self.actions.as_ref(), cx)
-                };
                 let focus = menu.focus_handle(cx);
-                menu = menu.item(if item.provisional && item.preview_slot != 0 {
+                menu.item(if item.provisional && item.preview_slot != 0 {
                     self.live_slot(item.preview_slot, label, item.checked, icon, wrap, focus)
                 } else {
                     self.row(
@@ -491,126 +537,140 @@ impl Selection {
                     )
                 });
             }
+            menu.decorate_extension(item);
         }
-        menu
+    }
+
+    fn icon(&self, item: &MenuItem, choice: MenuChoice, cx: &Context<Panel>) -> RowIcon {
+        let icon = RowIcon::provided(item, choice, self.actions.as_ref(), cx);
+        if cx.entity_id() == self.menu.entity_id() {
+            self.icons.borrow_mut().remember(item, choice, &icon);
+        }
+        icon
     }
 }
 
 impl Contents {
     pub(super) fn append_to(
-        &mut self,
-        view: &Entity<PopupMenu>,
+        &self,
+        view: &Entity<Panel>,
         start: usize,
         selection: &Selection,
         window: &mut Window,
         cx: &mut App,
     ) {
         let rows = &self.shown[start..];
-        let size = MenuSize::measure(
-            window,
-            cx,
-            self.width,
-            rows.iter().map(|row| row.label.as_str()),
-        )
-        .with_footer(window);
-        self.width = size.width;
-        // The kit's builder takes ownership of the menu. Borrow an empty
-        // value during the swap: rebuilding would clear keyboard selection
-        // and destroy any open submenu. Only the original view is displayed.
-        PopupMenu::build(window, cx, |spare, window, cx| {
-            view.update(cx, |popup, cx| {
-                let menu = std::mem::replace(popup, spare);
-                let menu = selection.append(size.apply(menu), rows, &size, window, cx);
-                cx.notify();
-                std::mem::replace(popup, menu)
-            })
+        view.update(cx, |menu, cx| {
+            let size = menu.extension_size(window, cx, rows);
+            menu.resize(&size);
+            selection.append(menu, rows, &size, window, cx);
+            cx.notify();
         });
     }
 
     pub(super) fn render(
-        &mut self,
+        &self,
         selection: &Selection,
-        mut menu: PopupMenu,
+        pins: &[String],
+        menu: &mut Panel,
         window: &mut Window,
-        cx: &mut Context<PopupMenu>,
-    ) -> PopupMenu {
-        let mut rows = self
+        cx: &mut Context<Panel>,
+    ) {
+        let locale = selection.locale;
+        let mut immediate = self
             .groups
             .first()
             .map(|_| self.provider_rows(0).cloned().collect::<Vec<_>>())
             .unwrap_or_default();
-        rows.extend_from_slice(&self.shown);
-        let toolbar: Vec<_> = self
+        retain_visible(&mut immediate, &self.hidden, false);
+        let (edit, clipboard): (Vec<_>, Vec<_>) = self
             .toolbar
             .iter()
             .copied()
-            .filter(|item| command_visible(&self.hidden, item.label.id()))
-            .collect();
+            .filter(|a| command_visible(&self.hidden, a.label.id()))
+            .partition(ToolbarAction::edit);
         let first: Vec<_> = self
             .first
             .iter()
             .copied()
             .filter(|(name, _)| command_visible(&self.hidden, name.id()))
             .collect();
-        retain_visible(&mut rows, &self.hidden, !first.is_empty());
-        let labels = first
-            .iter()
-            .map(|(name, _)| selection.locale.text(*name))
-            .chain(rows.iter().map(|i| i.label.as_str()));
-        let any = !toolbar.is_empty() || !first.is_empty() || !rows.is_empty();
+        let open = first.iter().any(|(_, c)| matches!(c, Command::Open));
+        let tab = first.iter().any(|(_, c)| matches!(c, Command::OpenTab));
+        let any =
+            !clipboard.is_empty() || !edit.is_empty() || !first.is_empty() || !immediate.is_empty();
         let status = self
             .status()
-            .or_else(|| (!any && self.pending == 0).then_some(text::MENU_UNAVAILABLE))
-            .map(|message| selection.locale.text(message));
-        let toolbar_labels = toolbar
+            .or_else(|| {
+                (!any && self.shown.is_empty() && self.pending == 0)
+                    .then_some(text::MENU_UNAVAILABLE)
+            })
+            .map(|message| locale.text(message));
+        let toolbar_width =
+            layout::toolbar_width(window, clipboard.iter().map(|a| locale.text(a.label)));
+        let labels = first
             .iter()
-            .map(|action| selection.locale.text(action.label));
-        let toolbar_width = layout::toolbar_width(window, toolbar_labels);
-        let size = MenuSize::root(window, cx, toolbar_width, labels.chain(status));
-        let size = if self.groups.len() > 1 {
-            size.with_footer(window)
-        } else {
-            size
-        };
-        self.width = size.width;
+            .map(|(name, _)| locale.text(*name))
+            .chain(immediate.iter().map(|i| i.label.as_str()));
+        let primary = MenuSize::primary(window, cx, toolbar_width, labels);
+        menu.reset(&primary);
         let focus = menu.focus_handle(cx);
-        menu = size.apply(menu);
-        if !toolbar.is_empty() {
-            menu = menu.item(selection.toolbar(&toolbar, toolbar_width, focus));
-            if !first.is_empty() || !rows.is_empty() {
-                menu = menu.separator();
-            }
+        if open
+            || tab
+            || (any && matches!(selection.kind, MenuKind::Selection | MenuKind::Background))
+        {
+            menu.item(selection.header(open, tab, focus.clone()));
         }
-        for &(message, command) in &first {
-            let label = selection.locale.text(message);
-            let enabled = match command {
-                Command::File(FileAction::Paste) => selection.can_paste,
-                Command::Analyze => selection.can_analyze,
-                _ => true,
-            };
-            menu = menu.item(selection.row(
+        if !clipboard.is_empty() {
+            menu.group(|menu| menu.item(selection.toolbar(clipboard, false, focus.clone())));
+        }
+        if !edit.is_empty() {
+            menu.group(|menu| menu.item(selection.toolbar(edit, true, focus)));
+        }
+        let local = |menu: &mut Panel, name: Message, command, window: &Window| {
+            let label = locale.text(name);
+            menu.item(selection.row(
                 label.into(),
-                enabled,
+                true,
                 false,
                 command,
                 RowIcon::local(command, selection.kind),
-                size.wrap(window, label),
+                primary.wrap(window, label),
             ));
-        }
-        menu = selection.append(menu, &rows, &size, window, cx);
-        if let Some(label) = status {
-            if any {
-                menu = menu.separator();
+        };
+        let mut locations = Vec::new();
+        menu.group(|menu| {
+            for (label, command) in first {
+                match command {
+                    Command::Open | Command::OpenTab => {}
+                    Command::Pin | Command::Unpin | Command::Wrap { .. } => {
+                        locations.push((label, command))
+                    }
+                    _ => local(menu, label, command, window),
+                }
             }
-            menu = menu.item(command_row(
-                label.into(),
-                false,
-                false,
-                RowIcon::Empty,
-                size.wrap(window, label),
-                RowHint::None,
-            ));
+            selection.append(menu, &immediate, &primary, window, cx);
+        });
+        menu.group(|menu| {
+            for (label, command) in locations {
+                local(menu, label, command, window);
+            }
+        });
+        if let Some(label) = status {
+            menu.group(|menu| {
+                menu.item(command_row(
+                    label.into(),
+                    false,
+                    false,
+                    RowIcon::Empty,
+                    primary.wrap(window, label),
+                    RowHint::None,
+                ))
+            });
         }
-        menu
+        menu.begin_extensions(selection, pins, window, cx);
+        let size = menu.extension_size(window, cx, &self.shown);
+        menu.resize(&size);
+        selection.append(menu, &self.shown, &size, window, cx);
     }
 }

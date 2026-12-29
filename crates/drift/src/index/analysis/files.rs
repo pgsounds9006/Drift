@@ -38,28 +38,26 @@ impl LocalIndex {
         if id == 0 {
             self.reader.root_object_id()
         } else {
-            Some(&self.store.entries.get(&id)?.object_id)
+            Some(&self.engine.entry(id)?.object_id)
         }
     }
 
     // This is a historical read. Polling would advance the very generation
     // the tab asked for. Never keep an index lock across filesystem I/O.
     fn direct_files(&self, request: &Request, tx: &Sender<Reply>) -> Option<Reply> {
-        if request.revision.as_ref()? != &self.revision {
+        if request.revision.as_ref()? != self.engine.revision() {
             return None;
         }
-        let id = self
-            .store
-            .folder_id(request.path.strip_prefix(&self.root).ok()?)?;
+        let id = self.folder_id(request.path.strip_prefix(&self.root).ok()?)?;
         if self.folder_object(id)? != request.object {
             return None;
         }
         let mut files = Vec::new();
-        for key in &self.store.folders.get(&id)?.files {
+        for row in self.engine.members(id) {
             if tx.is_closed() {
                 return Some(Err(Failure::Changed));
             }
-            include(&mut files, self.store.entries.get(key)?);
+            include(&mut files, row);
         }
         Some(request.verify(files))
     }

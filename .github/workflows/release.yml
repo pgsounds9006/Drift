@@ -261,7 +261,7 @@ jobs:
           $head = gh api "repos/$env:GITHUB_REPOSITORY/commits/main" --jq .sha
           if ($head -cne $env:GITHUB_SHA) { throw 'Public main changed since confirmation.' }
           if ($env:PRODUCT -ceq 'Drift') {
-              $assets = @("$env:STAGE/DriftSetup.exe", "$env:STAGE/latest.pb")
+              $assets = @("$env:STAGE/DriftSetup.exe", "$env:STAGE/notes.pb", "$env:STAGE/latest.pb")
               $latest = '--latest'
           } else {
               $assets = @("$env:STAGE/drift-mcp.exe", "$env:STAGE/drift-mcp.exe.sig", "$env:STAGE/LICENSE")

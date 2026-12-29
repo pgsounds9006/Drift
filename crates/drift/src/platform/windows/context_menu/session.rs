@@ -8,7 +8,7 @@ use std::{collections::HashMap, time::Instant};
 #[derive(Clone)]
 enum Binding {
     Local(ShellAction),
-    PreviewOnly,
+    PreviewOnly(Option<Arc<icons::Artwork>>),
     Selected(execution::Selected),
     Remote {
         target: Target,
@@ -133,9 +133,9 @@ impl Commands {
         } else if prediction::accepts_preview(siblings, hint) {
             remote(Target::Predicted(hint.clone()))
         } else {
-            Binding::PreviewOnly
+            Binding::PreviewOnly(hint.icon.clone())
         };
-        let preview_only = matches!(binding, Binding::PreviewOnly);
+        let preview_only = matches!(binding, Binding::PreviewOnly(_));
         let choice = self.register(binding);
         let (visibility_key, settings_label) = self.names.describe(hint);
         MenuItem {
@@ -185,7 +185,8 @@ impl MenuActions for Commands {
     fn icon(&self, choice: MenuChoice) -> Option<MenuBitmap> {
         match self.binding(choice)? {
             Binding::Selected(command) => command.hint().icon.as_ref()?.resolve(),
-            Binding::Remote {
+            Binding::PreviewOnly(Some(icon))
+            | Binding::Remote {
                 icon: Some(icon), ..
             } => icon.resolve(),
             _ => None,
@@ -194,7 +195,7 @@ impl MenuActions for Commands {
 
     fn invoke(&self, choice: MenuChoice) -> Result<OpenReply, ActionError> {
         match self.take(choice).ok_or(ActionError::ExpiredChoice)? {
-            Binding::PreviewOnly => Err(ActionError::Disabled),
+            Binding::PreviewOnly(_) => Err(ActionError::Disabled),
             Binding::Local(action) => {
                 run_shell(action, self.path.clone().ok_or(ActionError::InvalidInput)?)
             }
@@ -240,7 +241,7 @@ impl MenuActions for Commands {
                 ActionError::ExpiredChoice
             }
             Some(Binding::Local(_) | Binding::Selected(_)) => ActionError::NoSubmenu,
-            None | Some(Binding::PreviewOnly) => ActionError::ExpiredChoice,
+            None | Some(Binding::PreviewOnly(_)) => ActionError::ExpiredChoice,
         };
         let _ = tx.try_send(MenuPage::failed(choice.request_id, failure));
         rx

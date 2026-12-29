@@ -93,11 +93,19 @@ impl SelectionArea {
     }
 }
 
-// A press outside the pickup zone may become a click or an area, never
-// both. The gesture ends with its listing, independently of a file drag.
+// A click and a pickup can refer to different entries. Keep both identities
+// until the gesture resolves, even when the visible order changes.
+struct PickupPress {
+    origin: ListingOrigin,
+    ordinal: u64,
+    background: bool,
+    hit: Option<crate::search::Hit>,
+}
+
 #[derive(Default)]
 pub(crate) struct RowGesture {
     pressed: Option<EntryPress>,
+    pickup: Option<PickupPress>,
     area: Option<SelectionArea>,
 }
 
@@ -110,11 +118,12 @@ enum AreaEvent {
 impl RowGesture {
     pub(crate) fn cancel(&mut self) {
         self.area = None;
-        self.pressed = None;
+        self.cancel_press();
     }
 
     pub(crate) fn cancel_press(&mut self) {
         self.pressed = None;
+        self.pickup = None;
     }
 
     pub(crate) fn forget(&mut self, removed: &std::collections::HashSet<u64>) {
@@ -126,7 +135,14 @@ impl RowGesture {
             .and_then(|p| p.ordinal)
             .is_some_and(|n| removed.contains(&n))
         {
-            self.cancel_press();
+            self.pressed = None;
+        }
+        if self
+            .pickup
+            .as_ref()
+            .is_some_and(|p| removed.contains(&p.ordinal))
+        {
+            self.pickup = None;
         }
     }
 
@@ -135,7 +151,11 @@ impl RowGesture {
     }
 
     pub(super) fn pressed(&self) -> bool {
-        self.pressed.is_some()
+        self.pressed.is_some() || self.pickup.is_some()
+    }
+
+    pub(super) fn clicked_row(&self) -> Option<u64> {
+        self.pressed.and_then(|press| press.ordinal)
     }
 
     pub(super) fn press(&mut self, key: EntryPress) {
@@ -155,13 +175,7 @@ impl RowGesture {
         origin: ListingOrigin,
         listing: &mut Listing,
         event: &MouseDownEvent,
-        fallback_click: Option<EntryPress>,
     ) -> bool {
-        if self.pressed() {
-            return false;
-        }
-        // The row outside its pickup zone can still receive an ordinary click.
-        self.pressed = fallback_click;
         listing.reveal = None;
         let press = EntryPress {
             request_id: listing.displayed.sequence(),
@@ -246,17 +260,13 @@ impl Explorer {
 
     pub(super) fn press_area(
         &mut self,
-        fallback_click: Option<EntryPress>,
         event: &MouseDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let origin = self.tabs.origin();
         let listing = self.tabs.listing_mut(origin.tab()).unwrap();
-        if self
-            .gesture
-            .begin_area(origin, listing, event, fallback_click)
-        {
+        if self.gesture.begin_area(origin, listing, event) {
             self.focus.focus(window, cx);
             cx.notify();
         }
@@ -266,6 +276,16 @@ impl Explorer {
     // so native pointer capture also covers coordinates outside the client.
     pub(super) fn area_input(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
         let release = cx.listener(|this, event: &MouseUpEvent, _, cx| {
+            if let Some(pickup) = this.gesture.pickup.take()
+                && pickup.origin == this.tabs.origin()
+                && pickup.background
+                && !event.modifiers.control
+                && !event.modifiers.shift
+            {
+                // A click in the strip below the last row is still background.
+                this.tabs.active_mut().clear_selection();
+                cx.notify();
+            }
             this.track_area(AreaEvent::Release(event.position), cx);
         });
         let motion = self.gesture.selecting().then(|| {
@@ -306,40 +326,62 @@ impl Explorer {
         }
     }
 
-    pub(super) fn entry_source(
-        &self,
-        element: Stateful<Div>,
-        path: &Path,
-        press: EntryPress,
-        directory: bool,
-        cx: &Context<Self>,
-    ) -> Stateful<Div> {
-        let origin = self.tabs.origin();
-        Self::file_source(
-            element,
-            cx,
-            directory && self.tree.can_pin(path),
-            move |view| {
-                if view.tabs.origin() != origin {
-                    return None;
-                }
-                let items = view.pick_entries(press)?;
-                view.active().map_selection(
-                    &items,
-                    || view.current_path(),
-                    |path, row| row.target(&path),
-                )
-            },
-        )
+    pub(super) fn arm_pickup(&mut self, ordinal: u64) {
+        let hit = match self.active().search() {
+            Some(search) => {
+                let Some(row) = search.hit(ordinal as usize) else {
+                    return;
+                };
+                Some(row.item.clone())
+            }
+            None => None,
+        };
+        self.gesture.pickup = Some(PickupPress {
+            origin: self.tabs.origin(),
+            ordinal,
+            hit,
+            background: self.gesture.pressed.is_none(),
+        });
     }
 
-    pub(super) fn pick_entries(&mut self, press: EntryPress) -> Option<EntrySelection> {
-        if !self.gesture.claim(press) {
+    pub(super) fn take_pickup(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Option<Vec<drift_core::v1::ItemTarget>> {
+        let pickup = self.gesture.pickup.take()?;
+        if pickup.origin != self.tabs.origin() {
             return None;
         }
-        match self.active().selection.begin_drag(press)?.intent? {
-            Intent::Items(items) => Some(items),
-            _ => None,
+        let list = self.active();
+        let press = EntryPress {
+            request_id: list.displayed.sequence(),
+            ordinal: Some(pickup.ordinal),
+        };
+        let Intent::Items(selection) = list.selection.begin_drag(press)?.intent? else {
+            return None;
+        };
+        // Resolve the complete drag selection before publishing it. A stale
+        // search page or a vanished file must not alter the previous selection.
+        let targets = if let Some(hit) = pickup.hit {
+            list.search()?
+                .drag_items(pickup.ordinal as usize, &hit, &selection)?
+        } else {
+            list.map_selection(
+                &selection,
+                || self.current_path(),
+                |path, row| row.target(&path),
+            )?
+        };
+        if targets.len() != selection.ordinals.len() {
+            return None;
         }
+        if list.selection != selection {
+            let listing = self.tabs.active_mut();
+            listing.cancel_restore();
+            listing.reveal = None;
+            listing.commit_selection(selection);
+            cx.notify();
+        }
+        Some(targets)
     }
 }

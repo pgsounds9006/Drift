@@ -9,6 +9,7 @@ mod item_list;
 mod keys;
 mod pages;
 mod panes;
+mod pickup;
 mod search;
 mod selection;
 mod sidebar;
@@ -449,7 +450,7 @@ impl Explorer {
         space
             .on_mouse_down(
                 MouseButton::Right,
-                self.menu_for(folder, Target::Background, cx),
+                self.menu_for(folder, Target::Background, Probe::Folder, cx),
             )
             .on_mouse_down(
                 MouseButton::Left,
@@ -463,7 +464,7 @@ impl Explorer {
             )
     }
 
-    fn status(&self, retry_pages: bool) -> String {
+    fn status(&self, retry_pages: bool, cx: &Context<Self>) -> String {
         if self.page.is_some() {
             return self.locale.text(text::TABS_BACK_STATUS).into();
         }
@@ -487,6 +488,12 @@ impl Explorer {
         } else {
             text::item_count(self.locale, view.rows.len())
         };
+        if view.search().is_some()
+            && let Some(summary) = self.search_coverage(cx)
+        {
+            status.push_str("   ·   ");
+            status.push_str(&summary);
+        }
         let count = self.indicated_selection().ordinals.len();
         if count > 0 {
             status.push_str("   ·   ");
@@ -631,7 +638,7 @@ impl Explorer {
             })
             .on_mouse_down(
                 MouseButton::Right,
-                self.menu_for(folder.clone(), Target::Background, cx),
+                self.menu_for(folder.clone(), Target::Background, Probe::Folder, cx),
             )
             .child(self.folder_header(&table, p, cx));
         if listing.rows.is_empty() {
@@ -821,7 +828,7 @@ impl Render for Explorer {
             .mb(status_height)
             .overflow_hidden();
         let workspace = if let Some(page) = self.page {
-            workspace.child(self.page_view(page, p, window, cx))
+            workspace.child(self.page_view(page, viewport.width - panes.tabs, p, window, cx))
         } else if let Some(analysis) = self.active().analysis() {
             workspace
                 .child(self.analysis_view(analysis, p, panes.tree, file_width, cx))
@@ -860,7 +867,7 @@ impl Render for Explorer {
                     .secondary_text()
                     .text_color(p.dim)
                     .when_some(analysis, |bar, a| bar.children(self.analysis_total(a, p)))
-                    .child(status_text("status-text", self.status(retry_pages)).test_support())
+                    .child(status_text("status-text", self.status(retry_pages, cx)).test_support())
                     .when(retry_pages, |bar| {
                         bar.child(
                             Button::new("retry-pages")
@@ -885,7 +892,6 @@ impl Render for Explorer {
                         bar.child(self.transfer_status(p))
                     })
                     .when_some(self.feedback.notice(), |el, notice| match notice {
-                        Notice::SearchHint => el,
                         Notice::Message(message) => {
                             el.child(status_text("notice-text", self.locale.text(message)))
                         }
@@ -914,19 +920,6 @@ impl Render for Explorer {
             // Let the resize handle take precedence over title-bar dragging and the status bar.
             .child(self.divider(Divider::Tabs, tab_edge, p.design, cx))
             .when(
-                matches!(self.feedback.notice(), Some(Notice::SearchHint)),
-                |root| {
-                    root.when_some(self.search_tip(), |root, tip| {
-                        root.child(deferred(
-                            anchored()
-                                .position(point(panes.tabs - px(46.), p.title_height() - px(22.)))
-                                .snap_to_window_with_margin(INSET)
-                                .child(tip().build(window, cx)),
-                        ))
-                    })
-                },
-            )
-            .when(
                 self.add_menu.visible() && self.page.is_none() && self.menu_session.is_none(),
                 |root| root.child(self.add_popup(p, cx)),
             )
@@ -939,7 +932,7 @@ impl Render for Explorer {
                         anchored()
                             .position(session.position)
                             .snap_to_window_with_margin(GROUP_GAP)
-                            .child(session.popup(self.locale, cx)),
+                            .child(session.view.clone()),
                     )
                     .with_priority(base::POPUP_PRIORITY)
                     .beyond_window(),

@@ -1,46 +1,99 @@
 //! Popup-scoped images. A late result only repaints its own row and never
 //! rebuilds the menu, resets the selection or changes a command binding.
+mod color;
+use color::ColorIcon;
 use std::{cell::OnceCell, rc::Rc, sync::Arc};
 
 use drift_core::v1::{
     MenuBitmap, MenuChoice, MenuItem, MenuKind, MenuSymbol, menu_item::Icon as Source,
 };
 use gpui_kit::{
-    Context, Div, RenderImage,
-    assets::IconName,
-    base::TestSupportExt,
-    component::{Icon, menu::PopupMenu},
-    div, img,
-    prelude::*,
-    px,
+    Context, Div, RenderImage, assets::IconName, base::TestSupportExt, component::Icon, div, img,
+    prelude::*, px,
 };
 use image::RgbaImage;
 
-use super::{Command, MenuActions};
+use super::{Command, MenuActions, Panel};
 use crate::{
     explorer::FileAction,
     localization::{Message, text},
     theme::tokens::{ICON_SIZE, scaled},
 };
 
+// A label can name unrelated commands. Only a shared visibility key or a
+// provider-assigned slot in this popup may complete an empty image.
+#[derive(PartialEq, Eq, Hash)]
+enum Slot {
+    Named(String, bool),
+    Local(u64),
+}
+
+impl Slot {
+    fn of(row: &MenuItem, choice: MenuChoice) -> Self {
+        if !row.visibility_key.is_empty() {
+            Self::Named(row.visibility_key.clone(), row.submenu)
+        } else if row.preview_slot != 0 {
+            Self::Local(row.preview_slot)
+        } else {
+            Self::Local(choice.token)
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct MissingIcons(std::collections::HashMap<Slot, RowIcon>);
+
+impl MissingIcons {
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub(super) fn remember(&mut self, row: &MenuItem, choice: MenuChoice, icon: &RowIcon) {
+        if row.icon.is_none() {
+            self.0.insert(Slot::of(row, choice), icon.clone());
+        }
+    }
+
+    pub(super) fn confirm(
+        &mut self,
+        rows: &[MenuItem],
+        actions: Option<&Arc<dyn MenuActions>>,
+        cx: &mut Context<Panel>,
+    ) {
+        for row in rows {
+            if !row.provisional
+                && matches!(row.icon, Some(Source::Bitmap(_) | Source::Deferred(_)))
+                && let Some(choice) = row.choice
+                && let Some(icon) = self.0.remove(&Slot::of(row, choice))
+            {
+                icon.supply(row, choice, actions, cx);
+                cx.notify();
+            }
+        }
+    }
+}
+
 // The popup and the settings page draw the same artwork in the same slot.
 #[derive(Clone)]
 pub(crate) enum RowIcon {
     Symbol(IconName),
-    Pixels(Rc<OnceCell<Arc<RenderImage>>>),
+    Color(ColorIcon),
+    Pixels {
+        image: Rc<OnceCell<Arc<RenderImage>>>,
+        submenu: bool,
+    },
     Empty,
 }
 
 impl RowIcon {
-    // Pixels a provider already copied, decoded once by the caller that keeps them.
-    pub(crate) fn bitmap(bitmap: MenuBitmap) -> Self {
+    pub(crate) fn extension(bitmap: Option<&MenuBitmap>, submenu: bool) -> Self {
         let slot = Rc::new(OnceCell::new());
-        match render_image(bitmap) {
-            Some(image) => {
-                let _ = slot.set(image);
-                Self::Pixels(slot)
-            }
-            None => Self::Empty,
+        if let Some(image) = bitmap.cloned().and_then(render_image) {
+            let _ = slot.set(image);
+        }
+        Self::Pixels {
+            image: slot,
+            submenu,
         }
     }
 
@@ -50,7 +103,7 @@ impl RowIcon {
 
     pub(crate) fn image(&self) -> Option<Arc<RenderImage>> {
         match self {
-            Self::Pixels(image) => image.get().cloned(),
+            Self::Pixels { image, .. } => image.get().cloned(),
             _ => None,
         }
     }
@@ -60,7 +113,7 @@ impl RowIcon {
             Command::Open if kind == MenuKind::Folder => IconName::FolderOpen,
             Command::Open => IconName::ExternalLink,
             Command::OpenTab => IconName::SquarePlus,
-            Command::Analyze => IconName::ChartPie,
+            Command::Analyze => return Self::Color(ColorIcon::Usage),
             Command::Reveal => IconName::FolderOpen,
             Command::NewFolder => IconName::FolderPlus,
             Command::File(action) => match action {
@@ -73,9 +126,17 @@ impl RowIcon {
             },
             Command::Pin => IconName::Pin,
             Command::Unpin => IconName::PinOff,
-            Command::Wrap { .. } => IconName::Layers,
+            Command::Wrap { section, .. } => return Self::location(section),
             Command::Refresh => IconName::RefreshCw,
             Command::Run(_) => return Self::Empty,
+        })
+    }
+
+    pub(super) fn location(section: bool) -> Self {
+        Self::Color(if section {
+            ColorIcon::Section
+        } else {
+            ColorIcon::Group
         })
     }
 
@@ -83,21 +144,44 @@ impl RowIcon {
         item: &MenuItem,
         choice: MenuChoice,
         actions: Option<&Arc<dyn MenuActions>>,
-        cx: &Context<PopupMenu>,
+        cx: &Context<Panel>,
     ) -> Self {
-        let slot = Rc::new(OnceCell::new());
+        if let Some(Source::Symbol(code)) = item.icon.as_ref()
+            && let Some(name) = symbol(*code)
+        {
+            return Self::Symbol(name);
+        }
+        let icon = Self::extension(None, item.submenu);
+        icon.supply(item, choice, actions, cx);
+        icon
+    }
+
+    // A preview can arrive with no image. A later, identified row may
+    // populate its slot without replacing the original command binding.
+    fn supply(
+        &self,
+        item: &MenuItem,
+        choice: MenuChoice,
+        actions: Option<&Arc<dyn MenuActions>>,
+        cx: &Context<Panel>,
+    ) {
+        let Self::Pixels { image: slot, .. } = self else {
+            return;
+        };
+        if slot.get().is_some() {
+            return;
+        }
         match item.icon.as_ref() {
-            Some(Source::Symbol(code)) => return symbol(*code).map_or(Self::Empty, Self::Symbol),
             Some(Source::Bitmap(bitmap)) => {
                 if let Some(image) = render_image(bitmap.clone()) {
-                    install(&slot, image, cx);
+                    install(slot, image, cx);
                 }
             }
             Some(Source::Deferred(_)) => {
                 let Some(actions) = actions.cloned() else {
-                    return Self::Empty;
+                    return;
                 };
-                let weak = Rc::downgrade(&slot);
+                let weak = Rc::downgrade(slot);
                 cx.spawn(async move |popup, cx| {
                     if weak.strong_count() == 0 {
                         return;
@@ -115,16 +199,28 @@ impl RowIcon {
                 })
                 .detach();
             }
-            None => return Self::Empty,
+            _ => {}
         }
-        Self::Pixels(slot)
     }
 
     pub(crate) fn render(&self, enabled: bool) -> Div {
         let slot = div().size(scaled(ICON_SIZE)).flex_shrink_0();
         match self {
             Self::Symbol(name) => slot.child(Icon::new(*name).size_full()),
-            Self::Pixels(_) => slot.when_some(self.image(), |slot, image| {
+            Self::Color(icon) => slot
+                .opacity(if enabled { 1. } else { 0.5 })
+                .child(icon.render()),
+            Self::Pixels {
+                image,
+                submenu: true,
+            } if image.get().is_none() => slot.child(
+                div()
+                    .id("menu-submenu-default")
+                    .test_support()
+                    .size_full()
+                    .child(Icon::new(IconName::Layers).size_full()),
+            ),
+            Self::Pixels { .. } => slot.when_some(self.image(), |slot, image| {
                 slot.child(
                     div()
                         .id("menu-bitmap")
@@ -169,13 +265,7 @@ pub(super) fn builtin_icon(message: Message) -> RowIcon {
     } else if message == text::MENU_UNPIN {
         RowIcon::local(Command::Unpin, MenuKind::Folder)
     } else if message == text::WRAP_SECTION || message == text::WRAP_GROUP {
-        RowIcon::local(
-            Command::Wrap {
-                id: 0,
-                section: false,
-            },
-            MenuKind::Folder,
-        )
+        RowIcon::location(message == text::WRAP_SECTION)
     } else if message == text::MENU_PROPERTIES {
         RowIcon::shell(MenuSymbol::Properties)
     } else {
@@ -183,7 +273,7 @@ pub(super) fn builtin_icon(message: Message) -> RowIcon {
     }
 }
 
-fn install(slot: &OnceCell<Arc<RenderImage>>, image: Arc<RenderImage>, cx: &Context<PopupMenu>) {
+fn install(slot: &OnceCell<Arc<RenderImage>>, image: Arc<RenderImage>, cx: &Context<Panel>) {
     let _ = slot.set(image.clone());
     cx.on_release(move |_, app| app.drop_image(image, None))
         .detach();
@@ -195,14 +285,6 @@ fn symbol(code: i32) -> Option<IconName> {
         MenuSymbol::Properties => Some(IconName::Info),
         MenuSymbol::Unspecified => None,
     }
-}
-
-pub(super) fn submenu_icon(item: &MenuItem) -> Icon {
-    let name = match item.icon {
-        Some(Source::Symbol(code)) => symbol(code),
-        _ => None,
-    };
-    Icon::new(name.unwrap_or(IconName::Layers)).size(scaled(ICON_SIZE))
 }
 
 fn render_image(bitmap: MenuBitmap) -> Option<Arc<RenderImage>> {

@@ -5,9 +5,9 @@ fn launch_hint(locale: Locale, assigned: bool, cx: &App) -> Note<'static> {
     use drift_core::v1::RegistrationState as State;
     match crate::lifetime::tray(cx).map(|tray| tray.activation_status()) {
         Some(State::RepairRequired) => Note::Error(locale.text(text::KEYBOARD_LAUNCH_FAILED)),
-        _ if !assigned => Note::Hint(locale.text(text::KEYBOARD_LAUNCH_DISABLED)),
-        None => Note::Hint(locale.text(text::KEYBOARD_LAUNCH_QUICK)),
-        Some(State::On) => Note::Hint(locale.text(text::KEYBOARD_LAUNCH_ACTIVE)),
+        _ if !assigned => Note::Hint(locale.text(text::KEYBOARD_LAUNCH_DISABLED).into()),
+        None => Note::Hint(locale.text(text::KEYBOARD_LAUNCH_QUICK).into()),
+        Some(State::On) => Note::Hint(locale.text(text::KEYBOARD_LAUNCH_ACTIVE).into()),
         Some(State::Conflict) => Note::Error(locale.text(text::KEYBOARD_LAUNCH_CONFLICT)),
         Some(_) => Note::Error(locale.text(text::KEYBOARD_LAUNCH_FAILED)),
     }

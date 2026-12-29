@@ -1,0 +1,196 @@
+//! One collection owns its database connection and observed tree. Only
+//! the manager can change registrations or publish what was observed.
+use super::*;
+
+pub(super) struct Scan {
+    db: Checkpoint,
+    binding: Vec<u8>,
+    policy: CollectRegisteredIndex,
+    work: Work,
+    live: Option<Arc<Mutex<LocalIndex>>>,
+    progress: Arc<Progress>,
+    success: Option<i64>,
+}
+
+pub(super) struct Completed {
+    pub index: Arc<Mutex<LocalIndex>>,
+    pub observation: Observation,
+}
+
+impl Manager {
+    pub(super) fn prepare(
+        &mut self,
+        key: Uuid,
+        loc: &Location,
+        work: Work,
+        progress: Arc<Progress>,
+    ) -> Result<Scan, Problem> {
+        progress.check()?;
+        let folder = root(loc);
+        let binding = binding(&self.catalog.profile, loc);
+        self.catalog.ensure_data()?;
+        let file = self.catalog.file(key);
+        let db = match Checkpoint::open(&file) {
+            Err(Error::Corrupt) => {
+                self.catalog.remove_data(key)?;
+                Checkpoint::open(&file)?
+            }
+            other => other?,
+        };
+
+        let live = self.live.remove(&key).filter(|_| work == Work::Refresh);
+        let mut request = CollectIndex {
+            root: loc.root.clone(),
+            scope_id: Uuid::new_v4().as_bytes().to_vec(),
+            excluded: loc.excluded.clone(),
+            mode: Mode::Track.into(),
+        };
+        for dir in [&self.catalog.base, &self.catalog.data] {
+            if contains(&folder, dir) && !request.excluded.contains(&encode(dir)) {
+                request.excluded.push(encode(dir));
+            }
+        }
+        let policy = CollectRegisteredIndex {
+            scope: Some(request),
+            root_identity: loc.root_identity.clone(),
+            recursive: loc.recursive,
+            common: self
+                .catalog
+                .profile
+                .common
+                .as_ref()
+                .and_then(|r| r.collection.clone()),
+            location: loc.rules.as_ref().and_then(|r| r.collection.clone()),
+            watch_changes: loc.refresh.as_ref().unwrap().watch_changes,
+            case_sensitive: None,
+        };
+
+        Ok(Scan {
+            db,
+            binding,
+            policy,
+            work,
+            live,
+            progress,
+            success: self.observations.get(&key).and_then(|o| o.success),
+        })
+    }
+}
+
+impl Scan {
+    pub(super) fn run(
+        self,
+        mut publish: impl FnMut(Observation) -> bool,
+    ) -> Result<Completed, Problem> {
+        let Self {
+            mut db,
+            binding,
+            mut policy,
+            work,
+            live,
+            progress,
+            mut success,
+        } = self;
+        progress.check()?;
+        let folder = absolute(policy.scope.as_ref().unwrap().root.as_ref().unwrap())
+            .ok_or(Problem::Invalid)?;
+        let probe = platform::index::probe(&folder)?;
+        let detachable = probe.kind() != drift_core::v1::index_root_result::root::Kind::Fixed;
+        let identity = probe.identity;
+        if identity != policy.root_identity {
+            return Err(Problem::Changed);
+        }
+        policy.case_sensitive = probe.case_sensitive;
+        policy.watch_changes &= probe.can_watch;
+        let index = if let Some(live) = live {
+            let mut index = live.lock().unwrap();
+            index.progress = Some(progress.clone());
+            index.refresh()?;
+            drop(index);
+            live
+        } else {
+            let mut index = LocalIndex::registered(policy)?;
+            index.progress = Some(progress.clone());
+
+            if work != Work::Rebuild {
+                match index.restore(&db, &binding) {
+                    Ok(last) => success = last.or(success),
+                    // No rows or IDs have been published on a failed restore.
+                    Err(Error::Corrupt) => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            index.scan_registered(32_768, |scope| {
+                progress.check()?;
+                if platform::index::root_token(&folder)? != identity {
+                    return Err(DirectoryError::AccessDenied);
+                }
+                let current = scope.lock().unwrap();
+                if current
+                    .changes
+                    .as_ref()
+                    .is_some_and(|c| c.pending().is_none())
+                {
+                    return Err(DirectoryError::Io);
+                }
+                let snapshot = current.snapshot();
+                let omissions = snapshot.coverage.as_ref().unwrap().omissions().collect();
+                let observation = Observation {
+                    count: Some(current.engine.entries().len()),
+                    success,
+                    pending: true,
+                    omissions,
+                    problem: None,
+                    snapshot: Some(snapshot),
+                    watching: current.changes.is_some(),
+                    detachable,
+                    index: Arc::downgrade(scope),
+                };
+                drop(current);
+                if !publish(observation) {
+                    return Err(DirectoryError::Io);
+                }
+                Ok(())
+            })?
+        };
+        let mut current = index.lock().unwrap();
+        progress.check()?;
+        if platform::index::root_token(&folder)? != identity {
+            return Err(Problem::Changed);
+        }
+        current.poll();
+        let snapshot = current.snapshot();
+        let coverage = snapshot.coverage.as_ref().unwrap();
+        if coverage.freshness() == Freshness::Recheck {
+            return Err(DirectoryError::Io.into());
+        }
+        let pending = coverage.freshness() != Freshness::Current;
+        let omissions: Vec<_> = coverage.omissions().collect();
+        let complete = !pending && omissions.iter().all(|&o| o == IndexOmission::Excluded);
+        let last = if complete {
+            Some(chrono::Utc::now().timestamp_millis())
+        } else {
+            success
+        };
+        if work != Work::Refresh {
+            current.engine.prepare_search(|| progress.check().is_ok());
+        }
+        current.save(&mut db, &binding, last)?;
+        current.progress = None;
+        let count = current.engine.entries().len();
+        let watching = current.changes.is_some();
+        drop(current);
+        let observation = Observation {
+            count: Some(count),
+            success: last,
+            pending,
+            omissions,
+            problem: None,
+            snapshot: Some(snapshot),
+            watching,
+            detachable,
+            index: Arc::downgrade(&index),
+        };
+        Ok(Completed { index, observation })
+    }
+}

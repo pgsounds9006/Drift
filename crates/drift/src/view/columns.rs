@@ -1,23 +1,10 @@
 use super::*;
+use crate::settings::preferences::{COLUMNS, name_extra_width};
 use drift_core::v1::preferences::FileColumns;
-use gpui_kit::component::{
-    Selectable,
-    button::ButtonGroup,
-    menu::{ContextMenuExt, PopupMenuItem},
-};
+use gpui_kit::component::menu::{ContextMenuExt, PopupMenuItem};
 use std::{cell::Cell, rc::Rc};
 
 pub(super) const MIN_NAME: Pixels = px(140.);
-const DEFAULT_EXTRA_WIDTH: u32 = 8;
-const EXTRA_WIDTH_OPTIONS: [u32; 6] = [DEFAULT_EXTRA_WIDTH, 16, 24, 32, 48, 64];
-
-fn name_extra_width(prefs: FileColumns) -> u32 {
-    prefs
-        .auto_name_extra_width
-        .filter(|value| EXTRA_WIDTH_OPTIONS.contains(value))
-        .unwrap_or(DEFAULT_EXTRA_WIDTH)
-}
-
 fn name_chrome(zoom: f32) -> Pixels {
     PANE_INSET + ICON_SIZE * zoom * 2. + ICON_GAP * 3.
 }
@@ -332,26 +319,7 @@ impl Explorer {
         }
     }
 
-    pub(in crate::view) fn show_file_column(
-        &mut self,
-        column: Column,
-        show: bool,
-        cx: &mut Context<Self>,
-    ) {
-        self.change_settings(
-            |pref| {
-                let columns = pref.file_columns.get_or_insert_default();
-                match column {
-                    Column::Modified => columns.hide_modified = !show,
-                    Column::Size => columns.hide_size = !show,
-                    Column::Name => {}
-                }
-            },
-            cx,
-        );
-    }
-
-    pub(in crate::view) fn auto_column_widths(&mut self, cx: &mut Context<Self>) {
+    fn auto_column_widths(&mut self, cx: &mut Context<Self>) {
         self.active().column_metrics.set(None);
         self.resize_columns(
             |columns| {
@@ -376,27 +344,20 @@ impl Explorer {
             .id("file-columns")
             .test_support()
             .context_menu(move |menu, window, cx| {
-                let Ok(prefs) = owner.update(cx, |view, _| {
-                    view.settings.values.file_columns.unwrap_or_default()
+                let Ok(columns) = owner.update(cx, |view, _| {
+                    COLUMNS.map(|(setting, _)| (setting, (setting.read)(&view.settings.values)))
                 }) else {
                     return menu;
                 };
                 let mut menu = crate::menu::popup(window, cx, menu);
-                for (column, label, show) in [
-                    (
-                        Column::Modified,
-                        text::SETTINGS_SHOW_MODIFIED,
-                        !prefs.hide_modified,
-                    ),
-                    (Column::Size, text::SETTINGS_SHOW_SIZE, !prefs.hide_size),
-                ] {
+                for (setting, show) in columns {
                     let owner = owner.clone();
                     menu = menu.item(
-                        PopupMenuItem::new(locale.text(label))
+                        PopupMenuItem::new(locale.text(setting.title))
                             .checked(show)
                             .on_click(move |_, _, cx| {
                                 let _ = owner.update(cx, |view, cx| {
-                                    view.show_file_column(column, !show, cx)
+                                    view.change_settings(|prefs| (setting.write)(prefs, !show), cx)
                                 });
                             }),
                     );
@@ -410,35 +371,6 @@ impl Explorer {
                     ),
                 )
             })
-    }
-
-    pub(in crate::view) fn name_extra_width_setting(&self, cx: &Context<Self>) -> impl IntoElement {
-        let selected = name_extra_width(self.settings.values.file_columns.unwrap_or_default());
-        ButtonGroup::new("file-name-extra-width")
-            .small()
-            .children(EXTRA_WIDTH_OPTIONS.map(|width| {
-                Button::new(("file-name-extra-width", width))
-                    .label(text::settings_pixels(self.locale, width.to_string()))
-                    .selected(width == selected)
-            }))
-            .on_click(cx.listener(|view, indices: &Vec<usize>, _, cx| {
-                let Some(&width) = indices
-                    .first()
-                    .and_then(|&index| EXTRA_WIDTH_OPTIONS.get(index))
-                else {
-                    return;
-                };
-                view.change_settings(
-                    |prefs| {
-                        prefs
-                            .file_columns
-                            .get_or_insert_default()
-                            .auto_name_extra_width =
-                            (width != DEFAULT_EXTRA_WIDTH).then_some(width);
-                    },
-                    cx,
-                );
-            }))
     }
 }
 
@@ -532,7 +464,23 @@ impl FileName {
         }
     }
 
-    pub(super) fn visible_width(&self) -> Pixels {
+    // A file cell starts with the icon. The displayed label may be shortened
+    // or have a path below it, so measure the label independently of the row.
+    pub(super) fn track(&self, cell: Div, names: pickup::VisibleNames) -> Div {
+        let bounds = self.bounds.clone();
+        let ordinal = self.ordinal;
+        cell.on_children_prepainted(move |children, _, _| {
+            if let (Some(&icon), Some(name)) = (children.first(), bounds.label.get()) {
+                names.borrow_mut().push(pickup::FileBounds {
+                    ordinal,
+                    name,
+                    icon,
+                });
+            }
+        })
+    }
+
+    fn visible_width(&self) -> Pixels {
         self.text_width.min(self.max_width)
     }
 
@@ -622,13 +570,23 @@ impl FileName {
     }
 
     pub(super) fn label(&self, window: &Window, cx: &App) -> Div {
+        self.measured_label(window, !cx.has_active_drag())
+    }
+
+    // The preview draws a varying distance overlay beneath the label.
+    // There is no single row color to fade the text into.
+    pub(super) fn preview_label(&self, window: &Window) -> Div {
+        self.measured_label(window, false)
+    }
+
+    fn measured_label(&self, window: &Window, fade: bool) -> Div {
         let bounds = self.bounds.clone();
         div()
             .on_children_prepainted(move |children, _, _| {
                 bounds.label.set(children.first().copied())
             })
             .child(
-                self.contents(self.visible_width(), !cx.has_active_drag(), window)
+                self.contents(self.visible_width(), fade, window)
                     .id(("file-name-text", self.ordinal))
                     .aria_label(self.name.clone())
                     .test_support(),

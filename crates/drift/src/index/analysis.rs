@@ -2,7 +2,7 @@
 //! directory totals back into their parents. Never retain individual files.
 pub(crate) mod files;
 
-use super::{LocalIndex, absolute, store::Sum};
+use super::{LocalIndex, absolute};
 use crate::{
     filesystem,
     platform::{
@@ -17,6 +17,7 @@ use drift_core::v1::{
     FolderTotals, IndexOmission, ItemKind, ItemTarget, folder_analysis_event::Update,
     index_coverage::Freshness,
 };
+use drift_index::Sum;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     path::{Path, PathBuf},
@@ -224,8 +225,8 @@ impl Folder {
             for row in reader.sizes(&self.path, self.expected.as_deref(), cancelled)? {
                 match row? {
                     SizeEntry::Link => {}
-                    SizeEntry::Unavailable => self.sum.reason(IndexOmission::Unavailable.into(), 1),
-                    SizeEntry::File(size) => self.sum.file_size(size, 1),
+                    SizeEntry::Unavailable => self.sum.omit(IndexOmission::Unavailable),
+                    SizeEntry::File(size) => self.sum.count_file(size),
                     SizeEntry::Folder {
                         name,
                         object,
@@ -257,7 +258,7 @@ impl Folder {
             if self.id == 0 {
                 return Err(filesystem::classify(error));
             }
-            self.sum.reason(super::collect::omission(&error).into(), 1);
+            self.sum.omit(super::collect::omission(&error));
         }
         self.direct = self.sum.totals();
         if self.direct.files == 0 {
@@ -392,7 +393,7 @@ impl Analysis<'_> {
             let root = folder.id == 0;
             if !root {
                 let (parent, remaining) = self.waiting.get_mut(&parent_id).unwrap();
-                parent.sum.add(&folder.sum, 1);
+                parent.sum.include(&folder.sum);
                 *remaining -= 1;
             }
             self.ready.push(folder);
@@ -671,26 +672,17 @@ impl LocalIndex {
         request: &AnalyzeFolders,
         tx: &Sender<FolderAnalysisEvent>,
     ) -> Option<Vec<FolderAnalysisEvent>> {
-        self.poll();
-        if self.changes.is_none()
-            || !self.excluded.is_empty()
-            || self.freshness != Freshness::Current
-            || !self.reader.same_root(&self.root)
-        {
+        let snapshot = self.snapshot();
+        if !self.ready_for_analysis() {
             return None;
         }
         let mut events = Vec::new();
         for (i, target) in request.folders.iter().enumerate() {
             let path = target.path.as_ref().and_then(absolute)?;
-            let id = self.store.folder_id(path.strip_prefix(&self.root).ok()?)?;
+            let id = self.folder_id(path.strip_prefix(&self.root).ok()?)?;
             if target.kind() != ItemKind::Folder
                 || tx.is_closed()
-                || !self
-                    .store
-                    .folders
-                    .get(&id)?
-                    .coverage(self.freshness)
-                    .is_complete_and_current()
+                || !self.engine.size(id)?.coverage?.is_complete_and_current()
             {
                 return None;
             }
@@ -701,7 +693,7 @@ impl LocalIndex {
                 if tx.is_closed() {
                     return None;
                 }
-                let mut size = self.store.size(source, self.freshness);
+                let mut size = self.engine.size(source)?;
                 let local_id = nodes.len() as u64;
                 size.folder_id = local_id;
                 if local_id == 0 {
@@ -717,16 +709,15 @@ impl LocalIndex {
                     size: Some(size),
                 });
                 pending.extend(
-                    self.store.folders[&source]
-                        .children
-                        .values()
-                        .map(|&child| (child, local_id)),
+                    self.engine
+                        .child_folders(source)
+                        .map(|child| (child, local_id)),
                 );
             }
             let root = AnalysisRoot {
                 target: Some(target.clone()),
-                observed_unix_ms: self.observed,
-                revision: Some(self.revision.clone()),
+                observed_unix_ms: snapshot.observed_unix_ms,
+                revision: snapshot.revision.clone(),
                 nodes,
             };
             let event = |update| FolderAnalysisEvent {
@@ -743,9 +734,16 @@ impl LocalIndex {
             }
             events.push(event(Update::Tree(root)));
         }
-        self.poll();
-        (self.freshness == Freshness::Current && self.reader.same_root(&self.root))
-            .then_some(events)
+        self.ready_for_analysis().then_some(events)
+    }
+
+    fn ready_for_analysis(&self) -> bool {
+        self.recursive
+            && self.filters.is_empty()
+            && !self.engine.scanning()
+            && self.engine.freshness() == Freshness::Current
+            && self.changes.as_ref().and_then(Changes::pending) == Some(false)
+            && self.reader.same_root(&self.root)
     }
 }
 

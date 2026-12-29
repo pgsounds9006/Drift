@@ -26,6 +26,30 @@ pub(crate) const SCROLLBAR_GUTTER: Pixels = gpui_kit::base::Scrollbar::width();
 pub(crate) const GROUP_GAP: Pixels = px(8.);
 pub(crate) const SECTION_GAP: Pixels = px(12.);
 
+// Total spacing between hit targets, including the normal row gap.
+pub(crate) const MENU_ROW_GAP: Pixels = TIGHT_GAP;
+pub(crate) const MENU_GROUP_GAP: Pixels = px(16.);
+pub(crate) const MENU_INSET: Pixels = SECTION_GAP;
+// Usable row width shared by extensions and flyouts, before list padding.
+pub(crate) const MENU_COMMAND_MIN_WIDTH: Pixels = px(212.);
+
+pub(crate) struct MenuIconColors {
+    pub blue: Rgba,
+    pub teal: Rgba,
+    pub amber: Rgba,
+    pub violet: Rgba,
+}
+
+pub(crate) fn menu_icon_colors(dark: bool) -> MenuIconColors {
+    let tone = |light, night| rgb(if dark { night } else { light });
+    MenuIconColors {
+        blue: tone(0x2273d6, 0x62aaff),
+        teal: tone(0x079987, 0x45cdb4),
+        amber: tone(0xf5a01a, 0xffc359),
+        violet: tone(0x7650c4, 0xb197f5),
+    }
+}
+
 pub(crate) fn tab_footer_height() -> Pixels {
     TWO_LINE_HEIGHT + PANE_INSET * 2.
 }

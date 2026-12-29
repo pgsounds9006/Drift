@@ -41,6 +41,7 @@ pub(crate) struct Extension<'a> {
 
 struct CachedIcon {
     bitmap: Option<MenuBitmap>,
+    submenu: bool,
     row: RowIcon,
 }
 
@@ -152,7 +153,30 @@ fn resolve_icons(jobs: Vec<(EntryKey, MenuChoice, Arc<dyn MenuActions>)>, cx: &C
     .detach();
 }
 
+fn is_submenu(entry: &Entry) -> bool {
+    entry
+        .submenu
+        .unwrap_or_else(|| entry.key.starts_with("classic-menu:"))
+}
+
 impl ContextMenu {
+    // A disk preview may predate the background resource lookup. Reuse
+    // only previously confirmed artwork, never a choice or an action.
+    pub(crate) fn restore_icons(&self, rows: &mut [MenuItem]) {
+        for row in rows {
+            if row.icon.is_none()
+                && !row.visibility_key.is_empty()
+                && let Some(entry) = self
+                    .known
+                    .entries
+                    .iter()
+                    .find(|e| e.key == row.visibility_key && is_submenu(e) == row.submenu)
+            {
+                row.icon = entry.icon.clone().map(MenuIcon::Bitmap);
+            }
+        }
+    }
+
     pub(super) fn load(base: &shortcuts::Store) -> Self {
         let mut file = base.sibling::<MenuCatalog>("menu-commands.pb");
         let known = file.read(valid);
@@ -181,6 +205,7 @@ impl ContextMenu {
             row.visibility_key = format!("child:{}:{parent}{}", parent.len(), row.visibility_key);
         }
         if !parent.is_empty() && self.known.entries.iter().any(|e| e.key == parent) {
+            self.restore_icons(rows);
             self.observe(
                 parent,
                 rows.iter().filter(|row| !row.visibility_key.is_empty()),
@@ -310,9 +335,7 @@ impl ContextMenu {
                 Extension {
                     key: &entry.key,
                     label,
-                    submenu: entry
-                        .submenu
-                        .unwrap_or_else(|| entry.key.starts_with("classic-menu:")),
+                    submenu: is_submenu(entry),
                     depth: 0,
                     entry,
                 }
@@ -347,18 +370,16 @@ impl ContextMenu {
         let key = entry_key(extension.entry);
         if let Some(cached) = self.icons.borrow().get(&key)
             && cached.bitmap == extension.entry.icon
+            && cached.submenu == extension.submenu
         {
             return cached.row.clone();
         }
-        let row = extension
-            .entry
-            .icon
-            .as_ref()
-            .map_or(RowIcon::Empty, |bitmap| RowIcon::bitmap(bitmap.clone()));
+        let row = RowIcon::extension(extension.entry.icon.as_ref(), extension.submenu);
         self.icons.borrow_mut().insert(
             key,
             CachedIcon {
                 bitmap: extension.entry.icon.clone(),
+                submenu: extension.submenu,
                 row: row.clone(),
             },
         );
@@ -394,6 +415,51 @@ impl Explorer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restored_artwork_requires_the_same_key_and_role_and_never_replaces_live_data() {
+        let mut menu = ContextMenu::default();
+        let bitmap = MenuBitmap {
+            width: 1,
+            height: 1,
+            rgba: vec![1, 2, 3, 255],
+        };
+        menu.known.entries.push(Entry {
+            key: "tools".into(),
+            label: "Tools".into(),
+            icon: Some(bitmap.clone()),
+            submenu: Some(true),
+            ..Default::default()
+        });
+        let row = MenuItem {
+            visibility_key: "tools".into(),
+            label: "Tools".into(),
+            submenu: true,
+            ..Default::default()
+        };
+        let mut rows = [
+            MenuItem {
+                visibility_key: "another".into(),
+                ..row.clone()
+            },
+            MenuItem {
+                submenu: false,
+                ..row.clone()
+            },
+            MenuItem {
+                icon: Some(MenuIcon::Deferred(Default::default())),
+                ..row.clone()
+            },
+            MenuItem {
+                provisional: true,
+                ..row
+            },
+        ];
+        menu.restore_icons(&mut rows);
+        assert!(rows[0].icon.is_none() && rows[1].icon.is_none());
+        assert!(matches!(rows[2].icon, Some(MenuIcon::Deferred(_))));
+        assert_eq!(rows[3].icon, Some(MenuIcon::Bitmap(bitmap)));
+    }
 
     #[test]
     fn legacy_submenus_are_distinct_before_any_children_are_known() {

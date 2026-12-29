@@ -1,7 +1,11 @@
 use super::*;
 mod appearance;
+mod choices;
+use choices::Layout;
 mod context_menu;
+mod files;
 mod index;
+use crate::settings::preferences::{self, Preference};
 mod keyboard;
 use gpui_kit::component::{
     Disableable, Selectable,
@@ -49,7 +53,7 @@ pub(super) fn label(
 // Most settings need only a label. Keep explanatory text and recording
 // feedback in the label column, outside the control's hit target.
 enum Note<'a> {
-    Hint(&'static str),
+    Hint(SharedString),
     Error(&'static str),
     Recording(String),
     BindingProblem(&'a str),
@@ -58,12 +62,12 @@ enum Note<'a> {
 
 const SECTION_TOP: Pixels = px(16.);
 
-fn heading(title: &'static str) -> Div {
+fn heading(title: impl Into<SharedString>) -> Div {
     div()
         .mt(scaled(SECTION_TOP))
         .mb(INSET)
         .font_weight(FontWeight::SEMIBOLD)
-        .child(title)
+        .child(title.into())
 }
 
 // A page title already supplies the separation above its first heading.
@@ -81,9 +85,22 @@ fn annotated_row(
     control: impl IntoElement,
     p: Palette,
 ) -> AnyElement {
-    let label = div().min_w(px(136.)).max_w_full().flex_grow(1.);
+    let label = setting_label(title, note, p);
+    setting_row(p)
+        .flex_wrap()
+        .child(label)
+        .child(control)
+        .into_any_element()
+}
+
+fn setting_label(title: SharedString, note: Option<Note<'_>>, p: Palette) -> Div {
+    let label = div()
+        .min_w_0()
+        .max_w_full()
+        .flex_grow(1.)
+        .when(note.is_some(), |label| label.flex_basis(px(172.) * p.zoom));
     let lines = || div().flex().flex_col().gap(TIGHT_GAP).child(title.clone());
-    let label = match note {
+    match note {
         None => label.child(title),
         Some(Note::Preview) => label.child(div().text_color(p.dim).child(title)),
         Some(Note::Hint(hint)) => {
@@ -98,18 +115,17 @@ fn annotated_row(
         Some(Note::BindingProblem(problem)) => {
             label.child(lines().child(keyboard::binding_problem(problem, p)))
         }
-    };
+    }
+}
+
+fn setting_row(p: Palette) -> Div {
     horizontal()
         .w_full()
-        .flex_wrap()
         .min_h(TWO_LINE_HEIGHT * p.zoom)
         .py(INSET)
         .gap(GROUP_GAP)
         .border_b_1()
         .border_color(p.line)
-        .child(label)
-        .child(control)
-        .into_any_element()
 }
 
 fn switch_row(
@@ -121,16 +137,28 @@ fn switch_row(
     let label = label.into();
     let switch = switch.accessibility_label(label.clone());
     let note = hint.map(|hint| match hint {
-        Ok(hint) => Note::Hint(hint),
+        Ok(hint) => Note::Hint(hint.into()),
         Err(error) => Note::Error(error),
     });
-    annotated_row(label, note, switch, p)
+    toggle_row(label, note, switch, p)
+}
+
+fn toggle_row(
+    label: SharedString,
+    note: Option<Note<'_>>,
+    switch: Switch,
+    p: Palette,
+) -> AnyElement {
+    setting_row(p)
+        .child(setting_label(label, note, p).flex_1())
+        .child(switch)
+        .into_any_element()
 }
 
 fn slider_row(
     id: &'static str,
     label: &'static str,
-    hint: Option<&'static str>,
+    hint: Option<SharedString>,
     state: &Entity<SliderState>,
     value: String,
     enabled: bool,
@@ -166,7 +194,58 @@ fn slider_row(
     annotated_row(label.into(), hint.map(Note::Hint), control, p)
 }
 
+fn reset_button(id: &'static str, title: &'static str) -> Button {
+    Button::new(id)
+        .small()
+        .ghost()
+        .icon(gpui_kit::assets::IconName::Undo2)
+        .label(title)
+}
+
 impl Explorer {
+    fn preference_switch(&self, setting: Preference<bool>, cx: &Context<Self>) -> Switch {
+        Switch::new(setting.id)
+            .accessibility_label(self.locale.text(setting.title))
+            .checked((setting.read)(&self.settings.values))
+            .on_change(cx.listener(move |this, &show, _, cx| {
+                this.change_settings(|prefs| (setting.write)(prefs, show), cx);
+            }))
+    }
+
+    fn page_reset(
+        &self,
+        page: InternalPage,
+        layout: Layout<'_>,
+        cx: &Context<Self>,
+    ) -> Option<Button> {
+        let locale = self.locale;
+        let page_title = label(page, locale).0;
+        let reset = |id, message| {
+            let title = locale.text(message);
+            let width = label_width(layout.window, page_title.into(), px(22.))
+                + label_width(layout.window, title.into(), px(14.))
+                + px(56.) * layout.p.zoom;
+            Button::new(id)
+                .small()
+                .ghost()
+                .icon(gpui_kit::assets::IconName::Undo2)
+                .accessibility_label(title)
+                .when(width <= layout.width, |button| button.label(title))
+        };
+        Some(match page {
+            InternalPage::Files => reset("reset-files", text::SETTINGS_RESET_FILES)
+                .tooltip(locale.text(text::SETTINGS_KEEP_WIDTHS))
+                .on_click(cx.listener(|view, _, _, cx| view.reset_file_list(cx))),
+            InternalPage::Navigation => reset("reset-navigation", text::SETTINGS_RESET_NAVIGATION)
+                .tooltip(locale.text(text::SETTINGS_KEEP_PANES))
+                .on_click(cx.listener(|view, _, window, cx| view.reset_navigation(window, cx))),
+            InternalPage::Appearance => reset("reset-display", text::SETTINGS_RESET_DISPLAY)
+                .tooltip(locale.text(text::SETTINGS_KEEP_DESIGN))
+                .on_click(cx.listener(|view, _, window, cx| view.reset_display(window, cx))),
+            _ => return None,
+        })
+    }
+
     fn command_search(
         &self,
         id: &'static str,
@@ -203,33 +282,15 @@ impl Explorer {
         cx: &Context<Self>,
     ) -> ButtonGroup {
         let choices = choices.into_iter();
-        // Keep long groups on one line even at the minimum window width.
         let compact = choices.len() > 4;
-        ButtonGroup::new(id)
-            .small()
-            .children(choices.map(|(value, key, label)| {
-                Button::new(key)
-                    .when(compact, |button| button.px_1())
-                    .label(self.locale.text(label))
-                    .selected(current == value)
-                    .aria_selected(current == value)
-                    .on_click(
-                        cx.listener(move |this, _, window, cx| change(this, value, window, cx)),
-                    )
-            }))
-    }
-
-    fn choice_row<T: Copy + Eq + 'static, const N: usize>(
-        &self,
-        (id, title): (&'static str, Message),
-        current: T,
-        choices: [(T, &'static str, Message); N],
-        change: impl Fn(&mut Self, T, &mut Window, &mut Context<Self>) + Copy + 'static,
-        p: Palette,
-        cx: &Context<Self>,
-    ) -> AnyElement {
-        let buttons = self.choice_group(id, current, choices, change, cx);
-        row(self.locale.text(title), buttons, p)
+        choices::segments(
+            id,
+            compact,
+            current,
+            choices.map(|(value, key, label)| (value, key, self.locale.text(label))),
+            change,
+            cx,
+        )
     }
 
     // Only read existing state here. A dormant tab starts loading on activation.
@@ -287,22 +348,43 @@ impl Explorer {
     pub(super) fn page_view(
         &self,
         page: InternalPage,
+        available: Pixels,
         p: Palette,
         window: &Window,
         cx: &Context<Self>,
     ) -> AnyElement {
+        let max_width = px(848.) * p.zoom;
+        let inset = if available >= px(640.) * p.zoom {
+            px(22.) * p.zoom
+        } else {
+            SECTION_GAP
+        };
+        let layout = Layout {
+            window,
+            width: available.min(max_width) - inset * 2.,
+            p,
+            locale: self.locale,
+        };
         let content = div()
             .flex()
             .flex_col()
             .w_full()
-            .max_w(px(760.) * p.zoom)
-            .p(SECTION_GAP)
+            .max_w(max_width)
+            .px(inset)
+            .py(SECTION_GAP)
             .child(
-                div()
-                    .title_text()
-                    .font_weight(FontWeight::SEMIBOLD)
+                horizontal()
+                    .flex_wrap()
+                    .justify_between()
+                    .gap(INSET)
                     .mb(SECTION_GAP)
-                    .child(label(page, self.locale).0),
+                    .child(
+                        div()
+                            .title_text()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(label(page, self.locale).0),
+                    )
+                    .children(self.page_reset(page, layout, cx)),
             )
             .when_some(
                 self.settings
@@ -322,15 +404,33 @@ impl Explorer {
         // page, its title or the settings warning.
         let content = match page {
             InternalPage::Settings => self.general_settings(content, p, cx),
-            InternalPage::Index => self.index_settings(content, p, cx),
-            InternalPage::Files => self.file_list_settings(content, p, cx),
+            InternalPage::Index => self.index_settings(content, layout, cx),
+            InternalPage::Files => self.file_list_settings(content, layout, cx),
             InternalPage::ContextMenu => self.context_menu_settings(content, p, window, cx),
-            InternalPage::Appearance => self.appearance_settings(content, p, window, cx),
-            InternalPage::Navigation => self.navigation_settings(content, p, cx),
+            InternalPage::Appearance => self.appearance_settings(content, layout, cx),
+            InternalPage::Navigation => self.navigation_settings(content, layout, cx),
             InternalPage::Shortcuts => self.keyboard_settings(content, p, window, cx),
             InternalPage::About => self.about_settings(content, p, cx),
             InternalPage::OpenTabs => self.open_tabs_view(content, p, cx),
         };
+        if page == InternalPage::Index {
+            let scroll = &self.settings.index_page.scroll;
+            return div()
+                .relative()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .child(
+                    div()
+                        .id(("page", page as usize))
+                        .size_full()
+                        .overflow_y_scroll()
+                        .track_scroll(scroll)
+                        .child(content),
+                )
+                .vertical_scrollbar(scroll)
+                .into_any_element();
+        }
         let pane = div().flex_1().min_w_0().h_full().child(content);
         pane.overflow_y_scrollbar()
             .id(("page", page as usize))
@@ -392,12 +492,12 @@ impl Explorer {
     fn update_details<P: ParentElement>(
         &self,
         mut body: P,
-        offer: &drift_core::v1::UpdateManifest,
+        offer: &drift_update::Changelog,
         p: Palette,
         cx: &Context<Self>,
     ) -> P {
         let busy = self.file_work_pending();
-        let title = format!("{}  →  {}", env!("CARGO_PKG_VERSION"), offer.version);
+        let title = format!("{}  →  {}", env!("CARGO_PKG_VERSION"), offer.latest.version);
         body = body
             .child(row(
                 title,
@@ -422,18 +522,25 @@ impl Explorer {
                     })),
             );
         let local = self.locale.tag().split('-').next().unwrap_or("en");
-        let notes = offer
-            .notes
-            .iter()
-            .find(|n| n.language.eq_ignore_ascii_case(self.locale.tag()))
-            .or_else(|| {
-                offer
-                    .notes
-                    .iter()
-                    .find(|n| n.language.eq_ignore_ascii_case(local))
-            })
-            .or_else(|| offer.notes.iter().find(|n| n.language == "en"));
-        if let Some(notes) = notes {
+        for release in std::iter::once(&offer.latest).chain(&offer.earlier) {
+            let Some(notes) = [self.locale.tag(), local, "en"]
+                .into_iter()
+                .find_map(|lang| {
+                    release
+                        .notes
+                        .iter()
+                        .find(|n| n.language.eq_ignore_ascii_case(lang))
+                })
+            else {
+                continue;
+            };
+            if !offer.earlier.is_empty() {
+                body = body.child(
+                    heading(release.version.clone())
+                        .id(format!("update-version-{}", release.version))
+                        .test_support(),
+                );
+            }
             for (label, items) in [
                 (text::UPDATE_FEATURES, &notes.features),
                 (text::UPDATE_IMPROVEMENTS, &notes.improvements),
@@ -456,130 +563,23 @@ impl Explorer {
         body
     }
 
-    fn drag_settings<P: ParentElement + FluentBuilder>(
-        &self,
-        content: P,
-        p: Palette,
-        cx: &Context<Self>,
-    ) -> P {
-        let custom = self.settings.values.drag_extra_width.is_some();
-        let slider = self.settings.drag_slider();
-        let width = slider.read(cx).value().end().round() as u32;
-        content
-            .child(self.choice_row(
-                ("file-drag-area", text::SETTINGS_FILE_DRAG),
-                custom,
-                [
-                    (false, "drag-columns", text::SETTINGS_DRAG_COLUMNS),
-                    (true, "drag-custom", text::SETTINGS_DRAG_CUSTOM),
-                ],
-                move |this, custom, _, cx| {
-                    this.change_settings(
-                        |prefs| prefs.drag_extra_width = custom.then_some(width),
-                        cx,
-                    );
-                },
-                p,
-                cx,
-            ))
-            .when(custom, |content| {
-                content.child(slider_row(
-                    "drag-extra-width",
-                    self.locale.text(text::SETTINGS_DRAG_EXTRA),
-                    Some(self.locale.text(text::SETTINGS_DRAG_HINT)),
-                    slider,
-                    text::settings_pixels(self.locale, width.to_string()),
-                    true,
-                    p,
-                ))
-            })
-    }
-
-    fn file_list_settings<P: ParentElement + FluentBuilder>(
-        &self,
-        content: P,
-        p: Palette,
-        cx: &Context<Self>,
-    ) -> P {
-        let content = content
-            .child(first_heading(self.locale.text(text::SETTINGS_FILE_COLUMNS)))
-            .child(self.choice_row(
-                ("folder-order", text::SETTINGS_FOLDER_ORDER),
-                self.settings.values.folders_first,
-                [
-                    (false, "files-first", text::SETTINGS_FILES_FIRST),
-                    (true, "folders-first", text::SETTINGS_FOLDERS_FIRST),
-                ],
-                |this, folders_first, _, cx| {
-                    this.change_settings(|pref| pref.folders_first = folders_first, cx);
-                },
-                p,
-                cx,
-            ));
-        let columns = self.settings.values.file_columns.unwrap_or_default();
-        let content = content
-            .children(
-                [
-                    (
-                        Column::Modified,
-                        "show-file-modified",
-                        text::SETTINGS_SHOW_MODIFIED,
-                        !columns.hide_modified,
-                    ),
-                    (
-                        Column::Size,
-                        "show-file-size",
-                        text::SETTINGS_SHOW_SIZE,
-                        !columns.hide_size,
-                    ),
-                ]
-                .map(|(column, id, label, visible)| {
-                    switch_row(
-                        self.locale.text(label),
-                        None,
-                        Switch::new(id).checked(visible).on_change(cx.listener(
-                            move |view, &show, _, cx| view.show_file_column(column, show, cx),
-                        )),
-                        p,
-                    )
-                }),
-            )
-            .child(row(
-                self.locale.text(text::SETTINGS_FILE_NAME_EXTRA_WIDTH),
-                self.name_extra_width_setting(cx),
-                p,
-            ))
-            .when(self.active().is_directory(), |content| {
-                content.child(row(
-                    self.locale.text(text::SETTINGS_CURRENT_WIDTHS),
-                    Button::new("auto-file-columns")
-                        .small()
-                        .label(self.locale.text(text::COLUMN_AUTO_WIDTH))
-                        .on_click(cx.listener(|view, _, _, cx| view.auto_column_widths(cx))),
-                    p,
-                ))
-            })
-            .child(heading(self.locale.text(text::SETTINGS_DRAG_SELECTION)));
-        self.drag_settings(content, p, cx).child(annotated_row(
-            self.locale.text(text::SETTINGS_RESET_FILES).into(),
-            Some(Note::Hint(self.locale.text(text::SETTINGS_KEEP_WIDTHS))),
-            Button::new("reset-files")
-                .small()
-                .label(self.locale.text(text::SETTINGS_RESTORE_DEFAULTS))
-                .on_click(cx.listener(|view, _, _, cx| view.reset_file_list(cx))),
-            p,
-        ))
-    }
-
     fn navigation_settings<P: ParentElement + FluentBuilder>(
         &self,
         content: P,
-        p: Palette,
+        layout: Layout<'_>,
         cx: &Context<Self>,
     ) -> P {
+        let p = layout.p;
         let content = content.child(first_heading(self.locale.text(text::SETTINGS_TABS)));
-        let content = self
-            .tab_settings(content, p, cx)
+        let content = content
+            .children(preferences::TABS.map(|(setting, label)| {
+                toggle_row(
+                    self.locale.text(label).into(),
+                    None,
+                    self.preference_switch(setting, cx),
+                    p,
+                )
+            }))
             .child(switch_row(
                 self.locale.text(text::SETTINGS_HEADER_RULE),
                 None,
@@ -589,28 +589,18 @@ impl Explorer {
                         this.set_design(design::HEADER_RULE, u32::from(checked), cx)
                     })),
                 p,
-            ))
+            ));
+        let content = self
+            .backdrop_settings(content, layout, cx)
             .child(heading(self.locale.text(text::SETTINGS_ADDRESS_LOCATIONS)))
-            .child(switch_row(
-                self.locale.text(text::SETTINGS_NAVIGATION_BUTTONS),
-                None,
-                Switch::new("navigation-buttons")
-                    .checked(self.settings.values.show_navigation_buttons)
-                    .on_change(cx.listener(|this, &show: &bool, _, cx| {
-                        this.change_settings(|prefs| prefs.show_navigation_buttons = show, cx);
-                    })),
-                p,
-            ))
-            .child(switch_row(
-                self.locale.text(text::SETTINGS_TREE_PATHS),
-                None,
-                Switch::new("tree-paths")
-                    .checked(!self.settings.values.hide_tree_paths)
-                    .on_change(cx.listener(|this, &show: &bool, _, cx| {
-                        this.change_settings(|prefs| prefs.hide_tree_paths = !show, cx);
-                    })),
-                p,
-            ))
+            .children(preferences::NAVIGATION.map(|setting| {
+                toggle_row(
+                    self.locale.text(setting.title).into(),
+                    None,
+                    self.preference_switch(setting, cx),
+                    p,
+                )
+            }))
             .child(row(
                 self.locale.text(text::SETTINGS_PANE_WIDTHS),
                 Button::new("reset-panes")
@@ -623,15 +613,7 @@ impl Explorer {
                 p,
             ))
             .child(heading(self.locale.text(text::SETTINGS_DRIVES)));
-        self.option_rows(content, p, cx).child(annotated_row(
-            self.locale.text(text::SETTINGS_RESET_NAVIGATION).into(),
-            Some(Note::Hint(self.locale.text(text::SETTINGS_KEEP_PANES))),
-            Button::new("reset-navigation")
-                .small()
-                .label(self.locale.text(text::SETTINGS_RESTORE_DEFAULTS))
-                .on_click(cx.listener(|view, _, window, cx| view.reset_navigation(window, cx))),
-            p,
-        ))
+        self.option_rows(content, layout, cx)
     }
 
     fn general_settings<P: ParentElement + FluentBuilder>(
@@ -793,31 +775,6 @@ impl Explorer {
                 menu
             });
         row(locale.text(text::SETTINGS_LANGUAGE), control, p)
-    }
-
-    fn tab_settings<P: ParentElement>(&self, content: P, p: Palette, cx: &Context<Self>) -> P {
-        let values = &self.settings.values;
-        content
-            .child(row(
-                self.locale.text(text::SETTINGS_TAB_NUMBERS),
-                Switch::new("tab-numbers")
-                    .checked(values.always_show_tab_numbers)
-                    .accessibility_label(self.locale.text(text::SETTINGS_TAB_NUMBERS_TOGGLE))
-                    .on_change(cx.listener(|this, &checked, _, cx| {
-                        this.change_settings(|pref| pref.always_show_tab_numbers = checked, cx);
-                    })),
-                p,
-            ))
-            .child(switch_row(
-                self.locale.text(text::SETTINGS_CLOSE_BUTTONS),
-                None,
-                Switch::new("close-buttons")
-                    .checked(values.always_show_close_buttons)
-                    .on_change(cx.listener(|this, &checked, _, cx| {
-                        this.change_settings(|pref| pref.always_show_close_buttons = checked, cx);
-                    })),
-                p,
-            ))
     }
 }
 

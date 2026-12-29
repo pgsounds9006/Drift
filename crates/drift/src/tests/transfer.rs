@@ -2,7 +2,7 @@ use super::*;
 use drift_core::v1::drop_items::Effect;
 use gpui_kit::{CursorStyle, Modifiers, MouseMoveEvent, component::ActiveTheme, point};
 
-fn complete_drop(app: &Fixture, expected: Effect) -> drift_core::v1::DropItems {
+pub(super) fn complete_drop(app: &Fixture, expected: Effect) -> drift_core::v1::DropItems {
     let (Transfer::InternalDrop(drop), reply) = app.transfers.try_recv().unwrap() else {
         panic!("expected an internal drop")
     };
@@ -75,9 +75,8 @@ fn custom_drag_area_separates_pickup_from_range_selection_but_keeps_row_clicks(
         w.press("escape", cx);
         w.render_frame(cx);
         let name = w.find(("file-name-text", 0_u64)).bounds();
-        let pickup = w.find(("file-pickup", 0_u64)).bounds();
-        assert!((pickup.right() - name.right() - px(width as f32)).abs() <= px(1.));
-        let outside = point(pickup.right() + px(3.), name.center().y);
+        let boundary = name.right() + px(width as f32);
+        let outside = point(boundary + px(3.), name.center().y);
         let second = w.find(("entry", 1_u64)).bounds();
         assert!(w.find(("entry", 0_u64)).bounds().contains(&outside));
         w.pointer_down(outside, MouseButton::Left, cx);
@@ -89,8 +88,7 @@ fn custom_drag_area_separates_pickup_from_range_selection_but_keeps_row_clicks(
         w.render_frame(cx);
         let folder = w.find(("entry", 2_u64)).bounds();
         let target = point(folder.right() - px(4.), folder.center().y);
-        assert!(!w.find(("file-pickup", 2_u64)).bounds().contains(&target));
-        w.drag(point(pickup.right() - px(3.), outside.y), target, cx);
+        w.drag(point(boundary - px(3.), outside.y), target, cx);
         assert_eq!(complete_drop(&app, Effect::Move).items.len(), 2);
         w.click("settings", cx);
         w.click("drift://settings/files", cx);
@@ -98,7 +96,6 @@ fn custom_drag_area_separates_pickup_from_range_selection_but_keeps_row_clicks(
         w.press("escape", cx);
         w.render_frame(cx);
         assert_eq!(app.view.read(cx).settings.values.drag_extra_width, None);
-        assert!(w.try_find(("file-pickup", 0_u64)).is_none());
     })
     .unwrap();
     cx.run_until_parked();
@@ -148,7 +145,7 @@ fn nearby_omissions_expand_together_without_redirecting_drag(cx: &mut TestAppCon
             let marker = w.find(("file-name-omission", 8_u64)).bounds().center();
             let row = w.find(("entry", 9_u64)).bounds();
             let inside = point(marker.x, row.center().y);
-            assert!(w.find(("file-pickup", 9_u64)).bounds().contains(&inside));
+            assert!(w.find(("file-name-text", 9_u64)).bounds().contains(&inside));
             assert!(w.try_find(("file-name-omission", 9_u64)).is_none());
             w.pointer_move(point(row.left() + px(5.), inside.y), None, cx);
             w.render_frame(cx);
@@ -175,7 +172,14 @@ fn nearby_omissions_expand_together_without_redirecting_drag(cx: &mut TestAppCon
             assert_eq!(w.find(("entry", 9_u64)).bounds(), row);
             assert_eq!(app.view.read(cx).active().selection.single(), Some(8));
             let target = w.find(("entry", 10_u64)).bounds().center();
-            w.drag(inside, target, cx);
+            w.pointer_down(inside, MouseButton::Left, cx);
+            w.pointer_move(inside + point(px(10.), px(0.)), Some(MouseButton::Left), cx);
+            w.render_frame(cx);
+            assert_eq!(w.find(("entry", 8_u64)).selected(), Some(false));
+            assert_eq!(w.find(("entry", 9_u64)).selected(), Some(true));
+            assert_eq!(w.find("carried-entries").label(), Some(POINTED));
+            w.pointer_move(target, Some(MouseButton::Left), cx);
+            w.pointer_up(target, MouseButton::Left, cx);
             let drop = complete_drop(&app, Effect::Move);
             assert_eq!(drop.items.len(), 1);
             assert_eq!(
@@ -210,9 +214,12 @@ fn custom_pickup_stops_at_the_visible_name_or_last_column(cx: &mut TestAppContex
         });
         w.render_frame(cx);
         for ordinal in [0_u64, 1] {
-            let pickup = w.find(("file-pickup", ordinal)).bounds();
             let label = w.find(("file-name-text", ordinal)).bounds();
-            assert!((pickup.right() - label.right()).abs() <= px(1.));
+            let at = point(label.right() + px(2.), label.center().y);
+            w.pointer_down(at, MouseButton::Left, cx);
+            assert!(app.view.read(cx).gesture.selecting());
+            w.pointer_up(at, MouseButton::Left, cx);
+            w.render_frame(cx);
         }
         w.double_click(("size", 0_u64), cx);
         let (path, done) = app.opened.try_recv().unwrap();
@@ -233,9 +240,9 @@ fn custom_pickup_stops_at_the_visible_name_or_last_column(cx: &mut TestAppContex
             );
         });
         w.render_frame(cx);
-        let pickup = w.find(("file-pickup", 1_u64)).bounds();
-        assert_eq!(pickup.right(), w.find("sort-name").bounds().right());
-        let gap = point(pickup.right() + px(4.), pickup.center().y);
+        let row = w.find(("entry", 1_u64)).bounds();
+        assert_eq!(row.right(), w.find("sort-name").bounds().right());
+        let gap = point(row.right() + px(4.), row.center().y);
         assert!(w.find("entry-area").bounds().contains(&gap));
         w.pointer_move(gap, None, cx);
         assert!(
@@ -249,6 +256,120 @@ fn custom_pickup_stops_at_the_visible_name_or_last_column(cx: &mut TestAppContex
         w.drag(gap, w.find(("entry", 0_u64)).bounds().center(), cx);
         assert_eq!(app.view.read(cx).active().selection.ordinals, vec![0, 1]);
         assert!(app.transfers.is_empty());
+    })
+    .unwrap();
+    cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+fn dragging_below_the_last_name_uses_the_corner_radius_and_blank_clicks_stay_blank(
+    cx: &mut TestAppContext,
+) {
+    let app = open(cx, &[r"C:\other", LOCAL]);
+    scan(&app, vec![]);
+    scan(&app, vec![entry(0, "sample.txt")]);
+    cx.run_until_parked();
+    cx.update_window(app.window.into(), |_, w, cx| {
+        for (radius, dx, dy, carry) in [
+            (32, 19., 25., true),
+            (32, 24., 24., false),
+            (36, 24., 24., true),
+        ] {
+            app.view.update(cx, |v, cx| {
+                v.change_settings(|s| s.drag_extra_width = Some(radius), cx)
+            });
+            w.render_frame(cx);
+            w.click(("entry-name", 0_u64), cx);
+            let name = w.find(("file-name-text", 0_u64)).bounds();
+            let at = name.bottom_right() + point(px(dx), px(dy));
+            w.pointer_down(at, MouseButton::Left, cx);
+            w.pointer_up(at, MouseButton::Left, cx);
+            assert!(app.view.read(cx).active().selection.ordinals.is_empty());
+            w.render_frame(cx);
+            let to = w.find(("tab", 1_u64)).bounds().center();
+            w.drag(at, to, cx);
+            if carry {
+                assert_eq!(complete_drop(&app, Effect::Move).items.len(), 1);
+            } else {
+                assert!(app.transfers.is_empty());
+                assert_eq!(app.view.read(cx).active().selection.single(), Some(0));
+            }
+        }
+    })
+    .unwrap();
+    cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+fn nearest_name_owns_the_drag_but_not_the_click(cx: &mut TestAppContext) {
+    let app = open(cx, &[LOCAL]);
+    let long = "a rather long name extending well beyond b.txt";
+    scan(
+        &app,
+        vec![
+            entry(0, long),
+            entry(1, "b.txt"),
+            entry(2, "c.txt"),
+            DirectoryEntry {
+                directory: true,
+                ..entry(3, "Folder")
+            },
+        ],
+    );
+    cx.run_until_parked();
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view.update(cx, |v, cx| {
+            v.change_settings(|s| s.drag_extra_width = Some(32), cx)
+        });
+        w.render_frame(cx);
+        let name = w.find(("file-name-text", 0_u64)).bounds();
+        let second = w.find(("file-name-text", 1_u64)).bounds();
+        let between = point(name.right() - px(6.), second.center().y);
+        assert!(between.x > second.right() + px(32.));
+        w.pointer_down(between, MouseButton::Left, cx);
+        w.pointer_up(between, MouseButton::Left, cx);
+        assert_eq!(app.view.read(cx).active().selection.single(), Some(1));
+        w.render_frame(cx);
+        let folder = w.find(("entry", 3_u64)).bounds().center();
+        w.pointer_down(between, MouseButton::Left, cx);
+        assert_eq!(app.view.read(cx).active().selection.single(), Some(1));
+        w.pointer_move(between + point(px(8.), px(0.)), Some(MouseButton::Left), cx);
+        w.render_frame(cx);
+        assert_eq!(w.find(("entry", 0_u64)).selected(), Some(true));
+        assert_eq!(w.find(("entry", 1_u64)).selected(), Some(false));
+        assert_eq!(w.find("carried-entries").label(), Some(long));
+        w.pointer_move(folder, Some(MouseButton::Left), cx);
+        w.render_frame(cx);
+        assert_eq!(w.find("carried-entries").label(), Some(long));
+        w.pointer_up(folder, MouseButton::Left, cx);
+        let drop = complete_drop(&app, Effect::Move);
+        assert_eq!(
+            drop.items[0].path,
+            Some(crate::platform::encode(
+                PathBuf::from(LOCAL).join(long).as_os_str()
+            ))
+        );
+        w.render_frame(cx);
+        w.click(("entry-name", 0_u64), cx);
+        w.click_with_options(
+            ("entry-name", 2_u64),
+            ClickOptions::new().with_modifiers(Modifiers {
+                control: true,
+                ..Default::default()
+            }),
+            cx,
+        );
+        w.render_frame(cx);
+        let group = app.view.read(cx).active().selection.clone();
+        w.pointer_down(between, MouseButton::Left, cx);
+        w.pointer_move(between + point(px(8.), px(0.)), Some(MouseButton::Left), cx);
+        w.render_frame(cx);
+        let count = text::item_count(app.view.read(cx).locale, 2_usize);
+        assert_eq!(w.find("carried-entries").label(), Some(count.as_str()));
+        assert_eq!(app.view.read(cx).active().selection, group);
+        w.pointer_move(folder, Some(MouseButton::Left), cx);
+        w.pointer_up(folder, MouseButton::Left, cx);
+        assert_eq!(complete_drop(&app, Effect::Move).items.len(), 2);
     })
     .unwrap();
     cx.run_until_parked();

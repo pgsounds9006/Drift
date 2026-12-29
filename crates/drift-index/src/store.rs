@@ -1,15 +1,13 @@
-//! Single-writer storage. Paths are formed from original components on demand.
+//! Incremental directory totals. Only native Protobuf components enter the tree.
 //! Only folders own child lists and aggregate state.
-use super::{Id, name};
+use super::Id;
 use drift_core::v1::{
     FolderSize, FolderTotals, IndexBatch, IndexCoverage, IndexOmission, IndexedEntry, ItemKind,
-    index_coverage::Freshness,
+    PathValue, index_coverage::Freshness,
 };
 use std::{
     cell::OnceCell,
     collections::{BTreeMap, HashMap, HashSet},
-    ffi::OsString,
-    path::{Path, PathBuf},
 };
 
 #[derive(Default)]
@@ -19,23 +17,24 @@ pub(super) struct Store {
     pub entries: HashMap<Id, IndexedEntry>,
     pub folders: HashMap<Id, Folder>,
     // A directory entry is distinct from the object whose metadata it names.
-    links: HashMap<Vec<u8>, Vec<Id>>,
+    pub(super) links: HashMap<Vec<u8>, Vec<Id>>,
 }
 
 #[derive(Default)]
 pub(super) struct Folder {
     pub files: HashSet<Id>,
-    pub children: HashMap<OsString, Id>,
+    pub children: HashMap<PathValue, Id>,
     pub report: Vec<i32>,
     direct: Sum,
     total: Sum,
     order: OnceCell<Vec<Id>>,
+    pub(super) names: OnceCell<Box<crate::query::names::Names>>,
 }
 
 // Signed values also represent a batch's net change. Keep byte arithmetic
 // wider than the contract so removing a file can recover from overflow.
 #[derive(Default, PartialEq)]
-pub(super) struct Sum {
+pub struct Sum {
     bytes: i128,
     files: i64,
     folders: i64,
@@ -43,7 +42,17 @@ pub(super) struct Sum {
 }
 
 impl Sum {
-    pub(super) fn reason(&mut self, reason: i32, n: i64) {
+    pub fn omit(&mut self, reason: IndexOmission) {
+        self.reason(reason.into(), 1);
+    }
+    pub fn count_file(&mut self, bytes: Option<u64>) {
+        self.file_size(bytes, 1);
+    }
+    pub fn include(&mut self, child: &Self) {
+        self.add(child, 1);
+    }
+
+    fn reason(&mut self, reason: i32, n: i64) {
         let count = self.missing.entry(reason).or_default();
         *count += n;
         if *count == 0 {
@@ -51,7 +60,7 @@ impl Sum {
         }
     }
 
-    pub(super) fn file(&mut self, entry: &IndexedEntry, n: i64) {
+    fn file(&mut self, entry: &IndexedEntry, n: i64) {
         if entry.link {
             return;
         }
@@ -62,7 +71,7 @@ impl Sum {
         self.file_size(entry.logical_bytes, n);
     }
 
-    pub(super) fn file_size(&mut self, size: Option<u64>, n: i64) {
+    fn file_size(&mut self, size: Option<u64>, n: i64) {
         self.files += n;
         if let Some(bytes) = size {
             self.bytes += i128::from(bytes) * i128::from(n);
@@ -71,7 +80,7 @@ impl Sum {
         }
     }
 
-    pub(super) fn add(&mut self, other: &Self, n: i64) {
+    fn add(&mut self, other: &Self, n: i64) {
         self.bytes += other.bytes * i128::from(n);
         self.files += other.files * n;
         self.folders += other.folders * n;
@@ -80,7 +89,7 @@ impl Sum {
         }
     }
 
-    pub(super) fn totals(&self) -> FolderTotals {
+    pub fn totals(&self) -> FolderTotals {
         debug_assert!(self.bytes >= 0 && self.files >= 0 && self.folders >= 0);
         FolderTotals {
             logical_bytes: self.bytes.try_into().unwrap_or(u64::MAX),
@@ -108,14 +117,16 @@ impl Folder {
 }
 
 impl Sum {
-    pub(super) fn folder(&mut self) {
+    pub fn folder(&mut self) {
         self.folders += 1;
     }
 
-    pub(super) fn coverage(&self, freshness: Freshness) -> IndexCoverage {
+    pub fn coverage(&self, freshness: Freshness) -> IndexCoverage {
         let mut omissions: Vec<_> = self.missing.keys().copied().collect();
         if self.bytes > i128::from(u64::MAX) {
             omissions.push(IndexOmission::Overflow.into());
+            omissions.sort_unstable();
+            omissions.dedup();
         }
         IndexCoverage {
             omissions,
@@ -124,29 +135,18 @@ impl Sum {
     }
 }
 
-pub(super) fn traversable(row: &IndexedEntry) -> bool {
+pub fn linked(row: &IndexedEntry) -> bool {
+    row.kind() == ItemKind::File
+        && !row.link
+        && !row.may_be_placeholder
+        && !row.object_id.is_empty()
+}
+
+pub fn traversable(row: &IndexedEntry) -> bool {
     row.kind() == ItemKind::Folder && !row.link && !row.may_be_placeholder
 }
 
 impl Store {
-    pub fn folder_id(&self, relative: &Path) -> Option<Id> {
-        relative
-            .iter()
-            .try_fold(0, |id, part| self.folders[&id].children.get(part).copied())
-    }
-
-    pub fn path(&self, root: &Path, mut id: Id) -> PathBuf {
-        let mut components = Vec::new();
-        while id != 0 {
-            let entry = &self.entries[&id];
-            components.push(name(entry));
-            id = entry.parent_id;
-        }
-        let mut path = root.to_owned();
-        path.extend(components.into_iter().rev());
-        path
-    }
-
     // No sort during collection or mutation. Only a requested distribution
     // needs ordering, and subsequent pages reuse it.
     pub fn ordered(&self, id: Id) -> &[Id] {
@@ -183,7 +183,9 @@ impl Store {
             let entry = self.entries.remove(&id).unwrap();
             if let Some(folder) = self.folders.remove(&id) {
                 removed.extend(folder.members());
-            } else if let Some(links) = self.links.get_mut(&entry.object_id) {
+            } else if linked(&entry)
+                && let Some(links) = self.links.get_mut(&entry.object_id)
+            {
                 links.retain(|&other| other != id);
                 if links.is_empty() {
                     self.links.remove(&entry.object_id);
@@ -192,116 +194,120 @@ impl Store {
         }
     }
 
-    // Detach verified moves before dropping the old subtrees. Incoming records
-    // are final observations, so duplicates do not apply a size delta twice.
-    pub fn apply(&mut self, mut batch: IndexBatch, verify: impl Fn(&Self, &mut IndexedEntry)) {
-        if !self.entries.is_empty() {
-            // A changed directory timestamp does not invalidate child order
-            // or require detaching and reattaching the whole subtree.
-            batch.upserts.retain_mut(|row| {
-                if traversable(row)
-                    && let Some(old) = self.entries.get_mut(&row.id)
-                    && old.parent_id == row.parent_id
-                    && old.name == row.name
-                {
-                    if *old != *row
-                        && let Some(dirty) = &mut self.dirty
-                    {
-                        dirty.insert(row.id);
-                    }
-                    std::mem::swap(old, row);
-                    return false;
-                }
-                true
-            });
-        }
+    // The whole batch is validated before the first write. Detach both files
+    // and directories before deleting subtrees so moves out of them survive.
+    pub fn apply(&mut self, mut batch: IndexBatch) {
         let mut delta = HashMap::<Id, Delta>::new();
-        for &id in batch.removed_ids.iter().chain(
-            batch
-                .upserts
-                .iter()
-                .filter(|e| traversable(e))
-                .map(|e| &e.id),
-        ) {
-            if let Some(old) = self.entries.get(&id) {
-                let change = delta.entry(old.parent_id).or_default();
-                if traversable(old) {
-                    change.direct.folders -= 1;
-                    change.descendants.add(&self.folders[&id].total, -1);
-                    let parent = self.folders.get_mut(&old.parent_id).unwrap();
-                    parent.children.remove(&*name(old));
-                    parent.order.take();
-                } else {
-                    self.folders
-                        .get_mut(&old.parent_id)
-                        .unwrap()
-                        .files
-                        .remove(&id);
-                    change.direct.file(old, -1);
+        batch.upserts.retain_mut(|row| {
+            if let Some(old) = self.entries.get_mut(&row.id)
+                && traversable(row)
+                && old.parent_id == row.parent_id
+                && old.name == row.name
+            {
+                if *old != *row
+                    && let Some(dirty) = &mut self.dirty
+                {
+                    dirty.insert(row.id);
                 }
+                std::mem::swap(old, row);
+                return false;
+            }
+            true
+        });
+        for id in batch
+            .removed_ids
+            .iter()
+            .copied()
+            .chain(batch.upserts.iter().map(|e| e.id))
+        {
+            let Some(old) = self.entries.get(&id) else {
+                continue;
+            };
+            let change = delta.entry(old.parent_id).or_default();
+            self.folders.get_mut(&old.parent_id).unwrap().names.take();
+            if traversable(old) {
+                change.direct.folders -= 1;
+                change.descendants.add(&self.folders[&id].total, -1);
+                let parent = self.folders.get_mut(&old.parent_id).unwrap();
+                parent.children.remove(old.name.as_ref().unwrap());
+                parent.order.take();
+            } else {
+                self.folders
+                    .get_mut(&old.parent_id)
+                    .unwrap()
+                    .files
+                    .remove(&id);
+                change.direct.file(old, -1);
             }
         }
         for id in batch.removed_ids {
-            self.forget(id);
+            if self.entries.contains_key(&id) {
+                self.forget(id);
+            }
         }
-        for mut row in batch.upserts {
+        // A removed ancestor has already subtracted these contributions.
+        delta.retain(|id, _| self.folders.contains_key(id));
+        for row in &batch.upserts {
+            if traversable(row) {
+                self.folders.entry(row.id).or_default();
+            } else if self.entries.contains_key(&row.id) {
+                self.forget(row.id);
+            }
+        }
+        // Update surviving aliases once, before attaching the observed names.
+        let mut propagated = HashSet::new();
+        for row in &batch.upserts {
+            if !linked(row) {
+                continue;
+            }
+            let Some(ids) = self.links.get(&row.object_id) else {
+                continue;
+            };
+            if !propagated.insert(&row.object_id) {
+                continue;
+            }
+            for other in ids {
+                let alias = self.entries.get_mut(other).unwrap();
+                if (alias.logical_bytes, alias.modified_unix_ms)
+                    != (row.logical_bytes, row.modified_unix_ms)
+                {
+                    if let Some(dirty) = &mut self.dirty {
+                        dirty.insert(*other);
+                    }
+                    let change = &mut delta.entry(alias.parent_id).or_default().direct;
+                    change.file(alias, -1);
+                    alias.logical_bytes = row.logical_bytes;
+                    alias.modified_unix_ms = row.modified_unix_ms;
+                    change.file(alias, 1);
+                }
+            }
+        }
+        for row in batch.upserts {
             let id = row.id;
             if let Some(dirty) = &mut self.dirty {
                 dirty.insert(id);
             }
-            let parent = row.parent_id;
+            let change = delta.entry(row.parent_id).or_default();
+            self.folders.get_mut(&row.parent_id).unwrap().names.take();
             if traversable(&row) {
-                let change = delta.entry(parent).or_default();
                 change.direct.folders += 1;
-                change
-                    .descendants
-                    .add(&self.folders.entry(id).or_default().total, 1);
-                let folder = self.folders.get_mut(&parent).unwrap();
-                folder.children.insert(name(&row).into_owned(), id);
-                folder.order.take();
+                change.descendants.add(&self.folders[&id].total, 1);
+                let parent = self.folders.get_mut(&row.parent_id).unwrap();
+                parent.children.insert(row.name.clone().unwrap(), id);
+                parent.order.take();
             } else {
-                // A previous row in this same burst may have adjusted this
-                // link already. Subtract the current contribution exactly once.
-                if let Some(old) = self.entries.get(&id) {
-                    delta.entry(old.parent_id).or_default().direct.file(old, -1);
-                } else {
-                    self.folders.get_mut(&parent).unwrap().files.insert(id);
+                if linked(&row) {
+                    self.links
+                        .entry(row.object_id.clone())
+                        .or_default()
+                        .push(id);
                 }
-                if !row.object_id.is_empty() && !row.link && !row.may_be_placeholder {
-                    if self.links.get(&row.object_id).is_some_and(|ids| {
-                        ids.iter().any(|other| {
-                            let alias = &self.entries[other];
-                            *other != id
-                                && (alias.logical_bytes, alias.modified_unix_ms)
-                                    != (row.logical_bytes, row.modified_unix_ms)
-                        })
-                    }) {
-                        verify(self, &mut row);
-                    }
-                    let links = if self.entries.contains_key(&id) {
-                        &self.links[&row.object_id]
-                    } else {
-                        let group = self.links.entry(row.object_id.clone()).or_default();
-                        group.push(id);
-                        &*group
-                    };
-                    for &other in links.iter().filter(|&&other| other != id) {
-                        let alias = self.entries.get_mut(&other).unwrap();
-                        if alias.logical_bytes != row.logical_bytes
-                            || alias.modified_unix_ms != row.modified_unix_ms
-                        {
-                            if let Some(dirty) = &mut self.dirty {
-                                dirty.insert(other);
-                            }
-                            let change = &mut delta.entry(alias.parent_id).or_default().direct;
-                            change.file(alias, -1);
-                            alias.logical_bytes = row.logical_bytes;
-                            alias.modified_unix_ms = row.modified_unix_ms;
-                            change.file(alias, 1);
-                        }
-                    }
-                }
-                delta.entry(parent).or_default().direct.file(&row, 1);
+                self.folders
+                    .get_mut(&row.parent_id)
+                    .unwrap()
+                    .files
+                    .insert(id);
+                change.direct.file(&row, 1);
             }
             self.entries.insert(id, row);
         }

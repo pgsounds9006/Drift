@@ -1,11 +1,10 @@
 //! An explicitly owned local scope. The caller runs collection and refresh on
 //! a worker. Neither reading a page nor dropping a query starts filesystem work.
 pub(crate) mod analysis;
-mod checkpoint;
+use drift_index::{Engine, NameFilter, Search, checkpoint};
 mod collect;
 pub(crate) mod manager;
 mod query;
-mod store;
 #[cfg(test)]
 mod tests;
 
@@ -14,15 +13,16 @@ use crate::platform::{
     index::{Changes, Reader},
 };
 use drift_core::v1::{
-    CollectIndex, DirectoryError, Empty, IndexBatch, IndexCoverage, IndexEvent, IndexFolderReport,
-    IndexRevision, IndexSnapshot, IndexedEntry, PathValue, collect_index::Mode,
-    index_coverage::Freshness, index_event::Update, path_value::Representation,
+    CollectIndex, CollectRegisteredIndex, DirectoryError, Empty, IndexBatch, IndexCoverage,
+    IndexEvent, IndexFolderReport, IndexRevision, IndexSnapshot, IndexedEntry, PathValue,
+    collect_index::Mode, index_apply_result::Outcome as ApplyOutcome, index_coverage::Freshness,
+    index_event::Update, path_value::Representation,
 };
 use std::{
     borrow::Cow,
     collections::HashSet,
     ffi::OsStr,
-    path::{Component, PathBuf},
+    path::{Component, Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -66,14 +66,12 @@ pub struct LocalIndex {
     request: CollectIndex,
     root: PathBuf,
     excluded: HashSet<Vec<u8>>,
+    recursive: bool,
+    filters: Vec<NameFilter>,
     reader: Reader,
     changes: Option<Changes>,
-    store: store::Store,
-    next_id: Id,
-    revision: IndexRevision,
-    observed: i64,
-    freshness: Freshness,
-    query: Option<query::Matches>,
+    engine: Engine,
+    query: Search,
 }
 
 impl LocalIndex {
@@ -86,6 +84,22 @@ impl LocalIndex {
     }
 
     fn open(request: CollectIndex) -> Result<Self, DirectoryError> {
+        Self::prepare(request, None)
+    }
+
+    fn registered(mut policy: CollectRegisteredIndex) -> Result<Self, DirectoryError> {
+        let request = policy
+            .scope
+            .take()
+            .filter(|r| r.mode() == Mode::Track)
+            .ok_or(DirectoryError::UnsupportedLocation)?;
+        Self::prepare(request, Some(policy))
+    }
+
+    fn prepare(
+        request: CollectIndex,
+        policy: Option<CollectRegisteredIndex>,
+    ) -> Result<Self, DirectoryError> {
         let invalid = DirectoryError::UnsupportedLocation;
         if request.scope_id.is_empty() || request.mode() == Mode::Unspecified {
             return Err(invalid);
@@ -100,123 +114,196 @@ impl LocalIndex {
             }
             excluded.insert(sub);
         }
-        platform::index::check_root(&root)?;
-        let changes = Some(Changes::start(&root, &excluded)?);
-        let mut index = Self {
+        let mut reader = Reader::default();
+        let mut filters = Vec::new();
+        let mut recursive = true;
+        let changes = if let Some(policy) = policy {
+            if policy.root_identity.is_empty() {
+                return Err(invalid);
+            }
+            reader.expect_root(&policy.root_identity);
+            recursive = policy.recursive;
+            for rules in [policy.common, policy.location].into_iter().flatten() {
+                filters.push(NameFilter::new(&rules, policy.case_sensitive).map_err(|_| invalid)?);
+            }
+            if policy.watch_changes {
+                Changes::subscribe(&root, &excluded, recursive).ok()
+            } else {
+                None
+            }
+        } else {
+            platform::index::check_root(&root)?;
+            Some(Changes::start(&root, &excluded)?)
+        };
+        let engine = Engine::new(request.scope_id.clone(), request.mode()).map_err(|_| invalid)?;
+        Ok(Self {
             progress: None,
-            revision: IndexRevision {
-                scope_id: request.scope_id.clone(),
-                generation: 0,
-            },
+            engine,
             request,
             root,
             excluded,
             changes,
-            reader: Reader::default(),
-            store: store::Store::default(),
-            next_id: 1,
-            observed: 0,
-            freshness: Freshness::Current,
-            query: None,
+            reader,
+            recursive,
+            filters,
+            query: Search::default(),
+        })
+    }
+
+    fn folder_id(&self, relative: &Path) -> Option<Id> {
+        relative.iter().try_fold(0, |parent, part| {
+            self.engine.child_folder(parent, &platform::encode(part))
+        })
+    }
+
+    fn path(&self, mut id: Id) -> PathBuf {
+        let mut parts = Vec::new();
+        while id != 0 {
+            let row = self.engine.entry(id).unwrap();
+            parts.push(name(row));
+            id = row.parent_id;
+        }
+        let mut path = self.root.clone();
+        path.extend(parts.into_iter().rev());
+        path
+    }
+
+    // A valid graph does not imply that its components are safe native names.
+    fn restore(
+        &mut self,
+        db: &checkpoint::Checkpoint,
+        identity: &[u8],
+    ) -> Result<Option<i64>, checkpoint::Error> {
+        let Some((engine, last)) = db.restore(
+            &self.request,
+            identity,
+            self.progress.as_ref().map(|p| &p.cancelled),
+        )?
+        else {
+            return Ok(None);
         };
-        index.store.folders.insert(0, store::Folder::default());
-        Ok(index)
+        if engine.revision().scope_id.len() != 16 {
+            return Err(checkpoint::Error::Corrupt);
+        }
+        for row in engine.entries() {
+            let value = row.name.as_ref().ok_or(checkpoint::Error::Corrupt)?;
+            let component = platform::decode(value).ok_or(checkpoint::Error::Corrupt)?;
+            if !matches!(Path::new(&component).components().next(),Some(Component::Normal(part)) if part == component)
+                || platform::encode(&component) != *value
+            {
+                return Err(checkpoint::Error::Corrupt);
+            }
+        }
+        self.request.scope_id = engine.revision().scope_id.clone();
+        self.engine = engine;
+        Ok(last)
+    }
+
+    fn save(
+        &mut self,
+        db: &mut checkpoint::Checkpoint,
+        identity: &[u8],
+        last: Option<i64>,
+    ) -> Result<(), checkpoint::Error> {
+        db.save(
+            &mut self.engine,
+            &self.request,
+            identity,
+            last,
+            self.progress.as_ref().map(|p| &p.cancelled),
+        )
     }
 
     // A watcher cannot cover time spent offline. Revisit verified children
     // from the root down before publishing a restored generation.
     fn scan(&mut self) -> Result<(), DirectoryError> {
         self.walk(HashSet::from([self.root.clone()]), true)?;
+        self.finish_scan()
+    }
+
+    fn finish_scan(&mut self) -> Result<(), DirectoryError> {
         // Drain changes already received during traversal. Never spin waiting
         // for a quiet filesystem. Later notifications leave the view pending.
         if self.refresh()?.coverage.unwrap().freshness() == Freshness::Recheck {
             return Err(DirectoryError::Io);
         }
-        self.publish(Update::ScanFinished(Empty {}));
+        if self.engine.scanning() {
+            self.publish(Update::ScanFinished(Empty {}))?;
+        }
         if self.request.mode() == Mode::Once {
             self.changes = None;
         }
         Ok(())
     }
 
-    fn publish(&mut self, update: Update) {
+    fn publish(&mut self, update: Update) -> Result<(), DirectoryError> {
+        let previous = self.engine.revision();
         let event = IndexEvent {
             revision: Some(IndexRevision {
-                scope_id: self.revision.scope_id.clone(),
-                generation: self
-                    .revision
+                scope_id: previous.scope_id.clone(),
+                generation: previous
                     .generation
                     .checked_add(1)
-                    .expect("index generation"),
+                    .ok_or(DirectoryError::Io)?,
             }),
             observed_unix_ms: SystemTime::now()
                 .duration_since(SystemTime::UNIX_EPOCH)
-                .unwrap_or_default()
+                .map_err(|_| DirectoryError::Io)?
                 .as_millis() as i64,
             update: Some(update),
         };
-        debug_assert!(self.request.in_sequence(
-            (self.revision.generation != 0).then_some(&self.revision),
-            &event
-        ));
-        self.revision = event.revision.unwrap();
-        self.observed = event.observed_unix_ms;
-        self.query = None;
-        if let Some(Update::Batch(batch)) = event.update {
-            self.store.apply(batch, |store, row| {
-                let path = store.path(&self.root, row.parent_id).join(name(row));
-                (row.logical_bytes, row.modified_unix_ms) =
-                    platform::index::file_metadata(&path, &row.object_id).unzip();
-            });
+        match self.engine.apply(event).outcome {
+            Some(
+                ApplyOutcome::Published(_) | ApplyOutcome::Failed(_) | ApplyOutcome::Cancelled(_),
+            ) => {
+                self.query = Search::default();
+                Ok(())
+            }
+            _ => Err(DirectoryError::Io),
         }
     }
 
-    fn report(&self, id: Id, omissions: Vec<i32>) -> IndexFolderReport {
+    fn report(id: Id, omissions: Vec<i32>) -> IndexFolderReport {
         IndexFolderReport {
             folder_id: id,
             coverage: Some(IndexCoverage {
                 omissions,
-                freshness: self.freshness.into(),
+                freshness: Freshness::Current.into(),
             }),
         }
     }
 
     fn invalidate(&mut self) {
         self.changes = None;
-        self.freshness = Freshness::Recheck;
-        self.store = store::Store::default();
-        self.store.folders.insert(0, store::Folder::default());
-        self.publish(Update::Failed(DirectoryError::Io.into()));
+        let _ = self.publish(Update::Failed(DirectoryError::Io.into()));
     }
 
     fn poll(&mut self) {
         let Some(changes) = &self.changes else { return };
-        match changes.pending() {
-            None => self.invalidate(),
-            Some(true) if self.freshness == Freshness::Current => {
-                self.freshness = Freshness::Pending;
-                self.publish(Update::Batch(IndexBatch {
-                    reports: vec![self.report(0, self.store.folders[&0].report.clone())],
-                    ..Default::default()
-                }));
-            }
-            _ => {}
+        let Some(pending) = changes.pending() else {
+            self.invalidate();
+            return;
+        };
+        if !pending || self.engine.freshness() != Freshness::Current {
+            return;
+        }
+        let batch = IndexBatch {
+            reports: vec![self.engine.root_report(Freshness::Pending)],
+            ..Default::default()
+        };
+        if self.publish(Update::Batch(batch)).is_err() {
+            self.invalidate();
         }
     }
 
-    pub fn snapshot(&mut self) -> IndexSnapshot {
-        self.poll();
-        IndexSnapshot {
-            revision: Some(self.revision.clone()),
-            observed_unix_ms: self.observed,
-            coverage: Some(self.store.folders[&0].coverage(self.freshness)),
-        }
+    pub fn snapshot(&self) -> IndexSnapshot {
+        self.engine.snapshot()
     }
 
     /// Drain one burst. Arrivals during refresh belong to the next burst.
     /// A lost watch or inaccessible root requires collection with a new ID.
     pub fn refresh(&mut self) -> Result<IndexSnapshot, DirectoryError> {
-        if self.freshness == Freshness::Recheck {
+        if self.engine.freshness() == Freshness::Recheck {
             return Err(DirectoryError::Io);
         }
         if let Some(changes) = &self.changes {
@@ -224,14 +311,14 @@ impl LocalIndex {
                 self.invalidate();
                 return Err(DirectoryError::Io);
             };
-            if !dirs.is_empty() {
-                self.freshness = Freshness::Current;
-                if let Err(error) = self.reconcile(dirs) {
-                    self.invalidate();
-                    return Err(error);
-                }
+            if !dirs.is_empty()
+                && let Err(error) = self.reconcile(dirs)
+            {
+                self.invalidate();
+                return Err(error);
             }
         }
+        self.poll();
         Ok(self.snapshot())
     }
 }

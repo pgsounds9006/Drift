@@ -15,17 +15,23 @@ impl CollectIndex {
     /// A new scope starts at generation one. A missing batch cannot be
     /// skipped, even when the next event says that the scan finished.
     pub fn in_sequence(&self, previous: Option<&IndexRevision>, next: &IndexEvent) -> bool {
-        let Some(revision) = &next.revision else {
+        next.follows(&self.scope_id, previous)
+    }
+}
+
+impl IndexEvent {
+    pub fn follows(&self, scope_id: &[u8], previous: Option<&IndexRevision>) -> bool {
+        let Some(revision) = &self.revision else {
             return false;
         };
-        next.update.is_some()
+        self.update.is_some()
             && revision.valid()
-            && revision.scope_id == self.scope_id
+            && revision.scope_id == scope_id
             && match previous {
                 None => revision.generation == 1,
                 Some(last) => {
                     last.valid()
-                        && last.scope_id == self.scope_id
+                        && last.scope_id == scope_id
                         && last.generation.checked_add(1) == Some(revision.generation)
                 }
             }

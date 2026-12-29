@@ -419,6 +419,54 @@ fn file_columns_share_settings_and_long_names_expand_without_reflow(cx: &mut Tes
 }
 
 #[gpui_kit::test]
+fn auto_fit_from_the_column_menu_only_clears_this_folders_widths(cx: &mut TestAppContext) {
+    use drift_core::v1::preferences::FileColumns;
+    let app = open(cx, &[LOCAL]);
+    scan(&app, vec![entry(1, "notes.txt")]);
+    cx.run_until_parked();
+    let here = crate::platform::path_key(LOCAL.as_ref());
+    let other = crate::platform::path_key(r"C:\Other".as_ref());
+    let manual = FileColumns {
+        name_width: Some(300),
+        modified_width: Some(160),
+        size_width: Some(80),
+        ..Default::default()
+    };
+    cx.simulate_window_resize(app.window.into(), size(px(1080.), px(800.)));
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view.update(cx, |view, cx| {
+            for key in [&here, &other] {
+                view.settings.folders.set_widths(key, manual);
+            }
+            cx.notify();
+        });
+        w.render_frame(cx);
+        w.click("settings", cx);
+        w.click("drift://settings/files", cx);
+        w.click("show-file-modified", cx);
+        w.click("reset-files", cx);
+        let settings = &app.view.read(cx).settings;
+        assert_eq!(settings.columns_for(&here), manual);
+        assert_eq!(settings.columns_for(&other), manual);
+        w.press("escape", cx);
+        w.render_frame(cx);
+        w.right_click("sort-name", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        assert!(w.find("popup-menu").visible());
+        w.press("up", cx);
+        w.press("enter", cx);
+        let settings = &app.view.read(cx).settings;
+        assert_eq!(settings.columns_for(&here), FileColumns::default());
+        assert_eq!(settings.columns_for(&other), manual);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn cloud_badges_follow_the_scan_and_leave_opening_to_the_user(cx: &mut TestAppContext) {
     use crate::icons::{Availability, Probe, Scan, SystemIcons};
     let app = open(cx, &[LOCAL]);

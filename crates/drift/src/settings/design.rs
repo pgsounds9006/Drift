@@ -383,10 +383,7 @@ impl Explorer {
     pub(crate) fn reset_navigation(&mut self, window: &Window, cx: &mut Context<Self>) {
         self.change_settings(
             |pref| {
-                pref.show_navigation_buttons = false;
-                pref.hide_tree_paths = false;
-                pref.always_show_tab_numbers = false;
-                pref.always_show_close_buttons = false;
+                super::preferences::reset_navigation(pref);
                 let mut design = pref.design.unwrap_or_default();
                 for spec in DRIVES.iter().chain([&HEADER_RULE]) {
                     (spec.write)(&mut design, None);

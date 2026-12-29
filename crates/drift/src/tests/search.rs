@@ -315,6 +315,28 @@ fn global_search_keeps_native_targets_and_the_origin_across_reveal(cx: &mut Test
         w.press("ctrl-2", cx);
         w.render_frame(cx);
         assert!(w.find(("result", 1_usize)).selected().unwrap());
+        // Both results have the same basename. The selected path must be the
+        // one handed to the external target, even before the pointer leaves.
+        let from = w.find(("entry-name", 0_u64)).bounds().center();
+        w.pointer_down(from, gpui_kit::MouseButton::Left, cx);
+        w.pointer_move(
+            from + gpui_kit::point(px(10.), px(0.)),
+            Some(gpui_kit::MouseButton::Left),
+            cx,
+        );
+        w.render_frame(cx);
+        assert_eq!(w.find("carried-entries").label(), Some("견적.xlsx"));
+        assert_eq!(w.find(("result", 0_usize)).selected(), Some(true));
+        assert_eq!(w.find(("result", 1_usize)).selected(), Some(false));
+        let outside = gpui_kit::point(px(-10.), from.y);
+        w.pointer_move(outside, Some(gpui_kit::MouseButton::Left), cx);
+        assert_eq!(
+            cx.global::<OfferedFiles>().0.entries(),
+            &[(PathBuf::from(a), false)]
+        );
+        w.pointer_up(outside, gpui_kit::MouseButton::Left, cx);
+        w.render_frame(cx);
+        w.click(("result", 1_usize), cx);
         w.click_with_options(
             ("result", 0_usize),
             ClickOptions::new().with_modifiers(gpui_kit::Modifiers {
@@ -514,6 +536,95 @@ fn search_tab_reorders_without_restarting_or_pinning_the_origin(cx: &mut TestApp
 }
 
 #[gpui_kit::test]
+fn live_index_refresh_keeps_the_viewport_and_only_the_same_object(cx: &mut TestAppContext) {
+    let app = open(cx, &[LOCAL]);
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.press("ctrl-p", cx);
+        w.render_frame(cx);
+        w.input("work", cx);
+    })
+    .unwrap();
+    app.busy_after_ms(cx, 180);
+    let batch = |q: &SearchRequest, shift: u32, replace: bool| {
+        page_of(
+            q,
+            1000,
+            (q.offset..q.offset + q.limit)
+                .map(|n| {
+                    let index = (n + 1000 - shift) % 1000;
+                    let mut item = hit(&format!(r"C:\work\{index}"), false);
+                    item.object_id = if replace && index == 300 {
+                        vec![0]
+                    } else {
+                        index.to_le_bytes().to_vec()
+                    };
+                    item
+                })
+                .collect(),
+        )
+    };
+    let (first, reply) = app.searches.try_recv().unwrap();
+    reply.try_send(batch(&first, 0, false)).unwrap();
+    cx.run_until_parked();
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view
+            .read(cx)
+            .active()
+            .scroll
+            .scroll_to_item_strict(300, gpui_kit::ScrollStrategy::Center);
+        w.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let (visible, reply) = app.searches.try_recv().unwrap();
+    assert_eq!(visible.offset, 256);
+    reply.try_send(batch(&visible, 0, false)).unwrap();
+    cx.run_until_parked();
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        w.click(("result", 300usize), cx);
+        app.view.update(cx, |v, cx| v.index_changed(true, cx));
+        w.render_frame(cx);
+        assert!(w.find(("result", 300usize)).selected().unwrap());
+    })
+    .unwrap();
+    for replaced in [false, true] {
+        cx.run_until_parked();
+        let (request, reply) = app.searches.try_recv().unwrap();
+        assert_ne!(first.query_id, request.query_id);
+        assert_eq!(request.offset, 256);
+        reply.try_send(batch(&request, 1, replaced)).unwrap();
+        cx.run_until_parked();
+        cx.update_window(app.window.into(), |_, w, cx| {
+            w.render_frame(cx);
+            assert_eq!(w.find(("result", 301usize)).selected().unwrap(), !replaced);
+            app.view.update(cx, |v, cx| v.index_changed(true, cx));
+        })
+        .unwrap();
+    }
+    // The entire last page was removed, leaving exactly two full pages.
+    cx.run_until_parked();
+    let (tail, reply) = app.searches.try_recv().unwrap();
+    assert_eq!(tail.offset, 256);
+    reply.try_send(page_of(&tail, 256, vec![])).unwrap();
+    cx.run_until_parked();
+    let (top, reply) = app.searches.try_recv().unwrap();
+    assert_eq!((top.query_id, top.offset), (tail.query_id, 0));
+    reply
+        .try_send(page_of(&top, 256, vec![hit(r"C:\work\a", false); 128]))
+        .unwrap();
+    cx.run_until_parked();
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        assert!(w.find(("result", 0usize)).visible());
+        // A source or policy retirement cannot wait on the next page.
+        app.view.update(cx, |v, cx| v.index_changed(false, cx));
+        assert!(app.view.read(cx).active().search().unwrap().total.is_none());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn rapid_scroll_discards_queued_pages_without_losing_the_list(cx: &mut TestAppContext) {
     let app = open(cx, &[LOCAL]);
     cx.update_window(app.window.into(), |_, w, cx| {
@@ -577,7 +688,7 @@ fn rapid_scroll_discards_queued_pages_without_losing_the_list(cx: &mut TestAppCo
         assert!(w.try_find("retry-pages").is_none());
         w.find(("result", 32 * request.limit as usize + 40));
         let search = app.view.read(cx).active().search().unwrap();
-        assert_eq!(search.selected[&0].path, PathBuf::from(r"C:\skills\0"));
+        assert_eq!(search.selected[&0].item.path, PathBuf::from(r"C:\skills\0"));
         let at = 32 * request.limit as usize + 40;
         w.click_with_options(
             ("entry-location", at),
@@ -741,90 +852,124 @@ fn unavailable_provider_does_not_block_navigation_and_can_retry(cx: &mut TestApp
 }
 
 #[gpui_kit::test]
-fn search_availability_preserves_toolbar_and_filter_while_offline(cx: &mut TestAppContext) {
-    use drift_core::v1::SearchAvailability as State;
+fn ctrl_p_searches_the_registered_tree_and_retracts_hidden_results(cx: &mut TestAppContext) {
+    use crate::index::manager::{Command, Service};
+    use drift_core::v1::{IndexNameRules, IndexRules};
+    use std::{fs, time::Duration};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let folder = tmp.path().join("plans");
+    fs::create_dir(&folder).unwrap();
+    let target = folder.join("[01] 설계 확정.pdf");
+    for name in [
+        &target,
+        &folder.join("설계 초안.pdf"),
+        &folder.join("설계.hwp"),
+    ] {
+        fs::write(name, b"plan").unwrap();
+    }
+
     let app = open(cx, &[LOCAL]);
-    let bounds = cx
-        .update_window(app.window.into(), |_, w, cx| {
-            w.render_frame(cx);
-            let bounds = w.find("new-search").bounds();
-            app.view.update(cx, |view, cx| {
-                view.set_search_availability(State::NotDetected, cx)
-            });
-            w.render_frame(cx);
-            assert_eq!(w.find("new-search").bounds(), bounds);
-            assert_eq!(w.find("new-search").disabled(), Some(true));
-            let reason = app.view.read(cx).locale.text(text::SEARCH_NOT_INSTALLED);
-            assert!(w.find("new-search").label().unwrap().ends_with(reason));
-            w.hover("new-search", cx);
-            bounds
-        })
-        .unwrap();
-    // Hover alone must show the explanation without advancing the clock.
-    cx.run_until_parked();
+    // Only this thread may wake the GPUI test scheduler. Bridge the two
+    // real worker queues synchronously at the same boundaries as Service.
+    let (updates, worker) = cx.update(|cx| Service::connect(cx, tmp.path().join("cache")).unwrap());
+    let publish = |cx: &mut TestAppContext| {
+        let state = smol::block_on(smol::future::or(
+            async { updates.recv().await.unwrap() },
+            async {
+                smol::Timer::after(Duration::from_secs(15)).await;
+                panic!("index failed to publish");
+            },
+        ));
+        cx.update(|cx| cx.global_mut::<Service>().publish(state));
+        cx.run_until_parked();
+    };
+    publish(cx);
+    cx.update(|cx| Service::send(cx, Command::Add(folder)));
+    while !cx.update(|cx| {
+        cx.global::<Service>()
+            .state()
+            .locations
+            .first()
+            .is_some_and(|s| s.verified())
+    }) {
+        publish(cx);
+    }
+    let answer = |cx: &mut TestAppContext| {
+        app.busy_after_ms(cx, 180);
+        let (request, reply) = app.searches.try_recv().unwrap();
+        let provider = cx.update(|cx| Service::provider(cx).unwrap());
+        let result = smol::block_on(provider.request(request)).unwrap();
+        reply.try_send(result).unwrap();
+        cx.run_until_parked();
+    };
     cx.update_window(app.window.into(), |_, w, cx| {
-        w.render_frame(cx);
-        assert_eq!(
-            w.find("search-hint").label(),
-            Some(app.view.read(cx).locale.text(text::SEARCH_NOT_INSTALLED))
-        );
-        let link = w.find("everything-download").bounds();
-        w.pointer_down(bounds.center(), MouseButton::Left, cx);
-        w.pointer_up(bounds.center(), MouseButton::Left, cx);
-        assert_eq!(app.view.read(cx).tabs.ordered().len(), 1);
-        w.pointer_move(link.center(), None, cx);
-        w.render_frame(cx);
-        w.click("everything-download", cx);
-        w.hover("new", cx);
-    })
-    .unwrap();
-    assert_eq!(
-        cx.opened_url().as_deref(),
-        Some("https://www.voidtools.com/downloads/")
-    );
-    app.busy_after_ms(cx, 500);
-    cx.update_window(app.window.into(), |_, w, cx| {
-        app.view.update(cx, |view, cx| {
-            view.set_search_availability(State::Stopped, cx)
-        });
-        w.render_frame(cx);
         w.press("ctrl-p", cx);
         w.render_frame(cx);
-        assert_eq!(
-            w.find("search-hint").label(),
-            Some(app.view.read(cx).locale.text(text::SEARCH_STOPPED))
+        w.input("설계 ext:pdf !초안", cx);
+    })
+    .unwrap();
+    answer(cx);
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        assert_eq!(w.find(("result", 0usize)).selected(), Some(true));
+        let search = app.view.read(cx).active().search().unwrap();
+        assert_eq!(search.single_hit().unwrap().path, target);
+        Service::send(
+            cx,
+            Command::Rules(
+                None,
+                Box::new(IndexRules {
+                    collection: None,
+                    search: Some(IndexNameRules {
+                        exclude_files: vec!["*.pdf".into()],
+                        ..Default::default()
+                    }),
+                }),
+            ),
         );
-        let reason = w.find("search-hint").label().unwrap().to_owned();
-        assert!(w.find("new-search").label().unwrap().ends_with(&reason));
-        assert!(w.try_find("everything-download").is_none());
-        assert_eq!(app.view.read(cx).tabs.ordered().len(), 1);
+    })
+    .unwrap();
+    publish(cx);
+    answer(cx);
+    cx.update(|cx| {
+        assert!(
+            app.view
+                .read(cx)
+                .active()
+                .search()
+                .unwrap()
+                .single_hit()
+                .is_none()
+        );
+        assert_eq!(app.view.read(cx).active().search().unwrap().total, Some(0));
+        assert_eq!(cx.global::<Service>().state().locations[0].count(), 3);
         assert!(app.searches.is_empty());
-    })
-    .unwrap();
-    app.busy_after_ms(cx, 4100);
+        cx.remove_global::<Service>();
+    });
+    worker.join().unwrap();
+}
+
+#[gpui_kit::test]
+fn search_opens_without_an_external_provider_and_links_to_index_settings(cx: &mut TestAppContext) {
+    use crate::index::manager::Service;
+    let app = open(cx, &[LOCAL]);
+    let _commands = cx.update(|cx| Service::fixture(cx, PathBuf::from(LOCAL)));
     cx.update_window(app.window.into(), |_, w, cx| {
         w.render_frame(cx);
-        assert!(w.try_find("search-hint").is_none());
-        w.press("ctrl-f", cx);
-        w.render_frame(cx);
-        w.input("유지", cx);
-        app.view.update(cx, |_, cx| {
-            crate::search::Provider::new("test-index", || None, Some(|| State::Ready)).observe(cx);
-        });
-    })
-    .unwrap();
-    cx.run_until_parked();
-    cx.update_window(app.window.into(), |_, w, cx| {
-        w.render_frame(cx);
-        assert_eq!(w.find("new-search").bounds(), bounds);
-        assert_ne!(w.find("new-search").disabled(), Some(true));
-        let field = app.view.read(cx).active().field.as_ref().unwrap();
-        assert_eq!(field.input.read(cx).value().as_ref(), "유지");
         w.press("ctrl-p", cx);
         w.render_frame(cx);
         assert!(app.view.read(cx).active().search().is_some());
+        assert!(w.find("search-index-settings").visible());
+        w.click("search-index-settings", cx);
+        w.render_frame(cx);
+        assert_eq!(
+            app.view.read(cx).page,
+            Some(drift_core::InternalPage::Index)
+        );
     })
     .unwrap();
+    assert!(cx.opened_url().is_none());
 }
 
 #[gpui_kit::test]

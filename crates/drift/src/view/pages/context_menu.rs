@@ -28,9 +28,18 @@ impl Explorer {
         let reset = Button::new("reset-context-menu")
             .small()
             .label(locale.text(text::SETTINGS_RESTORE_DEFAULTS))
-            .disabled(self.settings.values.hidden_menu_commands.is_empty())
+            .disabled(
+                self.settings.values.hidden_menu_commands.is_empty()
+                    && self.settings.values.pinned_menu_commands.is_empty(),
+            )
             .on_click(cx.listener(|this, _, _, cx| {
-                this.change_settings(|prefs| prefs.hidden_menu_commands.clear(), cx);
+                this.change_settings(
+                    |prefs| {
+                        prefs.hidden_menu_commands.clear();
+                        prefs.pinned_menu_commands.clear();
+                    },
+                    cx,
+                );
             }));
         let tabs = self
             .choice_group(

@@ -65,17 +65,13 @@ impl Explorer {
         cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
         let navigation = || self.tabs.active_tab().and_then(|tab| tab.navigation());
-        let reason = match tool {
-            Tool::Search => self.search_hint(),
-            _ => None,
-        };
         let (id, command, image, enabled) = match tool {
             Tool::NewTab => ("new", Control::NewTab, IconName::Plus, true),
             Tool::Search => (
                 "new-search",
                 Control::Search,
                 IconName::Search,
-                reason.is_none(),
+                self.host.search.is_some(),
             ),
             Tool::Back => (
                 "history-back",
@@ -108,10 +104,7 @@ impl Explorer {
             }
         });
         if !enabled {
-            let label = match reason {
-                Some(reason) => format!("{title}  {reason}"),
-                None => title,
-            };
+            let label = title;
             return button.accessibility_label(label).disabled(true);
         }
         button

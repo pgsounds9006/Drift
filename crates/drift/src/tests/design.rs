@@ -482,14 +482,23 @@ fn update_title_requires_an_offer_and_install_requires_a_staged_file(cx: &mut Te
         w.render_frame(cx);
         assert!(w.try_find("update-available").is_none());
         Updates::preview(
-            drift_core::v1::UpdateManifest {
-                version: "0.6.1".into(),
-                notes: vec![drift_core::v1::ReleaseNotes {
-                    language: "en".into(),
-                    features: vec!["New folder".into()],
-                    ..Default::default()
+            drift_update::Changelog {
+                latest: drift_core::v1::VersionNotes {
+                    version: "1.10.0".into(),
+                    notes: vec![drift_core::v1::ReleaseNotes {
+                        language: "en".into(),
+                        features: vec!["New folder".into()],
+                        ..Default::default()
+                    }],
+                },
+                earlier: vec![drift_core::v1::VersionNotes {
+                    version: "1.9.0".into(),
+                    notes: vec![drift_core::v1::ReleaseNotes {
+                        language: "en".into(),
+                        fixes: vec!["Earlier fix".into()],
+                        ..Default::default()
+                    }],
                 }],
-                ..Default::default()
             },
             cx,
         );
@@ -499,6 +508,10 @@ fn update_title_requires_an_offer_and_install_requires_a_staged_file(cx: &mut Te
         assert_eq!(
             app.view.read(cx).address.read(cx).value().as_ref(),
             "drift://about"
+        );
+        assert!(
+            w.find("update-version-1.10.0").bounds().top()
+                < w.find("update-version-1.9.0").bounds().top()
         );
         w.click("install-update", cx);
         w.render_frame(cx);

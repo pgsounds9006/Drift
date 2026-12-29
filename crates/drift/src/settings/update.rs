@@ -11,8 +11,8 @@ use std::{
     time::Duration,
 };
 
-use drift_core::v1::{UpdateManifest, UpdateResume};
-use drift_update::{Feed, Source};
+use drift_core::v1::UpdateResume;
+use drift_update::{Changelog, Feed, Source};
 use gpui_kit::{App, Global};
 
 use super::config;
@@ -26,7 +26,7 @@ const INTERVAL: Duration = Duration::from_secs(10 * 60);
 pub(crate) enum State {
     Idle,
     Checking,
-    Ready(UpdateManifest),
+    Ready(Changelog),
     Message(Message),
 }
 
@@ -152,11 +152,7 @@ fn resume_if_idle(cx: &mut App) {
     cx.global_mut::<Updates>().idle = Some(idle);
 }
 
-fn download(
-    source: Source,
-    key: &Path,
-    cache: &Path,
-) -> io::Result<Option<(Ready, UpdateManifest)>> {
+fn download(source: Source, key: &Path, cache: &Path) -> io::Result<Option<(Ready, Changelog)>> {
     let feed = Feed {
         root: source.clone(),
         public_key: fs::read(key)?,
@@ -178,7 +174,7 @@ fn download(
             _lock: lock,
             resume: UpdateResume::Closed,
         },
-        offer,
+        feed.changes_since(version, offer),
     )))
 }
 
@@ -215,7 +211,7 @@ impl Updates {
     }
 
     #[cfg(test)]
-    pub(crate) fn preview(offer: UpdateManifest, cx: &mut App) {
+    pub(crate) fn preview(offer: Changelog, cx: &mut App) {
         // No staged file, running worker, or real installer in UI tests.
         Pending::default().register(false, cx);
         let updates = cx.global_mut::<Self>();

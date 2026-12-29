@@ -10,14 +10,14 @@ use crate::{
     listing::{ListingSource, ScanId},
     localization::text,
 };
-use drift_core::v1::{Empty, SearchAvailability, effect::Command, event::Action};
+use drift_core::v1::{Empty, effect::Command, event::Action};
 use gpui_kit::{Context, ScrollStrategy, Window};
 
 impl Explorer {
     pub fn dispatch(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
         match &action {
-            Action::OpenSearch(_) if self.search_availability != SearchAvailability::Ready => {
-                self.notify(Notice::SearchHint, cx);
+            Action::OpenSearch(_) if self.host.search.is_none() => {
+                self.notify(Notice::Error(text::INDEX_ERROR), cx);
             }
             Action::OpenTab(target) | Action::Navigate(target)
                 if !target.is_trash() && filesystem::path(target).is_none() =>

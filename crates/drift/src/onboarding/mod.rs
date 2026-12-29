@@ -1,6 +1,7 @@
 //! Optional composition around an ordinary Explorer. The live explorer never
 //! needs to know who is demonstrating a gesture or how far it has progressed.
 mod anchors;
+mod disks;
 mod lesson;
 mod overlay;
 mod picker;
@@ -79,12 +80,18 @@ pub fn attach(
             live,
             copy: None,
             picker: None,
+            disks: None,
             player: None,
             animation: None,
         };
         if let Some(entry) = startup {
             shell.choose(entry, window, cx);
         }
+        cx.observe_global_in::<crate::index::manager::Service>(window, |shell, window, cx| {
+            shell.offer_index(window, cx)
+        })
+        .detach();
+        shell.offer_index(window, cx);
         shell
     });
     platform::redraw_on_change(&workspace, window, cx);
@@ -95,13 +102,18 @@ pub struct Workspace {
     live: Entity<Explorer>,
     copy: Option<Entity<Explorer>>,
     picker: Option<picker::Picker>,
+    disks: Option<disks::Choice>,
     player: Option<Player>,
     animation: Option<Task<()>>,
 }
 
 impl Workspace {
     pub(crate) fn context_source<'a>(&self, cx: &'a App) -> Option<&'a Explorer> {
-        if self.copy.is_some() || self.picker.is_some() || self.player.is_some() {
+        if self.copy.is_some()
+            || self.picker.is_some()
+            || self.player.is_some()
+            || self.disks.is_some()
+        {
             return None;
         }
         Some(self.live.read(cx))
@@ -208,6 +220,7 @@ impl Workspace {
             self.player = None;
             self.copy = None;
             self.live.read(cx).focus.clone().focus(window, cx);
+            self.offer_index(window, cx);
         }
         cx.notify();
         running
@@ -227,6 +240,22 @@ impl Render for Workspace {
             .relative()
             .overflow_hidden()
             .child(self.visible().clone());
+        if let Some(choice) = &self.disks {
+            return container
+                .child(choice.draw(self.live.read(cx), window, cx))
+                .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                    if event.keystroke.key == "escape" {
+                        cx.stop_propagation();
+                        this.finish_index(false, window, cx);
+                    } else if !this
+                        .disks
+                        .as_ref()
+                        .is_some_and(|choice| choice.focus.contains_focused(window, cx))
+                    {
+                        cx.stop_propagation();
+                    }
+                }));
+        }
         if let Some(picker) = &self.picker {
             return container
                 .child(picker.draw(self.live.read(cx), window, cx))

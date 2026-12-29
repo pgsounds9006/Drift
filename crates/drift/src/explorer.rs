@@ -28,7 +28,7 @@ use crate::{
 };
 use drift_core::{
     InternalPage,
-    v1::{SearchAvailability, Shortcuts, event::Action},
+    v1::{Shortcuts, event::Action},
 };
 use gpui_kit::{
     Context, FocusHandle, Focusable, KeyDownEvent, Pixels, Point, ScrollStrategy,
@@ -54,7 +54,6 @@ pub struct Explorer {
     pub settings: Settings,
     pub locale: Locale,
     pub host: filesystem::Host,
-    pub search_availability: SearchAvailability,
     pub tree: crate::tree::FolderTree,
     pub address: address::AddressBar,
     pub(crate) rename: rename::Rename,
@@ -91,7 +90,22 @@ impl Explorer {
             view.notify(notice, cx);
         }
         view.apply_appearance(window, cx);
-        cx.observe_global::<crate::index::manager::Service>(|this, cx| {
+        let mut last = cx
+            .try_global::<crate::index::manager::Service>()
+            .map_or(0, |s| s.state().search_revision);
+        cx.observe_global::<crate::index::manager::Service>(move |this, cx| {
+            let (current, retired_through) = cx
+                .try_global::<crate::index::manager::Service>()
+                .map_or((0, last), |service| {
+                    let state = service.state();
+                    (state.search_revision, state.retired_through)
+                });
+            if current != last {
+                this.index_changed(last > retired_through, cx);
+                last = current;
+            } else if this.active().is_query_tab() {
+                cx.notify();
+            }
             if this.page == Some(InternalPage::Index) {
                 this.watch_index_progress(cx);
                 cx.notify();
@@ -130,12 +144,6 @@ impl Explorer {
             settings: Settings::default(),
             locale: Locale::english(),
             tree: crate::tree::FolderTree::new(&host.places, shortcuts, cx),
-            search_availability: host
-                .search
-                .as_ref()
-                .map_or(SearchAvailability::Disabled, |provider| {
-                    provider.observe(cx)
-                }),
             host,
             address,
             rename: Default::default(),

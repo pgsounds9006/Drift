@@ -33,6 +33,7 @@ fn only_the_approved_signed_file_reaches_the_local_cache() {
         }],
         package_id: PACKAGE.into(),
         version: "0.2.0".into(),
+        previous_notes: None,
         installer: Some(measure(&mut File::open(&setup).unwrap()).unwrap()),
     }
     .encode_to_vec();

@@ -23,6 +23,81 @@ fn apply(app: &Fixture, cx: &mut TestAppContext, events: Vec<Change>) {
 }
 
 #[gpui_kit::test]
+fn pickup_follows_the_pressed_name_through_reordering_but_never_replacement(
+    cx: &mut TestAppContext,
+) {
+    let name = "b long file name to drag.txt";
+    for removed in [false, true] {
+        let app = open(cx, &[LOCAL]);
+        scan(
+            &app,
+            vec![
+                entry(0, name),
+                entry(1, "c.txt"),
+                DirectoryEntry {
+                    directory: true,
+                    ..entry(2, "folder")
+                },
+            ],
+        );
+        cx.run_until_parked();
+        let at = cx
+            .update_window(app.window.into(), |_, w, cx| {
+                app.view.update(cx, |v, cx| {
+                    v.change_settings(|s| s.drag_extra_width = Some(32), cx)
+                });
+                w.render_frame(cx);
+                let label = w.find(("file-name-text", 0_u64)).bounds();
+                let other = w.find(("entry", 1_u64)).bounds();
+                let at = gpui_kit::point(label.right() - px(4.), other.center().y);
+                w.click(("entry-name", 1_u64), cx);
+                w.pointer_down(at, MouseButton::Left, cx);
+                at
+            })
+            .unwrap();
+        let mut changes = vec![Change::Inserted(entry(3, "a.txt"))];
+        if removed {
+            changes.push(Change::Removed(platform::encode(name.as_ref())));
+            changes.push(Change::Inserted(entry(4, name)));
+        }
+        apply(&app, cx, changes);
+        cx.update_window(app.window.into(), |_, w, cx| {
+            w.render_frame(cx);
+            let to = w.find(("entry", 2_u64)).bounds().center();
+            w.pointer_move(
+                at + gpui_kit::point(px(8.), px(0.)),
+                Some(MouseButton::Left),
+                cx,
+            );
+            w.render_frame(cx);
+            assert_eq!(
+                app.view.read(cx).active().selection.single(),
+                Some(if removed { 1 } else { 0 })
+            );
+            if removed {
+                assert!(w.try_find("carried-entries").is_none());
+            }
+            w.pointer_move(to, Some(MouseButton::Left), cx);
+            w.pointer_up(to, MouseButton::Left, cx);
+            if removed {
+                assert!(app.transfers.is_empty());
+            } else {
+                let drop =
+                    super::transfer::complete_drop(&app, drift_core::v1::drop_items::Effect::Move);
+                assert_eq!(
+                    drop.items[0].path,
+                    Some(platform::encode(
+                        PathBuf::from(LOCAL).join(name).as_os_str()
+                    ))
+                );
+            }
+        })
+        .unwrap();
+        cx.run_until_parked();
+    }
+}
+
+#[gpui_kit::test]
 fn created_folder_stays_editable_when_its_watch_event_arrives_late(cx: &mut TestAppContext) {
     for (replaced, clear_selection) in [(false, false), (true, false), (true, true)] {
         let app = open(cx, &[LOCAL]);

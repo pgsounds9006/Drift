@@ -21,6 +21,7 @@ mod update;
 
 pub use internal_uri::{InternalPage, InternalUri};
 pub use shortcuts::edit_shortcuts;
+pub use update::version as update_version;
 
 pub mod v1 {
     pub use drift_context::v1::*;

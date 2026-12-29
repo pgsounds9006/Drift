@@ -1,7 +1,7 @@
 [package]
 name = "drift"
 default-run = "DriftExplorer"
-version = "0.18.0"
+version = "0.19.0"
 edition = "2024"
 license = "GPL-3.0-only"
 publish = false
@@ -19,8 +19,7 @@ name = "DriftLauncher"
 path = "src/platform/windows/launcher.rs"
 
 [features]
-default = ["onboarding", "everything"]
-everything = ["dep:everything-ipc"]
+default = ["onboarding"]
 onboarding = []
 driver = ["gpui-kit/driver"]
 
@@ -33,6 +32,7 @@ protox = "0.10"
 unic-langid = "0.9"
 
 [dependencies]
+drift-index = { path = "../drift-index" }
 drift-core = { path = "../drift-core" }
 drift-ipc = { path = "../drift-ipc", features = ["host"] }
 drift-update = { path = "../drift-update" }
@@ -56,11 +56,9 @@ toml = "0.8"
 toml_edit = "0.22"
 unicode-normalization = "0.1"
 unic-langid = "0.9"
-rusqlite = { version = "0.44", features = ["bundled", "fallible_uint"] }
 
 [target.'cfg(windows)'.dependencies]
 notify = { version = "9", default-features = false }
-everything-ipc = { version = "0.1.4", optional = true }
 clipboard-win = { version = "5.5", features = ["std", "monitor"] }
 file_icon_provider = "1.0.3"
 raw-window-handle = "0.6"
@@ -84,6 +82,7 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [dev-dependencies]
+rusqlite = { version = "0.44", features = ["bundled", "fallible_uint"] }
 windows = { version = "0.62", features = ["Win32_System_Memory", "Win32_System_ProcessStatus", "Win32_System_StationsAndDesktops"] }
 gpui-kit = { version = "1.0.0", default-features = false, features = ["test-support"] }
 tempfile = "3"

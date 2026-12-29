@@ -84,11 +84,13 @@ message Preferences {
   bool hide_tree_paths = 16; // Folder shortcut subtitles. Volume labels use Design.
   optional uint32 ui_scale = 17; // 80, 90, 100 (default), 110 or 125 percent.
   bool show_navigation_buttons = 18;
-  // Extra logical pixels after the visible name for picking up a file (0..64).
-  // Absent uses all visible columns. Zero ends at the name.
+  // Pickup radius around the visible name in logical pixels (0..64).
+  // Absent uses all visible columns. Zero accepts only the name and icon.
   optional uint32 drag_extra_width = 19;
   bool name_ellipsis_at_end = 20; // Default: keep both ends of long file and folder names.
   repeated string hidden_menu_commands = 21;
+  // Presentation only: target class, command role and redacted visibility key.
+  repeated string pinned_menu_commands = 22;
 }
 
 // Decode this projection from the same legacy bytes as Preferences.

@@ -2,6 +2,7 @@
 //! must still be the object we observed in its parent before we descend.
 use super::{Format, Record, id, read, records, valid};
 use crate::{filesystem, platform};
+use drift_core::v1::index_root_result::{Root, root::Kind};
 use drift_core::v1::{DirectoryError, EntryIdentity, IndexedEntry, ItemKind};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use std::{
@@ -32,15 +33,59 @@ pub(crate) fn check_root(path: &Path) -> Result<(), DirectoryError> {
     check_directory(path)
 }
 
+pub(crate) fn fixed_roots() -> Vec<PathBuf> {
+    platform::drives()
+        .visible
+        .into_iter()
+        .filter(|p| platform::drives::local(p))
+        .collect()
+}
+
+pub(crate) fn probe(path: &Path) -> Result<Root, DirectoryError> {
+    let kind = platform::drives::index_kind(path)?;
+    let identity = read_root_token(path, record_format(kind))?;
+    Ok(Root {
+        kind: kind.into(),
+        identity,
+        can_watch: true,
+        can_replay_changes: false,
+        case_sensitive: Some(false),
+    })
+}
+
+// Select a single format per tree. Shares frequently support only the
+// 64-bit directory query, even when a handle supports extended IDs.
+fn record_format(kind: Kind) -> Format {
+    match kind {
+        Kind::Network | Kind::Removable => Format::Both,
+        _ => Format::Extended,
+    }
+}
+
+fn format(path: &Path) -> Format {
+    platform::drives::index_kind(path).map_or(Format::Extended, record_format)
+}
+
+// A directory and any usable ancestor share their volume. Registrations
+// never traverse mount points. Avoid reopening unrelated offline shares
+// when checking a new local folder against existing roots.
+pub(crate) fn may_overlap(a: &[u8], b: &[u8]) -> bool {
+    a.len() != 32 || b.len() != 32 || a[..8] == b[..8]
+}
+
 /// The volume, file ID and creation time bind a registration to one folder.
 pub(crate) fn root_token(path: &Path) -> Result<Vec<u8>, DirectoryError> {
-    check_root(path)?;
+    read_root_token(path, record_format(platform::drives::index_kind(path)?))
+}
+
+fn read_root_token(path: &Path, format: Format) -> Result<Vec<u8>, DirectoryError> {
+    check_directory(path)?;
     let file = OpenOptions::new()
         .access_mode(FILE_READ_ATTRIBUTES.0 | FILE_LIST_DIRECTORY.0)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0)
         .open(path)
         .map_err(filesystem::classify)?;
-    let key = id(&file, Format::Extended).ok_or(DirectoryError::UnsupportedLocation)?;
+    let key = id(&file, format).ok_or(DirectoryError::UnsupportedLocation)?;
     let meta = file.metadata().map_err(filesystem::classify)?;
     if !meta.is_dir() || unsafe_to_enter(meta.file_attributes()) {
         return Err(DirectoryError::UnsupportedLocation);
@@ -100,7 +145,7 @@ pub(crate) fn file_metadata(path: &Path, expected: &[u8]) -> Option<(u64, i64)> 
     if !info.is_file() || unsafe_to_enter(info.file_attributes()) {
         return None;
     }
-    let key = id(&file, Format::Extended)?;
+    let key = id(&file, format(path))?;
     if token(key.volume, &key.value, info.creation_time()) != expected {
         return None;
     }
@@ -184,6 +229,7 @@ fn size_entry(parent: &super::FileKey, row: Record) -> SizeEntry {
 pub(crate) struct Reader {
     buffer: Vec<u8>,
     root: Option<Vec<u8>>,
+    format: Option<Format>,
     #[cfg(test)]
     pub reads: usize,
 }
@@ -204,7 +250,7 @@ impl Reader {
         let Ok(info) = file.metadata() else {
             return false;
         };
-        let Some(key) = id(&file, Format::Extended) else {
+        let Some(key) = id(&file, format(path)) else {
             return false;
         };
         info.is_dir()
@@ -262,7 +308,8 @@ impl Reader {
         if !meta.is_dir() || unsafe_to_enter(meta.file_attributes()) {
             return Err(io::ErrorKind::Unsupported.into());
         }
-        let parent = id(&file, Format::Extended).ok_or(io::ErrorKind::Unsupported)?;
+        let format = *self.format.get_or_insert_with(|| format(path));
+        let parent = id(&file, format).ok_or(io::ErrorKind::Unsupported)?;
         let found = token(parent.volume, &parent.value, meta.creation_time());
         if let Some(expected) = expected.or(self.root.as_deref()) {
             if found != expected {
@@ -288,6 +335,14 @@ pub(crate) struct Changes {
 
 impl Changes {
     pub fn start(root: &Path, excluded: &HashSet<Vec<u8>>) -> Result<Self, DirectoryError> {
+        Self::subscribe(root, excluded, true)
+    }
+
+    pub fn subscribe(
+        root: &Path,
+        excluded: &HashSet<Vec<u8>>,
+        recursive: bool,
+    ) -> Result<Self, DirectoryError> {
         let parents = Arc::new(Mutex::new(Some(HashSet::new())));
         let output = Arc::clone(&parents);
         let base = root.to_owned();
@@ -328,7 +383,14 @@ impl Changes {
         })
         .map_err(|_| DirectoryError::Io)?;
         watch
-            .watch(root, RecursiveMode::Recursive)
+            .watch(
+                root,
+                if recursive {
+                    RecursiveMode::Recursive
+                } else {
+                    RecursiveMode::NonRecursive
+                },
+            )
             .map_err(|_| DirectoryError::Io)?;
         Ok(Self {
             _watch: watch,

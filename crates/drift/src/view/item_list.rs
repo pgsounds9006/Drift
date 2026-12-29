@@ -1,6 +1,7 @@
 //! A source provides data and sorting. The table owns layout and gestures.
 //! The list only requests the visible range. A paged source need not materialize it all.
 use super::columns::WidthPolicy;
+use super::pickup::VisibleNames;
 use super::*;
 use crate::{
     explorer::ListInput,
@@ -12,6 +13,7 @@ use std::{ops::Range, path::PathBuf, sync::Arc};
 struct NameColumn {
     width: Pixels,
     path: Option<PathHeading>,
+    pickup: Option<VisibleNames>,
 }
 
 #[derive(Clone, Copy)]
@@ -158,7 +160,6 @@ impl Item {
 }
 
 impl NameColumn {
-    // Measure once. Hit testing only needs the end of the visible text.
     fn cell(
         &self,
         view: &Explorer,
@@ -167,7 +168,7 @@ impl NameColumn {
         p: Palette,
         window: &Window,
         cx: &App,
-    ) -> (impl IntoElement + use<>, Pixels, impl IntoElement + use<>) {
+    ) -> (impl IntoElement + use<>, impl IntoElement + use<>) {
         let ordinal = item.row.ordinal;
         let (image, availability) = item.icon(view, p);
         let start = PANE_INSET + ICON_SIZE * p.zoom + ICON_GAP;
@@ -184,6 +185,7 @@ impl NameColumn {
             .flex_shrink_0()
             .child(
                 horizontal()
+                    .when_some(self.pickup.clone(), |el, names| name.track(el, names))
                     .id(("entry-name", ordinal))
                     .h_full()
                     .max_w_full()
@@ -198,11 +200,7 @@ impl NameColumn {
                     .test_support(),
             )
             .test_support();
-        (
-            cell,
-            start + name.visible_width(),
-            name.expanded(self.width),
-        )
+        (cell, name.expanded(self.width))
     }
 }
 
@@ -308,6 +306,7 @@ impl ItemList<DetailRows> {
         let name = NameColumn {
             width: measure(Field::File(Column::Name), px(280.) * p.zoom),
             path: Some(path),
+            pickup: None,
         };
         let values = columns
             .iter()
@@ -422,7 +421,7 @@ impl<S: Source> ItemList<S> {
         viewport.child(bar.left(x))
     }
 
-    pub fn body(self, view: &Explorer, p: Palette, cx: &Context<Explorer>) -> AnyElement {
+    pub fn body(mut self, view: &Explorer, p: Palette, cx: &Context<Explorer>) -> AnyElement {
         let origin = view.tabs.origin();
         let list = view.active();
         let surface = div()
@@ -433,6 +432,17 @@ impl<S: Source> ItemList<S> {
         let width = self.width();
         let height = self.row_height(p);
         let overflow = self.extent(p) > self.viewport;
+        let files = matches!(
+            list.source,
+            ListingSource::Directory { .. } | ListingSource::Search(_)
+        );
+        let radius = view
+            .settings
+            .values
+            .drag_extra_width
+            .map(|r| px(r as f32) * p.zoom);
+        let names = (files && radius.is_some()).then(VisibleNames::default);
+        self.name.pickup = names.clone();
         let rows = uniform_list(
             ("rows", origin.tab()),
             list.row_order().len(),
@@ -452,7 +462,47 @@ impl<S: Source> ItemList<S> {
         .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
         .pr(height)
         .track_scroll(&list.scroll)
-        .size_full();
+        .size_full()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |view, event: &MouseDownEvent, window, cx| {
+                if view.tabs.origin() != origin {
+                    cx.stop_propagation();
+                    return;
+                }
+                let clicked = view.gesture.clicked_row();
+                if !files && clicked.is_some() {
+                    return;
+                }
+                let scroll = view.active().scroll.0.borrow().base_handle.clone();
+                let viewport = scroll.bounds();
+                let mut columns = viewport;
+                columns.size.width = (width + scroll.offset().x).clamp(px(0.), viewport.size.width);
+                let measured = names.as_ref().map(|names| names.borrow());
+                let target = pickup::target(
+                    event.position,
+                    columns,
+                    clicked,
+                    radius,
+                    measured.as_deref().map_or(&[], Vec::as_slice),
+                );
+                if let Some(ordinal) = target {
+                    view.arm_pickup(ordinal);
+                    if clicked.is_none() {
+                        view.focus.focus(window, cx);
+                    }
+                } else {
+                    // Do not arm GPUI's enclosing drag listener for a marquee.
+                    cx.stop_propagation();
+                    view.press_area(event, window, cx);
+                }
+            }),
+        );
+        let rows = div()
+            .id(("file-source", origin.tab()))
+            .size_full()
+            .when(files, |el| Explorer::file_source(el, cx))
+            .child(rows);
         view.entry_area(surface, rows, overflow, p, cx)
             .into_any_element()
     }
@@ -496,7 +546,7 @@ impl<S: Source> ItemList<S> {
                 .into_any_element();
         }
         let fill = RowFill::resolve(selected, pointed);
-        let (cell, name_end, expanded) = self.name.cell(view, &item, fill, p, window, cx);
+        let (cell, expanded) = self.name.cell(view, &item, fill, p, window, cx);
         let width = self.width();
         let el = fill
             .row(p)
@@ -505,42 +555,13 @@ impl<S: Source> ItemList<S> {
             .h(self.row_height(p))
             .aria_selected(selected)
             .aria_label(item.path.to_string_lossy().into_owned());
-        let press = |surface: Stateful<Div>| {
-            let surface = match source {
-                ListingSource::Directory { .. } => {
-                    view.entry_source(surface, &item.path, key, item.row.directory, cx)
-                }
-                ListingSource::Search(_) => search_pickup(view, surface, &item, cx),
-                _ => surface,
-            };
-            surface.on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _, window, cx| {
-                    this.gesture.press(key);
-                    this.focus.focus(window, cx);
-                }),
-            )
-        };
-        let mut el = if file_target.is_some()
-            && let Some(extra) = view.settings.values.drag_extra_width
-        {
-            let end = name_end + px(extra as f32) * p.zoom;
-            let pickup = div()
-                .id(("file-pickup", ordinal))
-                .absolute()
-                .top_0()
-                .left_0()
-                .h_full()
-                .w(end.min(width));
-            el.child(press(pickup).test_support()).on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, event, window, cx| {
-                    this.press_area(Some(key), event, window, cx);
-                }),
-            )
-        } else {
-            press(el)
-        };
+        let mut el = el.on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, _, window, cx| {
+                this.gesture.press(key);
+                this.focus.focus(window, cx);
+            }),
+        );
         let target = item.clone();
         let origin = view.tabs.origin();
         el = el
@@ -608,7 +629,7 @@ impl<S: Source> ItemList<S> {
         };
         el.on_mouse_down(
             MouseButton::Right,
-            view.menu_for(item.path.clone(), target, cx),
+            view.menu_for(item.path.clone(), target, item.probe.clone(), cx),
         )
         .when(item.row.directory, |el| {
             let dir = location(&item.path);
@@ -647,6 +668,7 @@ impl ItemList<Directory> {
             name: NameColumn {
                 width: layout.name,
                 path: None,
+                pickup: None,
             },
             values,
             viewport: layout.available,
@@ -683,27 +705,6 @@ impl Source for Directory {
     fn drop_folder(&self) -> Option<&Path> {
         Some(&self.parent)
     }
-}
-
-fn search_pickup(
-    v: &Explorer,
-    el: Stateful<Div>,
-    item: &Item,
-    cx: &Context<Explorer>,
-) -> Stateful<Div> {
-    let origin = v.tabs.origin();
-    let picked = crate::search::Hit {
-        path: item.path.clone(),
-        directory: item.row.directory,
-    };
-    let index = item.row.ordinal as usize;
-    Explorer::file_source(el, cx, false, move |v| {
-        if v.tabs.origin() != origin {
-            return None;
-        }
-        let list = v.active();
-        list.search()?.drag_items(index, &picked, &list.selection)
-    })
 }
 
 impl Explorer {
@@ -772,10 +773,6 @@ impl Explorer {
                     this.gesture.cancel_press();
                 }
             }))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, event, window, cx| this.press_area(None, event, window, cx)),
-            )
             .relative()
             .min_h_0()
             .flex_1()

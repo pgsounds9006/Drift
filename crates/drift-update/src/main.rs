@@ -10,9 +10,11 @@ use prost::Message;
 
 // Rechecking an archive must work with the original signed notes, even
 // after the publisher's local translation resources change.
-fn matches_installer(mut signed: UpdateManifest, installer: &UpdateManifest) -> bool {
-    signed.notes.clear();
-    signed == *installer
+fn matches_installer(signed: &UpdateManifest, installer: &UpdateManifest) -> bool {
+    signed.format_version == installer.format_version
+        && signed.version == installer.version
+        && signed.package_id == installer.package_id
+        && signed.installer == installer.installer
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -40,18 +42,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut release = UpdateManifest {
         format_version: 1,
         notes: Vec::new(),
+        previous_notes: None,
         package_id: PACKAGE.into(),
         version,
         installer: Some(measure(&mut fs::File::open(root.join(SETUP))?)?),
     };
     if mode == "prepare" || mode == "prepare-test" {
-        release.notes = notes::for_version(&release.version, mode == "prepare-test", args.next())?;
+        let (latest, earlier) =
+            notes::for_version(&release.version, mode == "prepare-test", args.next())?;
+        let (history, reference) = drift_update::encode_history(&earlier)?;
+        release.notes = latest;
+        release.previous_notes = reference;
         let bytes = release.encode_to_vec();
         // Reserve space for the envelope and fixed-size signature. Legacy
         // installations accept signed indices of at most 4096 bytes.
         if bytes.len() > 4027 {
             return Err("release notes exceed the update index size limit".into());
         }
+        fs::write(root.join(drift_update::NOTES), history)?;
         fs::write(manifest, bytes)?;
         return Ok(());
     }
@@ -62,6 +70,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let output = PathBuf::from(args.next().ok_or("expected new output folder")?);
             fs::create_dir(&output)?;
             history::copy_installer(&root, &output, &release)?;
+            history::copy_notes(&root, &output, &record, &public_key)?;
             fs::write(output.join(INDEX), &record.signed_update)?;
         } else if let Some(expected) = args.next() {
             history::compare_index(&record, &PathBuf::from(expected))?;
@@ -83,9 +92,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let feed = Feed { root, public_key };
     let signed = feed.check("0.0.0")?.ok_or("missing signed release")?;
-    if !matches_installer(signed.clone(), &release) {
+    if !matches_installer(&signed, &release) {
         return Err("release does not match installer".into());
     }
+    feed.history(&signed)?;
     if mode == "seal" {
         // The public release body and internal history default to the same
         // verified content as the in-app update offer.

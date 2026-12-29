@@ -1,11 +1,10 @@
 //! Machine-local registrations are independent of the disposable SQLite files.
 //! One owner per profile; another process cannot change policy under a scan.
-use super::{Location, Problem, Schedule};
+use super::{Location, Problem, configuration};
 use crate::{platform, storage};
-use drift_core::v1::{DirectoryError, IndexProfile, PathValue};
+use drift_core::v1::{DirectoryError, IndexConfiguration, PathValue};
 use prost::Message;
 use std::{
-    collections::HashSet,
     fs, io,
     path::{Path, PathBuf},
 };
@@ -39,7 +38,7 @@ pub(super) struct Catalog {
     _lock: fs::File,
     pub base: PathBuf,
     pub data: PathBuf,
-    pub profile: IndexProfile,
+    pub profile: IndexConfiguration,
     original: Option<Vec<u8>>,
 }
 
@@ -53,41 +52,8 @@ impl Catalog {
             .write(true)
             .open(base.join("owner.lock"))?;
         lock.try_lock().map_err(|_| Problem::Busy)?;
-        let original = match fs::read(base.join("locations.pb")) {
-            Ok(bytes) => Some(bytes),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-            Err(e) => return Err(e.into()),
-        };
-        let profile = IndexProfile::decode(original.as_deref().unwrap_or_default())
-            .map_err(|_| Problem::Storage)?;
-        let data = profile
-            .storage
-            .as_ref()
-            .map(path)
-            .transpose()?
-            .unwrap_or_else(|| base.clone());
-        if data != base && data.file_name().and_then(|s| s.to_str()) != Some("Drift-Index") {
-            return Err(Problem::Storage);
-        }
-        let mut seen = HashSet::new();
-        for loc in &profile.locations {
-            let folder = path(loc.root.as_ref().ok_or(Problem::Storage)?)?;
-            if !seen.insert(&loc.id)
-                || loc.id.len() != 16
-                || loc.root_identity.is_empty()
-                || Schedule::try_from(loc.schedule).is_err()
-                || contains(&base, &folder)
-                || contains(&data, &folder)
-            {
-                return Err(Problem::Storage);
-            }
-            for excluded in &loc.excluded {
-                let sub = path(excluded)?;
-                if !contains(&folder, &sub) || contains(&sub, &folder) {
-                    return Err(Problem::Storage);
-                }
-            }
-        }
+        let (profile, original) = configuration::load(&base)?;
+        let data = configuration::validate(&profile, &base)?;
         Ok(Self {
             _lock: lock,
             base,
@@ -97,9 +63,14 @@ impl Catalog {
         })
     }
 
-    pub fn save(&mut self, next: IndexProfile) -> Result<(), Problem> {
+    pub fn save(&mut self, mut next: IndexConfiguration) -> Result<(), Problem> {
+        if next.revision != self.profile.revision {
+            return Err(Problem::StaleRevision);
+        }
+        configuration::validate(&next, &self.base)?;
+        next.revision = next.revision.checked_add(1).ok_or(Problem::Storage)?;
         storage::write(
-            &self.base.join("locations.pb"),
+            &self.base.join(configuration::CURRENT),
             &mut self.original,
             next.encode_to_vec(),
         )
@@ -108,25 +79,67 @@ impl Catalog {
         Ok(())
     }
 
-    pub fn register(&mut self, folder: PathBuf) -> Result<(), Problem> {
-        if !folder.is_absolute() || contains(&self.base, &folder) || contains(&self.data, &folder) {
-            return Err(Problem::Invalid);
-        }
-        let identity = platform::index::root_token(&folder)?;
-        if self.profile.locations.iter().any(|l| {
-            l.root_identity == identity
-                || contains(&root(l), &folder)
-                || contains(&folder, &root(l))
-        }) {
-            return Err(Problem::Overlap);
-        }
+    pub fn register(&mut self, folders: Vec<PathBuf>, introduction: bool) -> Result<(), Problem> {
         let mut next = self.profile.clone();
-        next.locations.push(Location {
-            id: Uuid::new_v4().as_bytes().to_vec(),
-            root: Some(encode(&folder)),
-            root_identity: identity,
-            ..Default::default()
-        });
+        if introduction {
+            if next.introduction_seen {
+                return Err(Problem::StaleRevision);
+            }
+            next.introduction_seen = true;
+        }
+        for folder in folders {
+            if !folder.is_absolute()
+                || contains(&self.base, &folder)
+                || contains(&self.data, &folder)
+            {
+                return Err(Problem::Invalid);
+            }
+            let probe = platform::index::probe(&folder)?;
+            let identity = probe.identity;
+            if next.registrations.iter().any(|l| {
+                l.root_identity == identity
+                    || contains(&root(l), &folder)
+                    || contains(&folder, &root(l))
+            }) {
+                return Err(Problem::Overlap);
+            }
+            let candidates = next
+                .registrations
+                .iter()
+                .filter(|other| platform::index::may_overlap(&identity, &other.root_identity))
+                .collect::<Vec<_>>();
+            if !candidates.is_empty() {
+                for parent in folder.ancestors().skip(1).filter(|p| p.is_absolute()) {
+                    if let Ok(token) = platform::index::root_token(parent)
+                        && candidates.iter().any(|l| l.root_identity == token)
+                    {
+                        return Err(Problem::Overlap);
+                    }
+                }
+                for other in candidates {
+                    if root(other)
+                        .ancestors()
+                        .skip(1)
+                        .filter(|p| p.is_absolute())
+                        .any(|p| {
+                            platform::index::root_token(p).is_ok_and(|token| token == identity)
+                        })
+                    {
+                        return Err(Problem::Overlap);
+                    }
+                }
+            }
+            next.registrations.push(Location {
+                id: Uuid::new_v4().as_bytes().to_vec(),
+                root: Some(encode(&folder)),
+                root_identity: identity,
+                enabled: true,
+                recursive: true,
+                retain_when_disconnected: true,
+                refresh: Some(configuration::automatic()),
+                ..Default::default()
+            });
+        }
         self.save(next)
     }
 
@@ -187,7 +200,7 @@ impl Catalog {
         if target != self.base
             && self
                 .profile
-                .locations
+                .registrations
                 .iter()
                 .any(|l| contains(&target, &root(l)) || contains(&root(l), &target))
         {
@@ -198,7 +211,7 @@ impl Catalog {
         let available = self.data_exists()?;
         let mut created = Vec::new();
         let result = (|| {
-            for loc in &self.profile.locations {
+            for loc in &self.profile.registrations {
                 let from = self.file(id(loc));
                 if !available || !from.try_exists()? {
                     continue;
@@ -222,7 +235,7 @@ impl Catalog {
             return Err(error);
         }
         let mut outcome = Ok(());
-        for loc in &self.profile.locations {
+        for loc in &self.profile.registrations {
             if self.remove_data(id(loc)).is_err() {
                 outcome = Err(Problem::Storage);
             }

@@ -231,19 +231,26 @@ impl SystemIcons {
 
     #[cfg(test)]
     pub fn cached(path: PathBuf, scale: f32, probe: Probe, state: Availability) -> Self {
+        Self::with_artwork(
+            path,
+            scale,
+            probe,
+            Artwork {
+                availability: Some(state),
+                ..Default::default()
+            },
+        )
+    }
+
+    #[cfg(test)]
+    pub fn with_artwork(path: PathBuf, scale: f32, probe: Probe, artwork: Artwork) -> Self {
         let icons = Self::new(async_channel::bounded(1).0);
         let key = Key {
             path,
             pixels: (16. * scale).round() as u16,
             probe,
         };
-        icons.images.borrow_mut().put(
-            key,
-            Artwork {
-                availability: Some(state),
-                ..Default::default()
-            },
-        );
+        icons.images.borrow_mut().put(key, artwork);
         icons
     }
 

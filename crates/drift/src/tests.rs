@@ -246,11 +246,9 @@ fn open_with_storage(
         size_cache,
         watches: None,
         icons: None,
-        search: Some(crate::search::Provider::new(
-            "test-index",
-            move || Some(search.clone()),
-            None,
-        )),
+        search: Some(crate::search::Provider::new("test-index", move || {
+            Some(search.clone())
+        })),
         places: crate::places::Places::new(vec![PathBuf::from(LOCAL)]),
         shortcuts,
         #[cfg(feature = "onboarding")]

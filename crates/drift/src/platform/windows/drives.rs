@@ -24,7 +24,9 @@ use windows::core::PCWSTR;
 
 use windows_sys::Win32::System::{
     Diagnostics::Debug::{GetThreadErrorMode, SEM_FAILCRITICALERRORS, SetThreadErrorMode},
-    WindowsProgramming::{DRIVE_CDROM, DRIVE_FIXED, DRIVE_RAMDISK, DRIVE_REMOTE, DRIVE_REMOVABLE},
+    WindowsProgramming::{
+        DRIVE_CDROM, DRIVE_FIXED, DRIVE_NO_ROOT_DIR, DRIVE_RAMDISK, DRIVE_REMOTE, DRIVE_REMOVABLE,
+    },
 };
 
 use crate::{
@@ -37,6 +39,32 @@ const EXPLORER: &str = r"Software\Microsoft\Windows\CurrentVersion\Policies\Expl
 
 pub(super) fn local(path: &Path) -> bool {
     path.is_absolute() && letter(path).is_some_and(fixed)
+}
+
+pub(super) fn index_kind(
+    path: &Path,
+) -> Result<drift_core::v1::index_root_result::root::Kind, drift_core::v1::DirectoryError> {
+    use drift_core::v1::{DirectoryError::UnsupportedLocation, index_root_result::root::Kind};
+    if !path.is_absolute() {
+        return Err(UnsupportedLocation);
+    }
+    if let Some(Component::Prefix(prefix)) = path.components().next()
+        && let Prefix::UNC(_, share) | Prefix::VerbatimUNC(_, share) = prefix.kind()
+    {
+        return (!share.is_empty())
+            .then_some(Kind::Network)
+            .ok_or(UnsupportedLocation);
+    }
+    let drive = letter(path).ok_or(UnsupportedLocation)?;
+    let root = [drive as u16, b':' as u16, b'\\' as u16, 0];
+    // SAFETY: root is a live, NUL-terminated drive path.
+    match unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) } {
+        DRIVE_FIXED => Ok(Kind::Fixed),
+        DRIVE_REMOVABLE => Ok(Kind::Removable),
+        DRIVE_REMOTE => Ok(Kind::Network),
+        DRIVE_NO_ROOT_DIR => Err(drift_core::v1::DirectoryError::Disconnected),
+        _ => Err(UnsupportedLocation),
+    }
 }
 
 fn fixed(drive: u8) -> bool {

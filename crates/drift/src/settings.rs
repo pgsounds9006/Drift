@@ -5,6 +5,7 @@ pub(crate) use context_menu::MenuTab;
 pub(crate) mod design;
 mod folders;
 pub(crate) mod keyboard;
+pub(crate) mod preferences;
 pub(crate) mod update;
 
 use drift_core::{
@@ -44,6 +45,30 @@ pub(crate) struct CommandSearch {
     _subscription: Subscription,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum IndexSection {
+    Location(uuid::Uuid),
+    Storage,
+}
+
+/// Window-local disclosure state. A scan result must never move the viewport.
+#[derive(Default)]
+pub(crate) struct IndexPage {
+    pub expanded: std::collections::HashSet<IndexSection>,
+    pub reveal: std::rc::Rc<std::cell::Cell<Option<IndexSection>>>,
+    pub scroll: gpui_kit::ScrollHandle,
+}
+
+impl IndexPage {
+    pub fn toggle(&mut self, section: IndexSection) {
+        let opened = !self.expanded.remove(&section);
+        if opened {
+            self.expanded.insert(section);
+        }
+        self.reveal.set(opened.then_some(section));
+    }
+}
+
 #[derive(Default)]
 pub struct Settings {
     pub(crate) context_menu: context_menu::ContextMenu,
@@ -70,6 +95,7 @@ pub struct Settings {
     pub(crate) design_section: usize,
     pub(crate) design_open: bool,
     index_progress: Option<Task<()>>,
+    pub(crate) index_page: IndexPage,
 }
 
 impl Settings {
@@ -166,7 +192,15 @@ impl Settings {
     }
 
     pub fn slider(&self) -> &Entity<SliderState> {
-        &self.slider.as_ref().expect("appearance page mounted").0
+        &self.slider.as_ref().expect("backdrop controls mounted").0
+    }
+
+    // A reset or reload replaces the model behind both editors, even if
+    // only one of them is visible on the current page.
+    fn clear_display_editors(&mut self) {
+        self.accent_picker = None;
+        self.slider = None;
+        self.preview = None;
     }
 
     pub(crate) fn drag_slider(&self) -> &Entity<SliderState> {
@@ -210,8 +244,7 @@ impl Explorer {
             crate::lifetime::apply_activation(self.settings.keyboard.activation(), cx);
             self.settings.configure_updates(cx);
             self.update_folder_order(before, cx);
-            self.settings.slider = None;
-            self.settings.preview = None;
+            self.settings.clear_display_editors();
             self.settings.drag_slider = None;
             self.settings_controls(self.page, window, cx);
             let tag = self.settings.values.ui_language.clone();
@@ -335,8 +368,7 @@ impl Explorer {
             },
             cx,
         );
-        self.settings.preview = None;
-        self.settings.slider = None;
+        self.settings.clear_display_editors();
         self.settings_controls(self.page, window, cx);
         self.apply_appearance(window, cx);
         window.refresh();
@@ -344,32 +376,25 @@ impl Explorer {
     }
 
     pub(crate) fn reset_file_list(&mut self, cx: &mut Context<Self>) {
-        self.change_settings(
-            |pref| {
-                pref.folders_first = false;
-                pref.drag_extra_width = None;
-                if let Some(columns) = &mut pref.file_columns {
-                    columns.hide_modified = false;
-                    columns.hide_size = false;
-                    columns.auto_name_extra_width = None;
-                    if *columns == Default::default() {
-                        pref.file_columns = None;
-                    }
-                }
-            },
-            cx,
-        );
+        self.change_settings(preferences::reset_file_list, cx);
+        self.mount_drag_slider(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn reset_drag_area(&mut self, cx: &mut Context<Self>) {
+        self.change_settings(|p| (preferences::DRAG_AREA.write)(p, None), cx);
         self.mount_drag_slider(cx);
         cx.notify();
     }
 
     fn mount_drag_slider(&mut self, cx: &mut Context<Self>) {
-        let width = self.settings.values.drag_extra_width.unwrap_or(32);
+        let width = (preferences::DRAG_AREA.read)(&self.settings.values)
+            .unwrap_or(preferences::CUSTOM_DISTANCE);
         let slider = cx.new(|_| {
             SliderState::new()
                 .min(0.)
                 .max(MAX_DRAG_EXTRA_WIDTH as f32)
-                .step(4.)
+                .step(preferences::DISTANCE_STEP as f32)
                 .default_value(width as f32)
         });
         let subscription = cx.subscribe(&slider, |this, _, event: &SliderEvent, cx| match event {
@@ -379,7 +404,7 @@ impl Explorer {
                     return;
                 }
                 this.change_settings(
-                    |prefs| prefs.drag_extra_width = Some(value.end().round() as u32),
+                    |prefs| (preferences::DRAG_AREA.write)(prefs, Some(value.end().round() as u32)),
                     cx,
                 );
             }
@@ -464,6 +489,9 @@ impl Explorer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if page != Some(InternalPage::Index) {
+            self.settings.index_page = IndexPage::default();
+        }
         self.watch_index_progress(cx);
         self.mount_command_search(page, window, cx);
         if page == Some(InternalPage::Files) {
@@ -474,9 +502,16 @@ impl Explorer {
             self.settings.drag_slider = None;
         }
         if page != Some(InternalPage::Appearance) {
-            self.mount_design(window, cx);
-            self.settings.slider = None;
             self.settings.accent_picker = None;
+        } else if self.settings.accent_picker.is_none() {
+            self.mount_accent_picker(window, cx);
+        }
+        self.mount_design(window, cx);
+        if !matches!(
+            page,
+            Some(InternalPage::Appearance | InternalPage::Navigation)
+        ) {
+            self.settings.slider = None;
             if self.settings.preview.take().is_some() {
                 self.apply_appearance(window, cx);
             }
@@ -485,6 +520,10 @@ impl Explorer {
         if self.settings.slider.is_some() {
             return;
         }
+        self.mount_acrylic_slider(window, cx);
+    }
+
+    fn mount_accent_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let accent = self.settings.values.accent_color;
         let picker = cx.new(|cx| {
             let picker = ColorPickerState::new(window, cx);
@@ -514,6 +553,9 @@ impl Explorer {
             },
         );
         self.settings.accent_picker = Some((picker, subscription));
+    }
+
+    fn mount_acrylic_slider(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let slider = cx.new(|_| {
             SliderState::new()
                 .min(0.)
@@ -546,7 +588,6 @@ impl Explorer {
             },
         );
         self.settings.slider = Some((slider, subscription));
-        self.mount_design(window, cx);
     }
 
     fn update_folder_order(&mut self, before: bool, cx: &mut Context<Self>) {

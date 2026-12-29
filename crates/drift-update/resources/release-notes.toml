@@ -1,5 +1,51 @@
 # Add one bilingual entry with each user-visible change. At release time
 # rename [unreleased] to ["x.y.z"]. Keep published entries unchanged.
+["0.19.0"]
+features = [
+  { ko = "확장 명령 호버·핀 클릭으로 대상별 고정 전환", en = "Hover and click the pin to toggle per target." },
+  { ko = "설정>컨텍스트 메뉴>기본값 복원 시 숨김·고정 해제", en = "Settings>Context menu>Restore defaults unhides and unpins all." },
+  { ko = "Everything 없이 Ctrl+P·돋보기 검색", en = "Ctrl+P or Search without Everything." },
+  { ko = "디스크 기본 미선택, 나중에·Esc로 생략", en = "No drives preset. Later or Esc skips." },
+  { ko = "경로·와일드카드·ext:·size:·dm: 조합, 미지원 조건 경고", en = "Mix paths, wildcards, ext:, size:, dm:. Unsupported filters warn." },
+  { ko = "색인 중 결과·범위 표시", en = "Results and scope mid-scan." },
+  { ko = "설정>파일 색인>위치 추가로 드라이브·공유 등록", en = "Settings>File index>Add location adds drives or shares." },
+  { ko = "설정>파일 색인 기본값은 감시·24시간 주기", en = "Settings>File index defaults to watching and 24h scans." },
+  { ko = "설정>파일 색인>다시 검사>직접 설정에 분 간격·매일 시각 입력", en = "Settings>File index>Rescan>Custom takes minutes or daily time." },
+  { ko = "설정>파일 색인>하위 폴더 포함은 기본 켜짐", en = "Settings>File index>Include subfolders defaults on." },
+  { ko = "설정>파일 색인 끊긴 위치 숨김·기본 보관", en = "Settings>File index hides offline results, kept by default." },
+  { ko = "설정>파일 색인>수집 범위(기본 전체) 변경 시 재색인", en = "Settings>File index>Collection edits reindex (default all)." },
+  { ko = "설정>파일 색인>검색 범위·검색에서 숨김은 결과만 제한(기본 없음)", en = "Settings>File index>Search and Hide in search filter results only (default none)." },
+  { ko = "설정>파일 목록에서 끌기·범위 선택 연습", en = "Try drag and selection in Settings>File list." },
+]
+improvements = [
+  { ko = "메뉴에 원본 아이콘 표시", en = "Item icon in menu header." },
+  { ko = "용량·섹션·그룹 다색 아이콘", en = "Multicolor usage, section and group icons." },
+  { ko = "메뉴 분류명 제거·간격 확대", en = "Menu groups use gaps." },
+  { ko = "확장 조회는 커서로만 표시", en = "Cursor-only menu progress." },
+  { ko = "우클릭 기본 명령 우선, 확장은 우측(좁으면 아래)", en = "Built-ins first, extensions right or below on right-click." },
+  { ko = "메뉴 제목 클릭은 열기, 폴더 +는 새 탭", en = "Click title to open, + for a folder tab." },
+  { ko = "설정>파일 목록>파일 드래그 범위(기본 마지막 열까지) 지정 시 가까운 이름 선택", en = "Settings>File list>File drag area defaults to last column. Custom picks nearest name." },
+  { ko = "끌기 범위만 복원", en = "Reset drag area only." },
+  { ko = "열 제목 우클릭 시 현재 폴더 열 맞춤", en = "Right-click header to fit columns here." },
+  { ko = "파일 목록·탐색·모양 제목 옆에서 복원", en = "Reset File list, Navigation or Appearance by title." },
+  { ko = "설정>탐색·모양에서 탭 배경(기본 Mica) 변경, 모양에서 복원", en = "Tab background (Mica) in Settings>Navigation or Appearance. Reset in Appearance." },
+  { ko = "색인 경로 펼치기·동기화·전환", en = "Expand, sync or toggle index paths." },
+  { ko = "Enter로 색인 주기·규칙 적용", en = "Enter applies schedules or rules." },
+  { ko = "규칙 비우기·적용 시 이 범위만 초기화", en = "Clear rules and Apply reset this scope." },
+  { ko = "저장소 펼쳐 색인 이동·삭제", en = "Expand storage to move or clear data." },
+  { ko = "좁은 창에 줄바꿈·메뉴", en = "Narrow views wrap or use menus." },
+  { ko = "색인 갱신 시 위치 유지·교체 파일 선택 해제", en = "Refresh keeps position, deselects replaced files." },
+  { ko = "설정>Drift 정보에 새 버전 최신순 표시", en = "Settings>About Drift lists updates newest first." },
+]
+fixes = [
+  { ko = "끌면 선택, 하나면 이름 표시", en = "Dragging selects and names a single item." },
+  { ko = "적용 위에 색인 입력 오류 표시", en = "Index errors above Apply." },
+  { ko = "색인 변경 시 이전 확인·폴더 선택 취소", en = "Index edits cancel old prompts and folder picks." },
+  { ko = "하위 메뉴 아이콘 색 복원", en = "Submenu icon colors restored." },
+  { ko = "늦은 메뉴 아이콘 표시", en = "Late menu icons appear." },
+  { ko = "설정·우클릭 확장 기본 아이콘 통일", en = "Shared fallback icons in settings and menus." },
+]
+
 ["0.18.0"]
 improvements = [
   { ko = "설정 → 컨텍스트 메뉴 → 확장 명령에서 하위 메뉴가 있는 항목은 이름 옆에 ›가 표시됩니다.", en = "In Settings → Context menu → Extensions, a › next to a name indicates a submenu." },

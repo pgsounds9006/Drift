@@ -1,19 +1,27 @@
 //! One SQLite transaction per accepted observation. A revision is never
 //! visible on disk without all of its entry, report and identity changes.
-use super::{Id, LocalIndex, name, store};
-use crate::platform;
+use crate::{Engine, Id, Phase, traversable};
 use drift_core::v1::{
-    IndexBatch, IndexCoverage, IndexedEntry, ItemKind, index_coverage::Freshness,
+    CollectIndex, IndexCoverage, IndexFolderReport, IndexRevision, IndexedEntry,
+    collect_index::Mode, index_coverage::Freshness,
 };
 use prost::Message;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, params};
 use std::{
-    collections::{HashMap, HashSet},
-    path::{Component, Path},
+    collections::HashSet,
+    path::Path,
+    sync::atomic::{AtomicBool, Ordering},
 };
+fn check(cancel: Option<&AtomicBool>) -> Result<(), Error> {
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        Err(Error::Cancelled)
+    } else {
+        Ok(())
+    }
+}
 
 #[derive(Debug, PartialEq)]
-pub(super) enum Error {
+pub enum Error {
     Corrupt,
     Storage,
     Cancelled,
@@ -59,7 +67,7 @@ impl Header {
     }
 }
 
-pub(super) struct Checkpoint(Connection);
+pub struct Checkpoint(Connection);
 
 impl Checkpoint {
     pub fn open(path: &Path) -> Result<Self, Error> {
@@ -100,18 +108,25 @@ impl Checkpoint {
         .ok()
     }
 
-    // Loaded rows never authorize I/O. Validate the graph before calling
-    // Store::apply, then let the collector verify it from the live root down.
-    pub fn restore(&self, index: &mut LocalIndex, identity: &[u8]) -> Result<Option<i64>, Error> {
+    /// A restored scope is private until the host validates native names,
+    /// root identity and offline changes. No filesystem adapter runs here.
+    pub fn restore(
+        &self,
+        request: &CollectIndex,
+        identity: &[u8],
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Option<(Engine, Option<i64>)>, Error> {
+        check(cancel)?;
         let Some(header) = self.0.query_row(
             "SELECT request,identity,generation,next_id,observed,success,count FROM head WHERE id=1", [],
             Header::read,
         ).optional()? else { return Ok(None) };
         let mut saved = drift_core::v1::CollectIndex::decode(header.request.as_slice())
             .map_err(|_| Error::Corrupt)?;
-        let scope = std::mem::replace(&mut saved.scope_id, index.request.scope_id.clone());
-        if scope.len() != 16
-            || saved != index.request
+        let scope = std::mem::replace(&mut saved.scope_id, request.scope_id.clone());
+        if scope.is_empty()
+            || &saved != request
+            || saved.mode() != Mode::Track
             || header.identity != identity
             || header.generation == 0
             || header.next_id == 0
@@ -121,93 +136,78 @@ impl Checkpoint {
 
         let mut stmt = self.0.prepare("SELECT id,entry,report FROM entries")?;
         let mut rows = stmt.query([])?;
-        let mut parents = HashMap::<Id, Vec<IndexedEntry>>::new();
-        let mut batch = IndexBatch::default();
-        let mut root = false;
+        let mut entries = Vec::new();
+        let mut reports = Vec::new();
         while let Some(row) = rows.next()? {
             let id: Id = row.get(0)?;
-            if id.is_multiple_of(1024)
-                && index.progress.as_ref().is_some_and(|p| p.check().is_err())
-            {
-                return Err(Error::Cancelled);
-            }
-            if id >= header.next_id {
-                return Err(Error::Corrupt);
+            if id.is_multiple_of(1024) {
+                check(cancel)?;
             }
             let folder = if id == 0 {
-                root = true;
                 true
             } else {
                 let entry =
                     IndexedEntry::decode(row.get_ref(1)?.as_blob().map_err(|_| Error::Corrupt)?)
                         .map_err(|_| Error::Corrupt)?;
-                if entry.id != id
-                    || !matches!(entry.kind(), ItemKind::File | ItemKind::Folder)
-                    || !entry
-                        .name
-                        .as_ref()
-                        .is_some_and(|v| v.valid() && platform::decode(v).is_some())
-                {
+                if entry.id != id {
                     return Err(Error::Corrupt);
                 }
-                let component = name(&entry);
-                if !matches!(Path::new(&*component).components().next(),Some(Component::Normal(part)) if part == &*component)
-                {
-                    return Err(Error::Corrupt);
-                }
-                let folder = store::traversable(&entry);
-                parents.entry(entry.parent_id).or_default().push(entry);
+                let folder = traversable(&entry);
+                entries.push(entry);
                 folder
             };
             if folder {
-                let report =
+                let mut report =
                     IndexCoverage::decode(row.get_ref(2)?.as_blob().map_err(|_| Error::Corrupt)?)
                         .map_err(|_| Error::Corrupt)?;
-                batch.reports.push(index.report(id, report.omissions));
-            }
-        }
-        if !root {
-            return Err(Error::Corrupt);
-        }
-        let mut pending = vec![0];
-        while let Some(parent) = pending.pop() {
-            if let Some(children) = parents.remove(&parent) {
-                let mut names = HashSet::new();
-                for entry in &children {
-                    if !names.insert(name(entry)) {
-                        return Err(Error::Corrupt);
-                    }
-                    if store::traversable(entry) {
-                        pending.push(entry.id);
-                    }
+                // Older databases stored only the omissions. The host always
+                // reconciles a restored tree before it can become readable.
+                if report.freshness == 0 {
+                    report.freshness = Freshness::Current.into();
                 }
-                batch.upserts.extend(children);
+                reports.push(IndexFolderReport {
+                    folder_id: id,
+                    coverage: Some(report),
+                });
             }
         }
-        if !parents.is_empty() || batch.upserts.len() != header.count {
+        if entries.len() != header.count {
             return Err(Error::Corrupt);
         }
-        index.store.apply(batch, |_, _| {});
-        index.store.dirty = Some(HashSet::new());
-        index.request.scope_id = scope.clone();
-        index.revision.scope_id = scope;
-        index.revision.generation = header.generation;
-        index.next_id = header.next_id;
-        index.observed = header.observed;
-        Ok(header.success)
+        let mut engine = Engine::restore(
+            IndexRevision {
+                scope_id: scope,
+                generation: header.generation,
+            },
+            header.observed,
+            header.next_id,
+            entries,
+            reports,
+        )
+        .map_err(|_| Error::Corrupt)?;
+        engine.store.dirty = Some(HashSet::new());
+        check(cancel)?;
+        Ok(Some((engine, header.success)))
     }
 
     pub fn save(
         &mut self,
-        index: &mut LocalIndex,
+        index: &mut Engine,
+        scope: &CollectIndex,
         identity: &[u8],
         success: Option<i64>,
+        cancel: Option<&AtomicBool>,
     ) -> Result<(), Error> {
-        if index.freshness == Freshness::Recheck {
+        if index.phase != Phase::Tracking
+            || index.freshness == Freshness::Recheck
+            || scope.mode() != Mode::Track
+            || scope.scope_id != index.revision.scope_id
+        {
             return Err(Error::Corrupt);
         }
+        check(cancel)?;
         let tx = self.0.transaction()?;
-        let request = index.request.encode_to_vec();
+        let request = scope.encode_to_vec();
         // A live watcher can outlast a cache eviction. Only apply deltas
         // when the previous rows belong to this exact scope and policy.
         let incremental = index.store.dirty.is_some()
@@ -216,13 +216,7 @@ impl Checkpoint {
                 params![&request, identity],
                 |row| row.get::<_, bool>(0),
             )?;
-        let check = || {
-            if index.progress.as_ref().is_some_and(|p| p.check().is_err()) {
-                Err(Error::Cancelled)
-            } else {
-                Ok(())
-            }
-        };
+
         {
             let mut upsert =
                 tx.prepare("INSERT OR REPLACE INTO entries(id,entry,report) VALUES(?,?,?)")?;
@@ -230,7 +224,7 @@ impl Checkpoint {
             let mut data = Vec::new();
             let mut write = |id: Id| -> Result<(), Error> {
                 if id.is_multiple_of(1024) {
-                    check()?;
+                    check(cancel)?;
                 }
                 data.clear();
                 if let Some(row) = index.store.entries.get(&id) {
@@ -242,7 +236,7 @@ impl Checkpoint {
                 let report = index.store.folders.get(&id).map(|f| {
                     IndexCoverage {
                         omissions: f.report.clone(),
-                        ..Default::default()
+                        freshness: index.freshness.into(),
                     }
                     .encode_to_vec()
                 });
@@ -273,7 +267,7 @@ impl Checkpoint {
                 index.store.entries.len()
             ],
         )?;
-        check()?;
+        check(cancel)?;
         tx.commit()?;
         index.store.dirty.get_or_insert_default().clear();
         Ok(())

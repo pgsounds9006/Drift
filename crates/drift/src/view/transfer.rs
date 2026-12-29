@@ -3,6 +3,7 @@
 use super::*;
 use crate::{filesystem::Transfer, platform};
 use drift_core::v1::{DropItems, ItemKind, ItemTarget, Tab, drop_items::Effect};
+use gpui_kit::assets::IconName;
 use std::{
     cell::{Cell, OnceCell},
     path::PathBuf,
@@ -194,25 +195,21 @@ impl Explorer {
             })
     }
 
-    pub(super) fn file_source(
-        element: Stateful<Div>,
-        cx: &Context<Self>,
-        pin: bool,
-        snapshot: impl Fn(&mut Self) -> Option<Vec<ItemTarget>> + 'static,
-    ) -> Stateful<Div> {
+    pub(super) fn file_source(element: Stateful<Div>, cx: &Context<Self>) -> Stateful<Div> {
         let view = cx.weak_entity();
         element
             .on_drag(Pickup::default(), move |pickup, offset, window, cx| {
                 let hover = Rc::new(Cell::new(Hover::None));
-                let (locale, shortcut) = view
+                let (locale, name_end, shortcut) = view
                     .update(cx, |view, cx| {
-                        let items = snapshot(view).unwrap_or_default();
+                        let items = view.take_pickup(cx).unwrap_or_default();
                         view.clear_drag();
                         let mut shortcut = None;
-                        if pin
+                        if view.active().is_directory()
                             && let [item] = items.as_slice()
                             && item.kind() == ItemKind::Folder
                             && let Some(path) = item.path.as_ref().and_then(platform::decode)
+                            && view.tree.can_pin(Path::new(&path))
                         {
                             let path = Path::new(&path);
                             view.begin_shortcut(crate::tree::shortcut(path), cx);
@@ -226,12 +223,17 @@ impl Explorer {
                             sources,
                             hover: hover.clone(),
                         }));
-                        (view.locale, shortcut)
+                        (
+                            view.locale,
+                            view.settings.values.name_ellipsis_at_end,
+                            shortcut,
+                        )
                     })
-                    .unwrap_or_else(|_| (Locale::english(), None));
-                let count = pickup.0.get().map_or(0, |batch| batch.items.len());
+                    .unwrap_or_else(|_| (Locale::english(), false, None));
+                let caption = pickup.0.get().and_then(|batch| batch.caption(locale));
                 cx.new(|_| CarriedEntries {
-                    count,
+                    caption,
+                    name_end,
                     offset,
                     locale,
                     shortcut,
@@ -425,8 +427,30 @@ impl Explorer {
     }
 }
 
+impl Batch {
+    fn caption(&self, locale: Locale) -> Option<(IconName, SharedString)> {
+        match self.items.as_slice() {
+            [] => None,
+            [item] => {
+                let path = platform::decode(item.path.as_ref()?)?;
+                let icon = if item.kind() == ItemKind::Folder {
+                    IconName::FolderClosed
+                } else {
+                    IconName::FileText
+                };
+                Some((icon, label(Path::new(&path)).into()))
+            }
+            items => Some((
+                IconName::Layers,
+                text::item_count(locale, items.len()).into(),
+            )),
+        }
+    }
+}
+
 struct CarriedEntries {
-    count: usize,
+    caption: Option<(IconName, SharedString)>,
+    name_end: bool,
     offset: Point<Pixels>,
     locale: Locale,
     shortcut: Option<DragPreview>,
@@ -435,7 +459,7 @@ struct CarriedEntries {
 
 impl Render for CarriedEntries {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.count == 0 {
+        let Some((symbol, caption)) = &self.caption else {
             return div().into_any_element();
         };
         if let Some(shortcut) = &self.shortcut
@@ -453,6 +477,7 @@ impl Render for CarriedEntries {
         let theme = cx.theme();
         horizontal()
             .id("carried-entries")
+            .aria_label(caption.clone())
             .relative()
             .left(self.offset.x + px(14.))
             .top(self.offset.y + px(12.))
@@ -465,8 +490,12 @@ impl Render for CarriedEntries {
             .px(GROUP_GAP)
             .h(px(32.))
             .gap(ICON_GAP)
-            .child(Icon::new(gpui_kit::assets::IconName::Layers).size(ICON_SIZE))
-            .child(text::item_count(self.locale, self.count))
+            .child(icon(*symbol))
+            .child(
+                name_label(self.name_end)
+                    .max_w(px(240.))
+                    .child(caption.clone()),
+            )
             .when_some(action, |el, action| {
                 el.child(self.locale.text(if matches!(hover, Hover::Trash) {
                     text::TRASH_MOVE

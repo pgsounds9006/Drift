@@ -6,7 +6,7 @@ use std::{
 };
 
 use drift_core::v1::{ReleaseRecord, SignedRelease, UpdateManifest};
-use drift_update::{Feed, INDEX, SETUP, measure, signed_manifest, verify_signature};
+use drift_update::{Feed, INDEX, NOTES, SETUP, measure, signed_manifest, verify_signature};
 use prost::Message;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -21,17 +21,22 @@ fn read_limited(path: &Path, limit: u64) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn validate(record: &ReleaseRecord, release: &UpdateManifest, key: &[u8]) -> Result<()> {
+fn validate(
+    record: &ReleaseRecord,
+    release: &UpdateManifest,
+    key: &[u8],
+) -> Result<UpdateManifest> {
+    let offer = signed_manifest(key, &record.signed_update)?;
     if !matches!(record.git_commit.len(), 40 | 64)
         || !record.git_commit.bytes().all(|b| b.is_ascii_hexdigit())
         || record.published_utc.len() != 20
         || !record.published_utc.ends_with('Z')
         || record.changes.trim().is_empty()
-        || !super::matches_installer(signed_manifest(key, &record.signed_update)?, release)
+        || !super::matches_installer(&offer, release)
     {
         return Err("invalid release metadata or mismatched installer".into());
     }
-    Ok(())
+    Ok(offer)
 }
 
 pub fn prepare(
@@ -57,7 +62,12 @@ pub fn verify(root: &Path, release: &UpdateManifest, key: &[u8]) -> Result<Relea
     let signed = SignedRelease::decode(data.as_slice())?;
     verify_signature(key, &signed.record, &signed.signature)?;
     let record = ReleaseRecord::decode(signed.record.as_slice())?;
-    validate(&record, release, key)?;
+    let offer = validate(&record, release, key)?;
+    let feed = Feed {
+        root: root.to_owned(),
+        public_key: key.to_vec(),
+    };
+    feed.history(&offer)?;
     Ok(record)
 }
 
@@ -73,6 +83,19 @@ pub fn copy_installer(from: &Path, to: &Path, release: &UpdateManifest) -> Resul
     fs::copy(from.join(SETUP), &target)?;
     if release.installer.as_ref() != Some(&measure(&mut File::open(target)?)?) {
         return Err("installer copy failed verification".into());
+    }
+    Ok(())
+}
+
+pub fn copy_notes(from: &Path, to: &Path, record: &ReleaseRecord, key: &[u8]) -> Result<()> {
+    let offer = signed_manifest(key, &record.signed_update)?;
+    if offer.previous_notes.is_some() {
+        fs::copy(from.join(NOTES), to.join(NOTES))?;
+        let feed = Feed {
+            root: to.to_owned(),
+            public_key: key.to_vec(),
+        };
+        feed.history(&offer)?;
     }
     Ok(())
 }
@@ -107,6 +130,7 @@ pub fn archive(feed: &Feed, release: &UpdateManifest, destination: &Path) -> Res
         .prefix(".upload-")
         .tempdir_in(&parent)?;
     copy_installer(&feed.root, temp.path(), release)?;
+    copy_notes(&feed.root, temp.path(), &proposed, &feed.public_key)?;
     fs::write(temp.path().join(ARCHIVE), signed.encode_to_vec())?;
     if verify(temp.path(), release, &feed.public_key)? != proposed {
         return Err("archived record differs from source".into());
@@ -144,8 +168,9 @@ mod tests {
         let release = UpdateManifest {
             format_version: 1,
             notes: vec![],
+            previous_notes: None,
             package_id: PACKAGE.into(),
-            version: "0.1.0".into(),
+            version: "0.2.0".into(),
             installer: Some(measure(&mut File::open(&setup)?)?),
         };
         let mut publication = release.clone();
@@ -154,6 +179,14 @@ mod tests {
             features: vec!["첫 배포".into()],
             ..Default::default()
         });
+        let (bytes, reference) = drift_update::encode_history(&drift_core::v1::NotesHistory {
+            releases: vec![drift_core::v1::VersionNotes {
+                version: "0.1.0".into(),
+                notes: publication.notes.clone(),
+            }],
+        })?;
+        fs::write(feed.root.join(NOTES), &bytes)?;
+        publication.previous_notes = reference;
         let manifest = publication.encode_to_vec();
         let index = SignedUpdate {
             signature: sign(&manifest),
@@ -162,7 +195,7 @@ mod tests {
         .encode_to_vec();
         fs::write(feed.root.join(INDEX), &index)?;
         let server = tempfile::tempdir()?;
-        let saved = server.path().join("releases/0.1.0");
+        let saved = server.path().join("releases/0.2.0");
         let publish = |time: &str, notes: &str| -> Result<()> {
             prepare(&feed, &release, "a".repeat(40), time.into(), notes.into())?;
             fs::write(
@@ -178,6 +211,10 @@ mod tests {
         let record = verify(&saved, &release, &feed.public_key)?;
         assert_eq!(record.signed_update, index);
         assert_eq!(record.changes, notes);
+        assert_eq!(fs::read(saved.join(NOTES))?, bytes);
+        fs::write(saved.join(NOTES), b"wrong notes")?;
+        assert!(verify(&saved, &release, &feed.public_key).is_err());
+        fs::write(saved.join(NOTES), bytes)?;
         assert!(!server.path().join(INDEX).exists());
         publish("2026-12-19T00:00:00Z", notes)?;
         assert!(publish(time, "different notes").is_err());

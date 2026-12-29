@@ -65,7 +65,11 @@ impl Workspace {
     }
 
     pub(super) fn choose(&mut self, entry: Entry, window: &mut Window, cx: &mut Context<Self>) {
-        if self.player.is_some() || self.picker.is_some() || cx.has_active_drag() {
+        if self.player.is_some()
+            || self.picker.is_some()
+            || self.disks.is_some()
+            || cx.has_active_drag()
+        {
             return;
         }
         let live = self.live.read(cx);
@@ -169,6 +173,7 @@ impl Workspace {
             });
         }
         self.live.read(cx).focus.clone().focus(window, cx);
+        self.offer_index(window, cx);
         cx.notify();
     }
 
@@ -223,6 +228,7 @@ impl Workspace {
         } else {
             self.live.read(cx).focus.clone().focus(window, cx);
         }
+        self.offer_index(window, cx);
         cx.notify();
     }
 }
@@ -244,21 +250,7 @@ impl Picker {
             .filter(|item| item.checked && !item.registered)
             .count();
         let onboarding = !matches!(self.entry, Entry::Settings);
-        let mut panel = div()
-            .flex()
-            .flex_col()
-            .gap(SECTION_GAP)
-            .w(px(468.))
-            .max_h(window.viewport_size().height - px(32.))
-            .p(SECTION_GAP)
-            .bg(theme.background)
-            .text_color(theme.foreground)
-            .border_1()
-            .border_color(theme.border)
-            .rounded(px(12.))
-            .shadow_lg()
-            .body_text()
-            .font_family(FONT_FAMILY)
+        let mut panel = panel(window, cx)
             .when(onboarding, |panel| {
                 panel
                     .when(window.viewport_size().height < px(400.), |panel| {
@@ -329,7 +321,9 @@ impl Picker {
                         .px(PANE_INSET)
                         .small()
                         .rounded(design.row_radius)
-                        .hover(|style| style.bg(theme.accent))
+                        .hover(|style| {
+                            style.bg(crate::theme::StateLayers::new(theme.is_dark()).hover)
+                        })
                         .checked(item.checked)
                         .accessibility_label(full.clone())
                         .tooltip(full.clone())
@@ -426,15 +420,37 @@ impl Picker {
                         .on_click(cx.listener(|this, _, window, cx| this.confirm(window, cx))),
                 )
             });
-        div()
-            .absolute()
-            .inset_0()
-            .occlude()
-            .track_focus(&self.focus)
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(black().opacity(0.28))
-            .child(panel.child(actions))
+        shield(&self.focus, panel.child(actions))
     }
+}
+
+pub(super) fn panel(window: &Window, cx: &App) -> Div {
+    let theme = cx.theme();
+    div()
+        .flex()
+        .flex_col()
+        .gap(SECTION_GAP)
+        .w(px(468.))
+        .max_w((window.viewport_size().width - px(32.)).max(px(0.)))
+        .max_h((window.viewport_size().height - px(32.)).max(px(0.)))
+        .p(SECTION_GAP)
+        .bg(theme.background)
+        .text_color(theme.foreground)
+        .rounded(px(12.))
+        .shadow_lg()
+        .body_text()
+        .font_family(FONT_FAMILY)
+}
+
+pub(super) fn shield(focus: &FocusHandle, panel: Div) -> Div {
+    div()
+        .absolute()
+        .inset_0()
+        .occlude()
+        .track_focus(focus)
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(black().opacity(0.28))
+        .child(panel)
 }

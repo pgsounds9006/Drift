@@ -529,6 +529,213 @@ fn native_backdrops_reach_only_the_tab_column_at_both_brightness_levels(cx: &mut
 }
 
 #[gpui_kit::test]
+fn preview_tests_distances_across_rows_without_touching_the_live_selection(
+    cx: &mut TestAppContext,
+) {
+    use gpui_kit::{MouseButton, point};
+    let app = open(cx, &[LOCAL]);
+    scan(&app, vec![entry(7, "unchanged.txt")]);
+    cx.run_until_parked();
+    cx.simulate_window_resize(app.window.into(), size(px(1080.), px(840.)));
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        w.click(("entry", 7_u64), cx);
+        w.click("settings", cx);
+        w.click("drift://settings/files", cx);
+        w.render_frame(cx);
+        assert!(w.try_find("auto-file-columns").is_none());
+        w.click("drag-custom", cx);
+        w.render_frame(cx);
+        let last = w.find(("file-name-text", 2_u64)).bounds();
+        let locale = app.view.read(cx).locale;
+        let example = w
+            .find("sample-result")
+            .label()
+            .unwrap()
+            .replace(['\u{2068}', '\u{2069}'], "");
+        assert!(
+            example.contains(locale.text(text::SETTINGS_SAMPLE_FOLDER)) && example.contains("32px"),
+            "{example}"
+        );
+        let corner = last.bottom_right();
+        let inside = corner + point(px(19.), px(25.));
+        let outside = corner + point(px(24.), px(24.));
+        let row = ("sample-file", 2_u64);
+        for (at, expected) in [
+            // The preceding, longer name is only one row (26px) away here.
+            (corner + point(px(32.), px(0.)), false),
+            (inside, true),
+            (outside, false),
+        ] {
+            w.pointer_move(at, None, cx);
+            w.render_frame(cx);
+            assert_eq!(w.find(row).selected(), Some(expected), "{at:?}");
+            assert_eq!(
+                w.find(("sample-file", 1_u64)).selected(),
+                Some(at.y == corner.y)
+            );
+        }
+        // Hovering the short third row can still pick up the longer second label.
+        let middle = w.find(("file-name-text", 1_u64)).bounds();
+        let near = point(middle.right() - px(1.), last.center().y);
+        assert!(w.find(row).bounds().contains(&near));
+        w.pointer_down(near, MouseButton::Left, cx);
+        w.pointer_move(outside, Some(MouseButton::Left), cx);
+        w.render_frame(cx);
+        assert_eq!(w.find(("sample-file", 1_u64)).selected(), Some(true));
+        assert!(!cx.has_active_drag());
+        w.pointer_up(outside, MouseButton::Left, cx);
+        w.render_frame(cx);
+        let slider = w.find("drag-extra-width").bounds();
+        w.click_at(
+            "drag-extra-width",
+            point(slider.size.width * 0.58, slider.size.height * 0.5),
+            cx,
+        );
+        w.render_frame(cx);
+        w.pointer_move(outside, None, cx);
+        w.render_frame(cx);
+        assert_eq!(w.find(row).selected(), Some(true));
+        w.click("show-file-modified", cx);
+        w.click("show-file-size", cx);
+        w.render_frame(cx);
+        let boundary = w.find("file-drag-preview").bounds().right() - px(2.);
+        w.pointer_move(point(boundary, last.center().y), None, cx);
+        w.render_frame(cx);
+        assert_eq!(w.find(row).selected(), Some(false));
+        w.click(("file-name-extra-width", 48_u32), cx);
+        w.click("reset-drag", cx);
+        w.render_frame(cx);
+        let values = &app.view.read(cx).settings.values;
+        assert_eq!(values.drag_extra_width, None);
+        assert_eq!(values.file_columns.unwrap().auto_name_extra_width, Some(48));
+        assert!(values.file_columns.unwrap().hide_size);
+        assert!(w.try_find("drag-extra-width").is_none());
+        w.click("drag-custom", cx);
+        w.render_frame(cx);
+        assert_eq!(app.view.read(cx).settings.values.drag_extra_width, Some(32));
+        w.press("escape", cx);
+        assert_eq!(app.view.read(cx).active().selection.single(), Some(7));
+        assert!(app.transfers.is_empty() && app.menus.is_empty());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn narrow_file_settings_keep_the_same_values_and_pickup_boundaries(cx: &mut TestAppContext) {
+    use gpui_kit::{MouseButton, point};
+    let app = open(cx, &[LOCAL]);
+    cx.simulate_window_resize(app.window.into(), size(px(540.), px(960.)));
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        w.click("settings", cx);
+        w.click("drift://settings/files", cx);
+        app.view.update(cx, |view, cx| {
+            view.change_language("en-US", w, cx);
+            view.settings.values.ui_scale = Some(125);
+            cx.notify();
+        });
+        w.render_frame(cx);
+        w.click("file-name-extra-width", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        assert!(w.find("popup-menu").visible());
+        w.press("down", cx);
+        w.press("down", cx);
+        w.press("enter", cx);
+        w.render_frame(cx);
+        let values = &app.view.read(cx).settings.values;
+        assert_eq!(values.file_columns.unwrap().auto_name_extra_width, Some(16));
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        assert!(w.try_find("popup-menu").is_none());
+        w.click("drag-custom", cx);
+        w.render_frame(cx);
+        let example = w
+            .find("sample-result")
+            .label()
+            .unwrap()
+            .replace(['\u{2068}', '\u{2069}'], "");
+        assert!(example.contains("32 px of References"), "{example}");
+        let slider = w.find("drag-extra-width").bounds();
+        w.click_at(
+            "drag-extra-width",
+            point(px(1.), slider.size.height * 0.5),
+            cx,
+        );
+        w.render_frame(cx);
+        let name = w.find(("file-name-text", 2_u64)).bounds();
+        let near = name.bottom_right() + point(px(2.), px(2.));
+        let outside = name.bottom_right() + point(px(48.), px(60.));
+        let row = ("sample-file", 2_u64);
+        for (at, hit) in [(near, false), (name.center(), true)] {
+            w.pointer_move(at, None, cx);
+            w.render_frame(cx);
+            assert_eq!(w.find(row).selected(), Some(hit));
+        }
+        w.press("end", cx);
+        w.render_frame(cx);
+        w.pointer_down(outside, MouseButton::Left, cx);
+        w.render_frame(cx);
+        // 76.8 screen px is within the 80px limit at 125% scale.
+        assert_eq!(w.find(row).selected(), Some(true));
+        let beyond = w.find("file-drag-preview").bounds().bottom_right() + point(px(1.), px(2.));
+        w.pointer_up(beyond, MouseButton::Left, cx);
+        w.render_frame(cx);
+        assert_eq!(w.find(row).selected(), Some(false));
+        assert!(!cx.has_active_drag() && app.transfers.is_empty());
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.simulate_window_resize(app.window.into(), size(px(1140.), px(960.)));
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        assert_eq!(
+            w.find(("file-name-extra-width", 16_u32)).selected(),
+            Some(true)
+        );
+        assert_eq!(app.view.read(cx).settings.values.drag_extra_width, Some(64));
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn tab_background_is_shared_but_only_display_reset_changes_it(cx: &mut TestAppContext) {
+    use drift_core::v1::preferences::TabBackdrop;
+    let app = open(cx, &[LOCAL]);
+    cx.simulate_window_resize(app.window.into(), size(px(1060.), px(870.)));
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        w.click("settings", cx);
+        w.click("drift://settings/navigation", cx);
+        w.render_frame(cx);
+        w.click("backdrop-acrylic", cx);
+        w.render_frame(cx);
+        assert!(w.try_find("acrylic-strength").is_some());
+        w.click("reset-navigation", cx);
+        w.click("drift://settings/appearance", cx);
+        w.render_frame(cx);
+        assert_eq!(w.find("backdrop-acrylic").selected(), Some(true));
+        assert_eq!(
+            app.view.read(cx).settings.values.tab_backdrop(),
+            TabBackdrop::Acrylic
+        );
+        w.click("reset-display", cx);
+        w.click("drift://settings/navigation", cx);
+        w.render_frame(cx);
+        assert_eq!(w.find("backdrop-mica").selected(), Some(true));
+        assert!(w.try_find("acrylic-strength").is_none());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn restoring_one_settings_group_preserves_other_groups_and_manual_widths(cx: &mut TestAppContext) {
     use drift_core::v1::preferences::{Design, FileColumns, TabBackdrop};
     let app = open(cx, &[LOCAL]);
@@ -539,6 +746,7 @@ fn restoring_one_settings_group_preserves_other_groups_and_manual_widths(cx: &mu
                 |prefs| {
                     prefs.tab_backdrop = TabBackdrop::Acrylic.into();
                     prefs.acrylic_strength = Some(0);
+                    prefs.accent_color = Some(0xe94280);
                     prefs.show_navigation_buttons = true;
                     prefs.file_columns = Some(FileColumns {
                         name_width: Some(279),
@@ -578,9 +786,21 @@ fn restoring_one_settings_group_preserves_other_groups_and_manual_widths(cx: &mu
         assert_eq!(values.acrylic_strength, Some(0));
         w.click("drift://settings/appearance", cx);
         w.render_frame(cx);
+        assert!(
+            app.view
+                .read(cx)
+                .settings
+                .accent_picker()
+                .read(cx)
+                .value()
+                .is_some()
+        );
         w.click("reset-display", cx);
         w.render_frame(cx);
-        let values = &app.view.read(cx).settings.values;
+        let settings = &app.view.read(cx).settings;
+        assert_eq!(settings.accent_picker().read(cx).value(), None);
+        let values = &settings.values;
+        assert_eq!(values.accent_color, None);
         assert_eq!(values.tab_backdrop(), TabBackdrop::Mica);
         assert!(w.try_find("acrylic-strength").is_none());
         assert_eq!(values.design.unwrap().tab_border, Some(0));
@@ -606,10 +826,33 @@ fn index_page_routes_folder_selection_and_confirms_only_index_deletion(cx: &mut 
             "drift://settings/index"
         );
         assert!(commands.try_recv().is_err());
+        w.click("index-common-search", cx);
+        w.render_frame(cx);
+        w.click("index-rule-hidden", cx);
+        w.click("index-apply", cx);
+        let Ok(Command::At(_, command)) = commands.try_recv() else { panic!("missing search rules") };
+        let Command::Rules(None, rules) = *command else { panic!("expected a common search rule") };
+        assert!(rules.search.as_ref().unwrap().exclude_hidden);
+        assert!(rules.collection.is_none());
+        w.render_frame(cx);
+        assert!(w.try_find("index-collection-rules").is_none());
+        w.click("index-details", cx);
+        w.render_frame(cx);
+        w.click("index-collection-rules", cx);
+        w.render_frame(cx);
+        w.click("index-cancel", cx);
+        assert!(commands.try_recv().is_err());
+        w.render_frame(cx);
         w.click("index-manual", cx);
-        assert!(matches!(commands.try_recv(), Ok(Command::Schedule(key, crate::index::manager::Schedule::Manual)) if key.is_nil()));
+        let Command::At(0, command) = commands.try_recv().unwrap() else { panic!("missing policy revision") };
+        assert!(matches!(*command, Command::Refresh(key, policy) if key.is_nil() && policy.watch_changes && matches!(policy.schedule,Some(crate::index::manager::Schedule::NoSchedule(_)))));
         w.click("index-sync", cx);
         assert!(matches!(commands.try_recv(),Ok(Command::Sync(key)) if key.is_nil()));
+        w.click("index-details", cx);
+        w.render_frame(cx);
+        assert!(w.try_find("index-clear").is_none());
+        w.click("index-storage", cx);
+        w.render_frame(cx);
         w.click("index-add", cx);
     })
     .unwrap();
@@ -618,9 +861,10 @@ fn index_page_routes_folder_selection_and_confirms_only_index_deletion(cx: &mut 
         Some(vec![PathBuf::from(r"D:\sample")])
     });
     cx.run_until_parked();
-    assert!(
-        matches!(commands.try_recv(),Ok(Command::Add(path)) if path == std::path::Path::new(r"D:\sample"))
-    );
+    let Command::At(0, command) = commands.try_recv().unwrap() else {
+        panic!("missing add revision")
+    };
+    assert!(matches!(*command, Command::Add(path) if path == std::path::Path::new(r"D:\sample")));
     for accept in [false, true] {
         let answer = cx
             .update_window(app.window.into(), |_, w, cx| {
@@ -634,13 +878,31 @@ fn index_page_routes_folder_selection_and_confirms_only_index_deletion(cx: &mut 
             })
             .unwrap();
         assert!(cx.has_pending_prompt() && commands.try_recv().is_err());
+        if accept {
+            // A different window changed the covered roots while we waited.
+            cx.update(|cx| {
+                let mut next = cx.global::<Service>().state().clone();
+                next.configuration.revision += 1;
+                next.status.configuration_revision = next.configuration.revision;
+                cx.global_mut::<Service>().publish(next);
+            });
+        }
         cx.simulate_prompt_answer(answer);
         cx.run_until_parked();
-        assert_eq!(matches!(commands.try_recv(), Ok(Command::Clear)), accept);
+        if accept {
+            let Command::At(0, command) = commands.try_recv().unwrap() else {
+                panic!("must confirm only the previously displayed registrations")
+            };
+            assert!(matches!(*command, Command::Clear));
+        } else {
+            assert!(commands.try_recv().is_err());
+        }
         assert!(app.transfers.is_empty());
     }
     cx.simulate_window_resize(app.window.into(), size(px(540.), px(860.)));
     cx.update_window(app.window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        w.click("index-details", cx);
         w.render_frame(cx);
         for id in [
             "index-enabled",
@@ -652,6 +914,224 @@ fn index_page_routes_folder_selection_and_confirms_only_index_deletion(cx: &mut 
             let bounds = w.find(id).bounds();
             assert!(bounds.right() <= px(540.), "{id} overflowed: {bounds:?}");
         }
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn index_details_keep_their_registration_and_only_clear_the_edited_layer(cx: &mut TestAppContext) {
+    use crate::index::manager::{Command, Service};
+    use drift_core::v1::{IndexNameRules, IndexRules, index_configuration::Registration};
+    let first = uuid::Uuid::nil();
+    let second = uuid::Uuid::from_u128(42);
+    let commands = cx.update(|cx| {
+        let commands = Service::fixture(cx, PathBuf::from(r"C:\Projects"));
+        let mut state = cx.global::<Service>().state().clone();
+        let mut other = state.locations[0].clone();
+        other.root = PathBuf::from(r"\\archive\Projects");
+        other.id = second;
+        state.locations.push(other);
+        state.configuration.registrations.push(Registration {
+            id: first.as_bytes().to_vec(),
+            rules: Some(IndexRules {
+                collection: Some(IndexNameRules {
+                    exclude_folders: vec![".git".into()],
+                    ..Default::default()
+                }),
+                search: Some(IndexNameRules {
+                    exclude_hidden: true,
+                    ..Default::default()
+                }),
+            }),
+            ..Default::default()
+        });
+        cx.global_mut::<Service>().publish(state);
+        commands
+    });
+    let app = open(cx, &[LOCAL]);
+    cx.simulate_window_resize(app.window.into(), size(px(1080.), px(870.)));
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        w.click("settings", cx);
+        w.click("drift://settings/index", cx);
+        w.render_frame(cx);
+        assert!(w.try_find("index-watch").is_none());
+        for (id, parent) in [(first, r"C:\"), (second, r"\\archive\")] {
+            let scope = gpui_kit::SharedString::from(id.to_string());
+            assert_eq!(
+                w.within(scope.clone()).find("index-name").label(),
+                Some("Projects")
+            );
+            assert_eq!(w.within(scope).find("index-parent").label(), Some(parent));
+        }
+        w.within(gpui_kit::SharedString::from(first.to_string()))
+            .click("index-sync", cx);
+        assert!(matches!(commands.try_recv(), Ok(Command::Sync(id)) if id == first));
+        w.within(gpui_kit::SharedString::from(second.to_string()))
+            .click("index-enabled", cx);
+        let Ok(Command::At(0, command)) = commands.try_recv() else {
+            panic!("missing enable revision")
+        };
+        assert!(matches!(*command, Command::Enable(id, false) if id == second));
+        assert!(app.view.read(cx).settings.index_page.expanded.is_empty());
+        w.within(gpui_kit::SharedString::from(first.to_string()))
+            .click("index-details", cx);
+        w.render_frame(cx);
+        assert!(w.find("index-watch").visible());
+        w.press("space", cx);
+        w.render_frame(cx);
+        assert!(w.try_find("index-watch").is_none());
+        w.press("enter", cx);
+        w.render_frame(cx);
+        assert!(w.find("index-watch").visible());
+        assert!(commands.try_recv().is_err());
+        let mut changed = cx.global::<Service>().state().clone();
+        changed.locations.reverse();
+        changed.paused = true;
+        cx.global_mut::<Service>().publish(changed);
+        w.refresh();
+        w.render_frame(cx);
+        w.within(gpui_kit::SharedString::from(first.to_string()))
+            .click("index-sync", cx);
+        assert!(commands.try_recv().is_err());
+        w.click("index-search-rules", cx);
+        w.render_frame(cx);
+        w.click("index-reset-rules", cx);
+        w.click("index-cancel", cx);
+        w.render_frame(cx);
+        assert!(commands.try_recv().is_err());
+        w.click("index-search-rules", cx);
+        w.render_frame(cx);
+        w.click("index-reset-rules", cx);
+        w.click("index-apply", cx);
+        let Command::At(0, command) = commands.try_recv().unwrap() else {
+            panic!("no revision")
+        };
+        let Command::Rules(Some(id), rules) = *command else {
+            panic!("no location")
+        };
+        assert_eq!(id, first);
+        assert!(rules.search.is_none());
+        assert_eq!(rules.collection.unwrap().exclude_folders, [".git"]);
+        w.render_frame(cx);
+        w.click("drift://settings/files", cx);
+        w.click("drift://settings/index", cx);
+        w.render_frame(cx);
+        assert!(w.try_find("index-watch").is_none());
+        assert!(commands.try_recv().is_err());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn index_editors_validate_enter_before_committing_to_the_opened_location(cx: &mut TestAppContext) {
+    use crate::index::manager::{Command, Schedule, Service};
+    let root = r"\\archive\Projects";
+    let commands = cx.update(|cx| Service::fixture(cx, root.into()));
+    let app = open(cx, &[LOCAL]);
+    cx.simulate_window_resize(app.window.into(), size(px(1080.), px(870.)));
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        w.click("settings", cx);
+        w.click("drift://settings/index", cx);
+        w.click("index-details", cx);
+        w.click("index-daily", cx);
+        w.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        assert_eq!(w.find("index-rule-target").label(), Some(root));
+        w.input("24:00", cx);
+        w.press("enter", cx);
+        w.render_frame(cx);
+        assert!(w.find("index-time").visible());
+        assert!(w.find("index-validation").visible());
+        assert!(commands.try_recv().is_err());
+        w.press("ctrl-a", cx);
+        w.input("90", cx);
+        w.press("enter", cx);
+        w.render_frame(cx);
+        let Ok(Command::At(0, command)) = commands.try_recv() else { panic!("no schedule") };
+        assert!(matches!(*command, Command::Refresh(key, policy)
+            if key.is_nil() && policy.watch_changes && matches!(policy.schedule, Some(Schedule::IntervalMinutes(90)))));
+        assert!(commands.try_recv().is_err());
+    }).unwrap();
+    cx.run_until_parked();
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        w.click("index-search-rules", cx);
+        w.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.simulate_window_resize(app.window.into(), size(px(540.), px(320.)));
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        w.input("work/cache", cx);
+        w.press("enter", cx);
+        w.render_frame(cx);
+        assert!(w.find("index-folders").visible());
+        let message = w.find("index-validation");
+        let apply = w.find("index-apply").bounds();
+        let locale = app.view.read(cx).locale;
+        assert!(
+            message
+                .label()
+                .unwrap()
+                .contains(locale.text(text::INDEX_RULE_FOLDERS))
+        );
+        assert!(message.bounds().top() >= px(0.) && message.bounds().bottom() <= apply.top());
+        assert!(apply.bottom() <= px(320.));
+        assert!(commands.try_recv().is_err());
+        w.press("ctrl-a", cx);
+        w.input(".git; .vs", cx);
+        w.render_frame(cx);
+        assert!(w.try_find("index-validation").is_none());
+        w.press("enter", cx);
+        let Ok(Command::At(0, command)) = commands.try_recv() else {
+            panic!("no rules")
+        };
+        let Command::Rules(Some(key), rules) = *command else {
+            panic!("unexpected command")
+        };
+        assert!(key.is_nil() && rules.collection.is_none());
+        assert_eq!(rules.search.unwrap().exclude_folders, [".git", ".vs"]);
+        assert!(commands.try_recv().is_err());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn index_disclosure_reveals_the_policy_once_without_following_progress(cx: &mut TestAppContext) {
+    use crate::index::manager::Service;
+    let _commands = cx.update(|cx| Service::fixture(cx, LOCAL.into()));
+    let app = open(cx, &[LOCAL]);
+    cx.simulate_window_resize(app.window.into(), size(px(540.), px(320.)));
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        w.click("settings", cx);
+        w.click("drift://settings/index", cx);
+        w.render_frame(cx);
+        let row = w.find("index-details").bounds();
+        w.click("index-details", cx);
+        w.render_frame(cx);
+        w.render_frame(cx);
+        let open = w.find("index-details").bounds();
+        let scroll = &app.view.read(cx).settings.index_page.scroll;
+        let viewport = scroll.bounds();
+        assert!(
+            open.top() < row.top() && open.top() >= viewport.top() - px(1.),
+            "{open:?} {row:?} {viewport:?}"
+        );
+        assert!(w.find("index-watch").bounds().bottom() <= viewport.bottom());
+        let scroll = app.view.read(cx).settings.index_page.scroll.clone();
+        scroll.set_offset(gpui_kit::point(px(0.), px(-30.)));
+        w.refresh();
+        w.render_frame(cx);
+        w.render_frame(cx);
+        assert_eq!(scroll.offset().y, px(-30.));
     })
     .unwrap();
 }

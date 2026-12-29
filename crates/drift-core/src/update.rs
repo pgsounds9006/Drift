@@ -7,7 +7,7 @@ use crate::v1::{
 
 // Compare components numerically. Each accepted version also has exactly
 // one spelling when the host constructs an installer file name.
-fn version(text: &str) -> Option<[u16; 3]> {
+pub fn version(text: &str) -> Option<[u16; 3]> {
     let mut parts = text.split('.');
     let mut numbers = [0; 3];
     for number in &mut numbers {
@@ -80,6 +80,7 @@ mod tests {
             notes: vec![],
             package_id: "Drift.Windows.x64".into(),
             version: "0.10.0".into(),
+            previous_notes: None,
             installer: Some(InstallerDigest {
                 size_bytes: 12345,
                 sha256: vec![0xab; 32],

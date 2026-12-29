@@ -64,6 +64,9 @@ fn preferences(doc: &Table) -> Result<Preferences, ActionError> {
     read!(menu, "hidden", hidden_menu_commands);
     prefs.hidden_menu_commands.sort_unstable();
     prefs.hidden_menu_commands.dedup();
+    read!(menu, "pinned", pinned_menu_commands);
+    prefs.pinned_menu_commands.sort_unstable();
+    prefs.pinned_menu_commands.dedup();
     read!(general, "folders_first", folders_first);
     read!(general, "hide_tree_paths", hide_tree_paths);
     read!(general, "show_navigation_buttons", show_navigation_buttons);
@@ -189,6 +192,12 @@ fn fields(p: &Preferences) -> Result<Table, ActionError> {
         menu.insert(
             "hidden".into(),
             Value::try_from(&p.hidden_menu_commands).map_err(|_| BAD)?,
+        );
+    }
+    if !p.pinned_menu_commands.is_empty() {
+        menu.insert(
+            "pinned".into(),
+            Value::try_from(&p.pinned_menu_commands).map_err(|_| BAD)?,
         );
     }
     sections.insert("context_menu".into(), Value::Table(menu));
@@ -362,6 +371,8 @@ mod tests {
         let raw = b"# notes\n[context_menu]\nhidden = ['menu-properties', 'file-copy', 'file-copy'] # keep\n[keybindings]\ncopy = ['Ctrl+K']\n";
         let mut prefs = preferences(&table(text(raw).unwrap()).unwrap()).unwrap();
         assert_eq!(prefs.hidden_menu_commands, ["file-copy", "menu-properties"]);
+        assert!(prefs.pinned_menu_commands.is_empty());
+        prefs.pinned_menu_commands = vec!["file:command:classic:edit".into()];
         prefs.hidden_menu_commands = vec!["classic-command:\"{filename}.zip\" 만들기".into()];
         let encoded = encode(&prefs, Some(raw)).unwrap();
         let written = text(&encoded).unwrap();
@@ -370,6 +381,7 @@ mod tests {
         assert!(written.contains("copy = ['Ctrl+K']"));
         assert_eq!(preferences(&table(written).unwrap()).unwrap(), prefs);
         prefs.hidden_menu_commands.clear();
+        prefs.pinned_menu_commands.clear();
         let reset = encode(&prefs, Some(&encoded)).unwrap();
         assert_eq!(
             preferences(&table(text(&reset).unwrap()).unwrap()).unwrap(),

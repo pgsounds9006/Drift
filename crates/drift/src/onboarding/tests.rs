@@ -975,3 +975,118 @@ fn native_profile_demo_uses_drive_user_tab_and_downloads_row(cx: &mut TestAppCon
         visited.len()
     );
 }
+
+#[gpui_kit::test]
+fn disk_offer_waits_for_consent_and_only_publishes_uncovered_choices(cx: &mut TestAppContext) {
+    use crate::index::manager::{Command, Service};
+    let tmp = tempfile::tempdir().unwrap();
+    let commands = cx.update(|cx| Service::fixture(cx, PathBuf::from(HOME)));
+    let (window, shell) = open(cx, &tmp.path().join("shortcuts.pb"), &[HOME]);
+    cx.update(|cx| Service::offer_fixture(cx, |_| {}));
+    cx.simulate_window_resize(window.into(), size(px(540.), px(320.)));
+    cx.update_window(window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        assert!(w.find("index-welcome").visible());
+        assert!(w.find("index-start").bounds().bottom() <= px(320.));
+        w.click("index-start", cx);
+        assert!(commands.try_recv().is_err());
+        w.click(("index-disk", 0usize), cx);
+        w.click(("index-disk", 1usize), cx);
+        w.render_frame(cx);
+        w.click("index-start", cx);
+        let Command::At(0, command) = commands.try_recv().unwrap() else {
+            panic!("missing revision")
+        };
+        assert!(matches!(*command,Command::Introduce(paths) if paths==[PathBuf::from(r"D:\")]));
+        assert!(shell.read(cx).disks.is_some());
+    })
+    .unwrap();
+    cx.update(|cx| Service::offer_fixture(cx, |s| s.configuration.introduction_seen = true));
+    cx.update_window(window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        assert!(shell.read(cx).disks.is_none());
+        assert!(w.try_find("index-welcome").is_none());
+        assert!(commands.try_recv().is_err());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn disk_offer_closes_on_escape_without_adding_the_checked_drive(cx: &mut TestAppContext) {
+    use crate::index::manager::{Command, Service};
+    use gpui_kit::{WindowAppearance, component::ActiveTheme};
+    let tmp = tempfile::tempdir().unwrap();
+    let commands = cx.update(|cx| Service::fixture(cx, PathBuf::from(HOME)));
+    let (window, shell) = open(cx, &tmp.path().join("shortcuts.pb"), &[HOME]);
+    cx.update(|cx| Service::offer_fixture(cx, |_| {}));
+    cx.simulate_window_resize(window.into(), size(px(410.), px(340.)));
+    cx.update_window(window.into(), |_, w, cx| {
+        for mode in [WindowAppearance::Light, WindowAppearance::Dark] {
+            crate::theme::apply(mode, None, cx);
+            w.render_frame(cx);
+            assert_eq!(cx.theme().is_dark(), mode == WindowAppearance::Dark);
+            let title = w.find("index-welcome").bounds();
+            assert!(title.left() >= px(16.) && title.right() <= px(394.));
+            let start = w.find("index-start").bounds();
+            assert!(start.right() <= px(394.) && start.bottom() <= px(324.));
+            assert!(w.find("index-later").visible());
+        }
+        w.click(("index-disk", 1usize), cx);
+        w.render_frame(cx);
+        w.press("escape", cx);
+        let Command::At(0, command) = commands.try_recv().unwrap() else {
+            panic!("missing revision")
+        };
+        assert!(matches!(*command, Command::Introduce(paths) if paths.is_empty()));
+        w.press("escape", cx);
+        assert!(commands.try_recv().is_err());
+    })
+    .unwrap();
+    cx.update(|cx| Service::offer_fixture(cx, |s| s.configuration.introduction_seen = true));
+    cx.update_window(window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        assert!(shell.read(cx).disks.is_none());
+        assert!(w.try_find("index-welcome").is_none());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn a_rejected_drive_can_still_be_deferred_once(cx: &mut TestAppContext) {
+    use crate::index::manager::{Command, Problem, Service};
+    let tmp = tempfile::tempdir().unwrap();
+    let commands = cx.update(|cx| Service::fixture(cx, PathBuf::from(HOME)));
+    let (window, shell) = open(cx, &tmp.path().join("shortcuts.pb"), &[HOME]);
+    cx.update(|cx| Service::offer_fixture(cx, |_| {}));
+    cx.update_window(window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        w.click(("index-disk", 1usize), cx);
+        w.render_frame(cx);
+        w.click("index-start", cx);
+        let Command::At(_, choice) = commands.try_recv().unwrap() else {
+            panic!()
+        };
+        assert!(matches!(*choice, Command::Introduce(paths) if paths.len() == 1));
+    })
+    .unwrap();
+    cx.update(|cx| Service::offer_fixture(cx, |s| s.problem = Some(Problem::Changed)));
+    cx.update_window(window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        w.click("index-later", cx);
+        let Command::At(_, choice) = commands.try_recv().unwrap() else {
+            panic!()
+        };
+        assert!(matches!(*choice, Command::Introduce(paths) if paths.is_empty()));
+    })
+    .unwrap();
+    // The profile cannot record Later. An unrelated update must not present
+    // the dialog again in the same run or accidentally submit a drive.
+    cx.update(|cx| Service::offer_fixture(cx, |s| s.problem = Some(Problem::Storage)));
+    cx.update(|cx| Service::offer_fixture(cx, |s| s.problem = None));
+    cx.update_window(window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        assert!(shell.read(cx).disks.is_none());
+        assert!(commands.try_recv().is_err());
+    })
+    .unwrap();
+}

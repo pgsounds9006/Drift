@@ -1,0 +1,133 @@
+syntax = "proto3";
+package drift.v1;
+
+import "drift/v1/directory.proto";
+import "drift/v1/empty.proto";
+import "drift/v1/index.proto";
+import "drift/v1/index_policy.proto";
+import "drift/v1/path.proto";
+import "drift/v1/search.proto";
+
+// IndexSeed -> IndexEvent* -> IndexApplyResult per event. Event application
+// needs no source paths to open, handles, callbacks or clock reads.
+// A logical seed, not a prescribed database layout or a per-event copy.
+// A restored tree is not permission to publish it to a consumer.
+message IndexSeed {
+  oneof origin {
+    bytes new_scope_id = 1;      // Nonempty, no entries or reports, next ID 1.
+    IndexSnapshot restored = 2;  // A complete checkpoint of one nonterminal revision.
+  }
+  uint64 next_entry_id = 3;      // Greater than any ID ever committed, including removals.
+  repeated IndexedEntry entries = 4;
+  repeated IndexFolderReport reports = 5; // Exactly one per traversable folder, including root.
+  CollectIndex.Mode mode = 6; // Required. Only TRACK can resume a checkpoint.
+}
+
+// Apply one IndexEvent to one seeded tree. The host supplies a positive
+// observation time. A new folder without a direct report stays SCANNING.
+// The initial batch precedes scan_finished. A restored TRACK scope has
+// already finished its initial scan and resumes with a batch.
+// For each nonempty object ID, all regular-file upserts in the same batch
+// must agree on size and modification time, including absence. Propagate the
+// pair to surviving aliases only after resolving removals and moves.
+// Rejection leaves the generation and ID counter unchanged. Failed and cancelled events are terminal.
+// scan_finished publishes the last readable snapshot for ONCE. For TRACK
+// subsequent events are allowed. A root report carries a freshness change;
+// otherwise retain the last root freshness. Never infer it from a clock.
+message IndexApplyResult {
+  IndexRevision attempted = 1; // Echo the event revision when present.
+  enum Rejection {
+    REJECTION_UNSPECIFIED = 0;
+    REJECTION_WRONG_SCOPE = 1;
+    REJECTION_OUT_OF_SEQUENCE = 2;
+    REJECTION_INVALID_TREE = 3;
+    REJECTION_CONFLICTING_METADATA = 4;
+    REJECTION_TERMINATED = 5;
+    REJECTION_INVALID_EVENT = 6;
+  }
+  oneof outcome {
+    IndexSnapshot published = 2;
+    Rejection rejected = 3;
+    DirectoryError failed = 4;
+    Empty cancelled = 5;
+  }
+}
+
+// The collector can compare observations against a pinned directory or a
+// known object's surviving names without obtaining the engine's mutable store.
+message ReadIndexEntries {
+  IndexRevision revision = 1;
+  oneof selection {
+    uint64 parent_id = 2; // Direct children. Zero selects the root.
+    bytes object_id = 3;  // Regular file aliases only. Never group unknown identities.
+  }
+}
+
+message IndexEntriesResult {
+  IndexRevision revision = 1;
+  message Entries {
+    repeated IndexedEntry items = 1; // In entry ID order, possibly empty.
+  }
+  oneof outcome {
+    Entries entries = 2;
+    Empty expired = 3;
+    Empty invalid = 4;
+  }
+}
+
+// Host resolves exact hidden paths to IDs in the pinned trees. Compare each
+// entry against BOTH common and source filters before counting and sorting.
+// A source stays in position even if no item matches. Never accept zero sources.
+// Bind each source to the matching immutable revision in request order.
+// Sort the union before pagination. Break ties by folded and original name,
+// then scope and entry ID. The request order never breaks a tie.
+message SearchIndexEntries {
+  SearchRequest page = 1;
+  IndexNameRules common = 2;
+  repeated Source sources = 3;
+  // Pin the user's civil-time reference once per query, never read a clock
+  // inside the engine. Only relative dates require the reference instant.
+  optional int64 reference_unix_ms = 4;
+  sint32 utc_offset_seconds = 5;
+  message Source {
+    IndexRevision revision = 1;
+    PathValue root_sort_key = 2; // Opaque prefix for ordering, never parsed or opened.
+    repeated uint64 hidden_ids = 3; // Omit these entries and all their descendants.
+    IndexNameRules rules = 4;
+    // Presentation text for explicit path queries. This is never decoded
+    // into an OS path or substituted for the identity or native sort key.
+    string root_search_text = 6;
+    optional bool case_sensitive = 5; // Required for component filters, not query text.
+  }
+}
+
+// A match is not a SearchHit until the host has materialized an absolute path.
+// Reuse the entry's metadata. Only the requested page needs parent components.
+message IndexMatches {
+  uint64 query_id = 1;
+  uint32 offset = 2;
+  message Match {
+    uint32 source_index = 1; // Zero-based in the requested sources.
+    repeated PathValue parents = 2; // Root-relative names, excludes the entry itself.
+    IndexedEntry entry = 3;
+  }
+  message Page {
+    uint32 total = 1;
+    repeated Match matches = 2;
+    repeated IndexSnapshot sources = 3; // One per requested revision in request order.
+  }
+  oneof outcome {
+    Page page = 3;
+    SearchError error = 4; // Including EXPIRED, never a page from mixed revisions.
+  }
+}
+
+// Return FolderSizeResult. The host resolves FolderSizeRequest.folder once
+// against the same revision. No re-parsing of an absolute OS path in the engine.
+message ReadIndexFolderSize {
+  uint64 request_id = 1;
+  IndexRevision revision = 2;
+  uint64 folder_id = 3; // Zero selects the scope root.
+  uint64 offset = 4;
+  uint32 limit = 5;
+}

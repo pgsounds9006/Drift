@@ -69,6 +69,72 @@ fn bytes(page: &FolderSizePage) -> u64 {
         .logical_bytes
 }
 
+#[test]
+fn initial_pages_are_searchable_without_certifying_an_incomplete_tree() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    fs::create_dir_all(root.join("project/files")).unwrap();
+    fs::write(root.join("first.txt"), [1; 11]).unwrap();
+    fs::write(root.join("project/files/last.txt"), [2; 22]).unwrap();
+    // Count just the enumerations. Real watcher bursts have separate tests.
+    let open = || {
+        LocalIndex::registered(CollectRegisteredIndex {
+            scope: Some(CollectIndex {
+                root: Some(value(root)),
+                scope_id: vec![7; 16],
+                mode: Mode::Track.into(),
+                excluded: vec![],
+            }),
+            root_identity: platform::index::root_token(root).unwrap(),
+            recursive: true,
+            watch_changes: false,
+            ..Default::default()
+        })
+        .unwrap()
+    };
+    let mut revisions = vec![];
+    let live = open()
+        .scan_registered(1, |scope| {
+            let mut index = scope
+                .try_lock()
+                .expect("a page does not hold the collector lock");
+            let snapshot = index.snapshot();
+            assert!(
+                snapshot
+                    .coverage
+                    .unwrap()
+                    .omissions()
+                    .any(|o| o == IndexOmission::Scanning)
+            );
+            assert!(index.engine.seed().is_none());
+            let request = query(&mut index, "ext:txt");
+            assert_eq!(search(&mut index, &request).total, 1);
+            revisions.push(request);
+            Ok(())
+        })
+        .unwrap();
+    let mut index = live.lock().unwrap();
+    assert_eq!(revisions.len(), 2);
+    let expired = &revisions[0];
+    assert_eq!(
+        expired.check_page(&index.search(expired)),
+        Err(SearchError::Expired)
+    );
+    let request = query(&mut index, "ext:txt");
+    assert_eq!(search(&mut index, &request).total, 2);
+    assert_eq!(bytes(&page(&mut index, root)), 33);
+    assert_eq!(index.reader.reads, 3);
+    drop(index);
+
+    let mut partial = None;
+    let result = open().scan_registered(1, |scope| {
+        partial = Some(Arc::downgrade(scope));
+        Err(DirectoryError::Io)
+    });
+    assert!(result.is_err());
+    assert!(partial.unwrap().upgrade().is_none());
+}
+
 // Feed deterministic bursts to the same reconciliation path as the real watcher.
 fn manual(root: &Path) -> LocalIndex {
     let mut index = collect(root, Mode::Track, &[]);
@@ -178,7 +244,7 @@ fn same_count_replacement_expires_the_order_and_only_returns_a_matching_tail() {
     input.order = Order::Size.into();
     input.descending = true;
     assert_eq!(search(&mut index, &request).hits[0].size_bytes, Some(1));
-    let unsupported = query(&mut index, "ext:pdf");
+    let unsupported = query(&mut index, "content:invoice");
     assert_eq!(
         unsupported.check_page(&index.search(&unsupported)),
         Err(SearchError::UnsupportedQuery)
@@ -223,7 +289,7 @@ fn directory_moves_reuse_children_and_hard_links_update_each_name_once() {
     assert_matches_disk(&mut index, root);
 }
 
-fn direct(root: &Path) -> BTreeMap<PathBuf, u64> {
+pub(super) fn direct(root: &Path) -> BTreeMap<PathBuf, u64> {
     fn visit(path: &Path, map: &mut BTreeMap<PathBuf, u64>) -> u64 {
         let mut bytes = 0;
         for item in fs::read_dir(path).unwrap() {
@@ -246,7 +312,7 @@ fn direct(root: &Path) -> BTreeMap<PathBuf, u64> {
 
 fn assert_matches_disk(index: &mut LocalIndex, root: &Path) {
     let actual = direct(root);
-    assert_eq!(actual.len(), index.store.folders.len());
+    assert_eq!(actual.len(), index.engine.folder_count());
     for (path, size) in actual {
         assert_eq!(bytes(&page(index, &path)), size, "{}", path.display());
     }
@@ -271,11 +337,7 @@ fn changing_two_names_of_one_object_in_one_burst_does_not_apply_a_delta_twice() 
             .collect(),
         ..Default::default()
     };
-    let apply = |index: &mut LocalIndex, size| {
-        index.store.apply(links(size), |_, row| {
-            row.logical_bytes = Some(size);
-        })
-    };
+    let apply = |index: &mut LocalIndex, size| index.publish(Update::Batch(links(size))).unwrap();
     apply(&mut index, 10);
     apply(&mut index, 20);
     assert_eq!(bytes(&page(&mut index, root)), 40);
@@ -353,7 +415,7 @@ fn mixed_changes_match_a_new_walk_and_expire_both_views_on_watch_loss() {
         index.snapshot().coverage.unwrap().freshness(),
         Freshness::Recheck
     );
-    assert!(index.store.entries.is_empty());
+    assert!(index.engine.entries().len() == 0);
 }
 
 #[test]
@@ -369,10 +431,14 @@ fn recursive_watch_marks_results_pending_until_the_parent_is_reconciled() {
     assert_eq!(bytes(&page(&mut index, root)), 4);
     fs::write(&file, [1; 19]).unwrap();
     let limit = Instant::now() + Duration::from_secs(5);
-    while index.snapshot().coverage.unwrap().freshness() == Freshness::Current {
+    let before = index.snapshot();
+    while index.changes.as_ref().unwrap().pending() == Some(false) {
         assert!(Instant::now() < limit, "no change received");
         thread::sleep(Duration::from_millis(10));
     }
+    assert_eq!(index.snapshot(), before);
+    assert_eq!(bytes(&page(&mut index, root)), 4);
+    index.poll();
     let partial = page(&mut index, root).folder.unwrap();
     assert!(partial.confirmed_totals().is_none());
     assert_eq!(partial.coverage.unwrap().freshness(), Freshness::Pending);
@@ -419,7 +485,7 @@ fn measure_local_index() {
     assert_eq!(index.reader.reads, reads);
     println!(
         "entries={} dirs={reads} bytes={total} build={build:?} search={search_time:?} next={next_time:?} matches={matches} size_page={cached:?} direct={walk:?}",
-        index.store.entries.len()
+        index.engine.entries().len()
     );
 }
 
@@ -801,7 +867,7 @@ fn measure_large_tree() {
     settle(&mut index);
     let build = started.elapsed();
     let loaded = memory_mib();
-    let count = index.store.entries.len();
+    let count = index.engine.entries().len();
     let reads = index.reader.reads;
     let request = query(&mut index, ".rs");
     let started = Instant::now();
@@ -812,7 +878,7 @@ fn measure_large_tree() {
     let after = memory_mib();
     println!(
         "items={count} folders={} reads={reads} build={build:?} search={search_time:?} matches={matches} before={before:.2?} loaded={loaded:.2?} queried={after:.2?} total={:?} coverage={:?}",
-        index.store.folders.len(),
+        index.engine.folder_count(),
         observed.subtree,
         observed.coverage
     );
@@ -877,7 +943,7 @@ fn measure_large_build() {
             "modules={modules} build={build:?} batches={} slowest={:?} tail={tail:?} entries={} reads={}",
             refreshes.len(),
             refreshes.iter().max(),
-            index.store.entries.len(),
+            index.engine.entries().len(),
             index.reader.reads - reads
         );
     }
@@ -914,8 +980,9 @@ fn measure_large_changes() {
             let snap = index.snapshot();
             if snap.coverage.unwrap().is_complete_and_current()
                 && index
-                    .store
-                    .size(0, Freshness::Current)
+                    .engine
+                    .size(0)
+                    .unwrap()
                     .confirmed_totals()
                     .unwrap()
                     .logical_bytes

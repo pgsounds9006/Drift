@@ -1,0 +1,158 @@
+syntax = "proto3";
+package drift.v1;
+
+import "drift/v1/directory.proto";
+import "drift/v1/empty.proto";
+import "drift/v1/index.proto";
+import "drift/v1/path.proto";
+
+// Configuration for registered filesystem roots. IndexProfile remains the
+// legacy input. Never let a legacy reader silently drop a restriction.
+
+// Probe one absolute PathValue under the current principal. A successful
+// probe does not authorize later reads. Recheck on open and reconnect.
+message IndexRootResult {
+  message Root {
+    enum Kind {
+      KIND_UNSPECIFIED = 0;
+      KIND_FIXED = 1;
+      KIND_REMOVABLE = 2;
+      KIND_NETWORK = 3;
+    }
+    Kind kind = 1;
+    bytes identity = 2; // Nonempty, opaque. Observed medium and root, not proof of access.
+    bool can_watch = 3;
+    bool can_replay_changes = 4;
+    optional bool case_sensitive = 5; // Known component comparison for name filters.
+  }
+  oneof outcome {
+    Root root = 1;
+    DirectoryError error = 2;
+  }
+}
+
+// Watch hints and full reconciliation are independent. Exactly one schedule
+// is required. No watch + no periodic scan means manual operation.
+message IndexRefreshPolicy {
+  bool watch_changes = 1;
+  oneof schedule {
+    Empty no_schedule = 2;
+    uint32 interval_minutes = 3;   // Positive, from the last full scan.
+    uint32 daily_local_minute = 4; // 0..1439. Midnight is a present value.
+  }
+}
+
+// Patterns match one entire component. '*' matches zero or more characters,
+// '?' one. No separators or empty patterns. Each layer must accept the name.
+// Include patterns are alternatives for files only. Exclusions win and apply
+// to the entire subtree of a matching directory. Empty rules impose no limit.
+message IndexNameRules {
+  repeated string include_files = 1;
+  repeated string exclude_files = 2;
+  repeated string exclude_folders = 3;
+  bool exclude_hidden = 4;
+  bool exclude_system_managed = 5;
+}
+
+// These rules share syntax, never effect. Only collection rules can change
+// the stored tree or its totals. Search rules cannot broaden collection.
+message IndexRules {
+  IndexNameRules collection = 1;
+  IndexNameRules search = 2;
+}
+
+// Complete local configuration for one user and device. Read with Empty or
+// submit a full replacement against revision. Only the owner advances it.
+// Refuse unknown formats, invalid roots, missing settings or overlapping
+// coverage before publishing any part. Configuration contains no live state.
+message IndexConfiguration {
+  uint32 format_version = 1; // 1. Bump before adding a mandatory restriction.
+  uint64 revision = 2;       // Zero only when creating the first configuration.
+  bool paused = 3;
+  PathValue storage = 4;     // Absent uses the per-user local cache.
+  // Discovery offers choices. Only the selected roots become registrations.
+  reserved 5, 6;
+  reserved "discover_fixed", "suppressed_fixed_roots";
+  IndexRules common = 7;
+  repeated Registration registrations = 8;
+  bool introduction_seen = 9; // User chose disks or explicitly deferred the first-run prompt.
+
+  message Registration {
+    bytes id = 1;             // Unique 16-byte registration ID, stable on rebuild.
+    PathValue root = 2;       // Absolute filesystem root, not a display name.
+    bytes root_identity = 3;  // Last accepted identity, never proof of access.
+    bool enabled = 4;
+    bool recursive = 5;
+    bool retain_when_disconnected = 6;
+    IndexRefreshPolicy refresh = 7; // Required, including for disabled roots.
+    IndexRules rules = 8;
+    repeated PathValue excluded = 9; // Absolute proper subtrees, collection only.
+    repeated PathValue hidden = 10;  // Absolute proper subtrees, search only.
+  }
+}
+
+// A successful write acknowledges durable settings, not a completed scan.
+// A rejected replacement leaves the previous revision intact.
+message IndexConfigurationResult {
+  enum Error {
+    ERROR_UNSPECIFIED = 0;
+    ERROR_INVALID = 1;
+    ERROR_UNSUPPORTED_FORMAT = 2;
+    ERROR_STALE_REVISION = 3;
+    ERROR_OVERLAP = 4;
+    ERROR_ROOT_CHANGED = 5;
+    ERROR_UNAVAILABLE = 6;
+    ERROR_ACCESS_DENIED = 7;
+    ERROR_STORAGE = 8;
+    ERROR_BUSY = 9;
+  }
+  oneof outcome {
+    IndexConfiguration configuration = 1;
+    Error error = 2;
+  }
+}
+
+// Run under a verified registration. The manager supplies the exact allowed
+// inputs; the collector never reads user settings. Emit the existing IndexEvent
+// stream. Bind the effective collection policy to the scope and checkpoint.
+// scope.excluded includes mandatory exclusions such as the index store.
+// For a scheduled scan without ongoing watching close tracking after commit.
+message CollectRegisteredIndex {
+  CollectIndex scope = 1; // Required, MODE_TRACK. MODE_ONCE is private to one operation.
+  bytes root_identity = 2;
+  bool recursive = 3;
+  IndexNameRules common = 4;
+  IndexNameRules location = 5;
+  bool watch_changes = 6;
+  optional bool case_sensitive = 7; // Same comparison as the registered search source.
+}
+
+// One status per registration, including unreadable and disabled locations.
+// Join to configuration by revision and registration ID, never by row order.
+// A blocked root contributes no paths, counts or totals to any new read.
+message IndexStatus {
+  uint64 configuration_revision = 1;
+  repeated Location locations = 2;
+
+  message Location {
+    enum Blocked {
+      BLOCKED_UNSPECIFIED = 0;
+      BLOCKED_PAUSED = 1;
+      BLOCKED_DISABLED = 2;
+      BLOCKED_NOT_READY = 3;
+      BLOCKED_RECHECK = 4;
+      BLOCKED_DISCONNECTED = 5;
+      BLOCKED_ACCESS_DENIED = 6;
+      BLOCKED_ROOT_CHANGED = 7;
+      BLOCKED_FAILED = 8;
+    }
+    bytes registration_id = 1;
+    oneof availability {
+      IndexSnapshot readable = 2; // Explicit coverage, may be partial.
+      Blocked blocked = 3;
+    }
+    bool watching = 4; // Effective state, independent of requested policy.
+    optional int64 last_success_unix_ms = 5;
+    optional int64 next_scan_unix_ms = 6;
+  }
+}

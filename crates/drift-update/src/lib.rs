@@ -1,5 +1,7 @@
 //! All transports use the same signed index and staging checks.
+mod changelog;
 mod source;
+pub use changelog::{Changelog, NOTES, encode_history};
 pub use source::{Assets, Source};
 use std::{
     fs::{self, File},

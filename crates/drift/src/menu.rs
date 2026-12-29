@@ -2,9 +2,12 @@
 mod artwork;
 mod layout;
 mod locations;
+mod panel;
 mod render;
+mod surface;
 pub(crate) use artwork::RowIcon;
 use layout::{MenuSize, Wrap};
+use panel::Panel;
 #[cfg(feature = "onboarding")]
 pub(crate) use render::removal_demo;
 use std::{
@@ -20,9 +23,8 @@ use drift_core::v1::{
 };
 use futures_util::future::{Either, select};
 use gpui_kit::{
-    App, Context, CursorStyle, DismissEvent, Entity, EntityId, FocusHandle, Focusable,
-    InteractiveElement, MouseDownEvent, ParentElement, Pixels, Point, Styled, Subscription, Task,
-    WeakEntity, Window,
+    App, AppContext, Context, CursorStyle, DismissEvent, Entity, FocusHandle, Focusable,
+    MouseDownEvent, ParentElement, Pixels, Point, Styled, Subscription, Task, WeakEntity, Window,
     base::{
         TestSupportExt,
         actions::{Confirm, SelectDown, SelectUp},
@@ -32,9 +34,7 @@ use gpui_kit::{
         button::{Button, ButtonVariants},
         menu::{PopupMenu, PopupMenuItem},
     },
-    div,
-    prelude::FluentBuilder,
-    px,
+    div, px,
 };
 
 use crate::{
@@ -128,12 +128,7 @@ pub(crate) fn builtins() -> impl Iterator<Item = Message> {
         ])
 }
 
-fn local_actions(
-    kind: MenuKind,
-    pinned: Option<bool>,
-    mutable: bool,
-    extended: bool,
-) -> Vec<(Message, Command)> {
+fn local_actions(kind: MenuKind, pinned: Option<bool>) -> Vec<(Message, Command)> {
     let mut actions = match kind {
         MenuKind::Background => vec![(text::MENU_REFRESH, Command::Refresh)],
         MenuKind::Folder => vec![
@@ -152,19 +147,6 @@ fn local_actions(
             (text::MENU_PIN, Command::Pin)
         });
     }
-    for action in FileAction::ALL {
-        let visible = match action {
-            FileAction::Copy | FileAction::Cut => kind != MenuKind::Background,
-            FileAction::Paste => matches!(kind, MenuKind::Background | MenuKind::Folder),
-            FileAction::CopyPath => true,
-            FileAction::Rename => mutable && matches!(kind, MenuKind::Folder | MenuKind::File),
-            FileAction::Delete => mutable && !extended,
-            FileAction::DeletePermanently => mutable && extended,
-        };
-        if visible {
-            actions.push((action.binding().0, Command::File(action)));
-        }
-    }
     actions
 }
 
@@ -173,7 +155,7 @@ pub(crate) fn popup(window: &Window, cx: &App, menu: PopupMenu) -> PopupMenu {
 }
 
 pub struct MenuSession {
-    pub view: Entity<PopupMenu>,
+    pub view: gpui_kit::AnyView,
     pub position: Point<Pixels>,
     row_targets: Option<Vec<u64>>,
     focus: gpui_kit::FocusHandle,
@@ -196,10 +178,6 @@ impl MenuSession {
         (content.shown.len(), content.pending > 0, content.failed)
     }
 
-    fn has_providers(&self) -> bool {
-        self.contents.groups.len() > 1
-    }
-
     pub fn is_loading(&self) -> bool {
         self.contents.pending > 0
     }
@@ -214,15 +192,15 @@ struct Selection {
     keymap: Rc<drift_core::v1::Keymap>,
     owner: WeakEntity<Explorer>,
     locale: Locale,
-    menu: EntityId,
+    menu: WeakEntity<Panel>,
     path: Rc<PathBuf>,
     items: Rc<Vec<ItemTarget>>,
     tree_item: Option<gpui_kit::SharedString>,
-    can_paste: bool,
-    can_analyze: bool,
+    detail: gpui_kit::SharedString,
+    icon_probe: crate::icons::Probe,
     kind: MenuKind,
     actions: Option<Arc<dyn MenuActions>>,
-    icons: Rc<RefCell<std::collections::HashMap<u64, RowIcon>>>,
+    icons: Rc<RefCell<artwork::MissingIcons>>,
     // Disabled layout slots can acquire a new button when a real row arrives.
     // The original choice never becomes executable.
     live_slots: Rc<RefCell<Vec<MenuItem>>>,
@@ -243,7 +221,9 @@ impl Selection {
             loop {
                 let page = match select(std::pin::pin!(additional.recv()), deadline.as_mut()).await
                 {
-                    Either::Left((Ok(page), _)) if page.valid_for(selection.menu.as_u64()) => {
+                    Either::Left((Ok(page), _))
+                        if page.valid_for(selection.menu.entity_id().as_u64()) =>
+                    {
                         Some(page)
                     }
                     _ => None,
@@ -264,7 +244,7 @@ impl Selection {
             if !this
                 .menu_session
                 .as_ref()
-                .is_some_and(|m| m.view.entity_id() == self.menu)
+                .is_some_and(|m| m.view.entity_id() == self.menu.entity_id())
             {
                 return;
             }
@@ -334,6 +314,13 @@ struct ToolbarAction {
 }
 
 impl ToolbarAction {
+    fn edit(&self) -> bool {
+        matches!(
+            self.command,
+            Command::File(FileAction::Rename | FileAction::Delete | FileAction::DeletePermanently)
+        )
+    }
+
     fn file(action: FileAction, enabled: bool) -> Self {
         Self {
             label: action.binding().0,
@@ -353,7 +340,6 @@ struct Contents {
     // keep their original choices and order for the lifetime of the popup.
     shown: Vec<MenuItem>,
     last_group: Option<usize>,
-    width: Pixels,
     failed: bool,
     hidden: Vec<String>,
 }
@@ -448,8 +434,11 @@ impl Explorer {
         let Some(session) = self
             .menu_session
             .as_mut()
-            .filter(|s| s.view.entity_id() == selection.menu)
+            .filter(|s| s.view.entity_id() == selection.menu.entity_id())
         else {
+            return;
+        };
+        let Some(panel) = selection.menu.upgrade() else {
             return;
         };
         let contents = &mut session.contents;
@@ -466,17 +455,30 @@ impl Explorer {
             cx,
         );
         let previous = contents.shown.len();
+        if previous != 0 && !selection.icons.borrow().is_empty() {
+            panel.update(cx, |_, cx| {
+                selection.icons.borrow_mut().confirm(
+                    &contents.groups[index].items,
+                    selection.actions.as_ref(),
+                    cx,
+                );
+            });
+        }
         contents.publish(index, false);
-        // The progress footer belongs to the popup host. Updating it must
-        // not rebuild the command list or dismiss an open child menu.
-        if contents.pending == 0 || (previous == 0 && !contents.shown.is_empty()) {
+        // Only the wait cursor depends on the first visible extension.
+        if previous == 0 && (!contents.shown.is_empty() || contents.pending == 0) {
             cx.notify();
         }
         if contents.pending == 0 && contents.shown.is_empty() {
-            session.view.update(cx, |menu, cx| {
-                menu.rebuild(window, cx, |menu, window, cx| {
-                    contents.render(selection, menu, window, cx)
-                });
+            panel.update(cx, |menu, cx| {
+                contents.render(
+                    selection,
+                    &self.settings.values.pinned_menu_commands,
+                    menu,
+                    window,
+                    cx,
+                );
+                cx.notify();
             });
             return;
         }
@@ -495,9 +497,12 @@ impl Explorer {
         let activated = old_len != slots.len();
         drop(slots);
         if previous < contents.shown.len() {
-            contents.append_to(&session.view, previous, selection, window, cx);
+            self.settings
+                .context_menu
+                .restore_icons(&mut contents.shown[previous..]);
+            contents.append_to(&panel, previous, selection, window, cx);
         } else if activated {
-            session.view.update(cx, |_, cx| cx.notify());
+            panel.update(cx, |_, cx| cx.notify());
         }
     }
 
@@ -514,6 +519,7 @@ impl Explorer {
         &self,
         path: PathBuf,
         target: Target,
+        probe: crate::icons::Probe,
         cx: &Context<Self>,
     ) -> impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static {
         let scan = self.active().scan_id;
@@ -598,7 +604,7 @@ impl Explorer {
             };
             this.gesture.cancel_press();
             let position = event.position;
-            let popup = PopupMenu::build(window, cx, |menu, window, cx| popup(window, cx, menu));
+            let popup = cx.new(Panel::root);
             platform::redraw_on_change(&popup, window, cx);
             let id = popup.entity_id();
             let single = items.is_empty().then(|| platform::encode(path.as_os_str()));
@@ -626,7 +632,7 @@ impl Explorer {
             .then_some(occurrence.is_some());
             let can_cut = kind != MenuKind::Background && platform::mutable_items(&targets);
             let mutable = can_cut && !matches!(target, Target::Place { root: true, .. });
-            let mut first = local_actions(kind, pinned, mutable, event.modifiers.shift);
+            let mut first = local_actions(kind, pinned);
             if let Some(id) = occurrence
                 && let Some(item) = this.tree.shortcut_state().entry(id)
                 && this.tree.shortcut_state().can_group(item.parent, &[id])
@@ -695,32 +701,43 @@ impl Explorer {
                 } else {
                     FileAction::Delete
                 };
-                vec![
-                    ToolbarAction::file(FileAction::Cut, can_cut),
+                let mut buttons = vec![
                     ToolbarAction::file(FileAction::Copy, true),
+                    ToolbarAction::file(FileAction::Cut, can_cut),
                     ToolbarAction::file(FileAction::CopyPath, true),
-                    ToolbarAction::file(FileAction::Rename, mutable && kind != MenuKind::Selection),
-                    ToolbarAction::file(delete, mutable),
-                ]
+                ];
+                if kind == MenuKind::Folder {
+                    buttons.push(ToolbarAction::file(FileAction::Paste, can_paste));
+                }
+                buttons.push(ToolbarAction::file(
+                    FileAction::Rename,
+                    mutable && kind != MenuKind::Selection,
+                ));
+                buttons.push(ToolbarAction::file(delete, mutable));
+                buttons
             };
-            first.retain(|(_, command)| {
-                !matches!(command, Command::File(action) if toolbar.iter().any(|button| {
-                    matches!(button.command, Command::File(promoted) if promoted == *action)
-                }))
-            });
             let selection = Selection {
                 keymap: this.settings.keyboard.map.clone(),
                 owner: cx.weak_entity(),
                 locale: this.locale,
-                menu: id,
+                menu: popup.downgrade(),
                 path: Rc::new(path.clone()),
                 items: Rc::new(targets),
                 tree_item: match &target {
                     Target::Place { id, .. } => Some(id.clone()),
                     _ => None,
                 },
-                can_paste,
-                can_analyze: true,
+                icon_probe: if matches!(kind, MenuKind::Folder | MenuKind::Background) {
+                    this.host.places.folder_probe(&path, probe.clone())
+                } else {
+                    probe.clone()
+                },
+                detail: match &target {
+                    Target::Entry(row) if kind == MenuKind::File => {
+                        row.display(this.locale, false).1
+                    }
+                    _ => Default::default(),
+                },
                 kind,
                 actions,
                 icons: Default::default(),
@@ -738,6 +755,9 @@ impl Explorer {
             for index in 1..contents.groups.len() {
                 contents.publish(index, true);
             }
+            this.settings
+                .context_menu
+                .restore_icons(&mut contents.shown);
             if !contents.groups.is_empty() {
                 this.settings.context_menu.observe(
                     "",
@@ -747,15 +767,23 @@ impl Explorer {
                 );
             }
             popup.update(cx, |menu, cx| {
-                menu.rebuild(window, cx, |menu, window, cx| {
-                    contents.render(&selection, menu, window, cx)
-                })
+                contents.render(
+                    &selection,
+                    &this.settings.values.pinned_menu_commands,
+                    menu,
+                    window,
+                    cx,
+                )
             });
             let dismiss = cx.subscribe_in(
                 &popup,
                 window,
                 |this, view, _: &DismissEvent, window, cx| {
-                    if this.menu_session.as_ref().is_some_and(|m| m.view == *view) {
+                    if this
+                        .menu_session
+                        .as_ref()
+                        .is_some_and(|m| m.view.entity_id() == view.entity_id())
+                    {
                         this.close_menu(window, cx);
                     }
                 },
@@ -767,7 +795,7 @@ impl Explorer {
             let focus = popup.read(cx).focus_handle(cx);
             focus.focus(window, cx);
             this.menu_session = Some(MenuSession {
-                view: popup,
+                view: popup.into(),
                 position,
                 row_targets,
                 focus,

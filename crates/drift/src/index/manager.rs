@@ -1,6 +1,10 @@
 //! The application owns registered locations. Windows, tabs and searches
 //! never start a collector merely by visiting a folder.
 mod catalog;
+mod configuration;
+mod scan;
+mod schedule;
+mod search;
 mod service;
 #[cfg(test)]
 mod tests;
@@ -10,17 +14,25 @@ use super::{
 };
 use crate::platform;
 use catalog::{Catalog, contains, encode, id, path, root};
-pub(crate) use drift_core::v1::index_profile::location::Schedule;
+pub(crate) use drift_core::v1::index_refresh_policy::Schedule;
 use drift_core::v1::{
-    CollectIndex, DirectoryError, IndexOmission, collect_index::Mode, index_coverage::Freshness,
-    index_profile::Location,
+    CollectIndex, CollectRegisteredIndex, DirectoryError, IndexConfiguration, IndexOmission,
+    IndexRefreshPolicy, IndexRules, IndexStatus,
+    collect_index::Mode,
+    index_configuration::Registration as Location,
+    index_coverage::Freshness,
+    index_status::{
+        Location as Scope,
+        location::{Availability, Blocked},
+    },
 };
+use prost::Message;
 pub(crate) use service::Service;
 use std::{
     collections::{HashMap, VecDeque},
     path::PathBuf,
     sync::{Arc, Mutex, Weak, atomic::Ordering},
-    time::{Duration, Instant},
+    time::Duration,
 };
 use uuid::Uuid;
 
@@ -29,6 +41,7 @@ pub(crate) enum Problem {
     Folder(DirectoryError),
     Storage,
     Busy,
+    StaleRevision,
     Invalid,
     Overlap,
     Changed,
@@ -58,9 +71,16 @@ impl From<Error> for Problem {
 #[derive(Clone)]
 pub(crate) enum Command {
     Add(PathBuf),
+    #[cfg(any(feature = "onboarding", test))]
+    Introduce(Vec<PathBuf>),
+    At(u64, Box<Command>),
     Pause(bool),
     Enable(Uuid, bool),
-    Schedule(Uuid, Schedule),
+    Refresh(Uuid, IndexRefreshPolicy),
+    Recursive(Uuid, bool),
+    Retain(Uuid, bool),
+    Rules(Option<Uuid>, Box<IndexRules>),
+    Hide(Uuid, PathBuf, bool),
     Exclude(Uuid, PathBuf),
     Include(Uuid, PathBuf),
     Remove(Uuid),
@@ -69,16 +89,39 @@ pub(crate) enum Command {
     Move(Option<PathBuf>),
     Retry,
     Clear,
+    // A late access check can revoke only the generation it actually saw.
+    Revoke(Uuid, drift_core::v1::IndexRevision, Problem),
 }
 
 impl Command {
-    fn interrupts(&self, key: Uuid) -> bool {
+    // Only commands which change the active collector or its storage
+    // need to wait for it. Search-only policy never touches that tree.
+    fn interrupts(&self, key: Uuid, profile: &IndexConfiguration) -> bool {
         match self {
-            Self::Pause(true) | Self::Clear => true,
-            Self::Enable(id, false)
+            Self::At(revision, command) if *revision == profile.revision => {
+                command.interrupts(key, profile)
+            }
+            Self::Pause(true) | Self::Clear | Self::Move(_) => true,
+            Self::Rules(scope, rules) if scope.is_none_or(|id| id == key) => {
+                let old = match scope {
+                    None => profile.common.as_ref(),
+                    Some(_) => profile
+                        .registrations
+                        .iter()
+                        .find(|l| id(l) == key)
+                        .and_then(|l| l.rules.as_ref()),
+                };
+                rules.collection.as_ref() != old.and_then(|r| r.collection.as_ref())
+            }
+            Self::Recursive(id, _)
+            | Self::Enable(id, false)
             | Self::Remove(id)
             | Self::Exclude(id, _)
-            | Self::Include(id, _) => *id == key,
+            | Self::Include(id, _)
+                if *id == key =>
+            {
+                true
+            }
             _ => false,
         }
     }
@@ -91,6 +134,9 @@ struct Observation {
     pending: bool,
     omissions: Vec<IndexOmission>,
     problem: Option<Problem>,
+    snapshot: Option<drift_core::v1::IndexSnapshot>,
+    watching: bool,
+    detachable: bool,
     index: Weak<Mutex<LocalIndex>>,
 }
 
@@ -109,7 +155,12 @@ pub(crate) struct Status {
     pub root: PathBuf,
     pub excluded: Vec<PathBuf>,
     pub enabled: bool,
-    pub schedule: Schedule,
+    pub refresh: IndexRefreshPolicy,
+    pub recursive: bool,
+    pub retain: bool,
+    pub hidden: Vec<PathBuf>,
+    pub watching: bool,
+    pub next_scan: Option<i64>,
     pub queued: bool,
     observation: Observation,
 }
@@ -139,6 +190,12 @@ impl Status {
 pub(crate) struct State {
     pub locations: Vec<Status>,
     pub paused: bool,
+    pub loaded: bool,
+    pub search_revision: u64,
+    pub retired_through: u64,
+    pub fixed_roots: Vec<PathBuf>,
+    pub configuration: IndexConfiguration,
+    pub status: IndexStatus,
     pub storage: PathBuf,
     pub disk_bytes: u64,
     pub unavailable: Option<Problem>,
@@ -159,7 +216,7 @@ impl State {
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Work {
     Refresh,
     Verify,
@@ -171,8 +228,32 @@ struct Manager {
     observations: HashMap<Uuid, Observation>,
     live: HashMap<Uuid, Arc<Mutex<LocalIndex>>>,
     queue: VecDeque<(Uuid, Work)>,
-    deadlines: HashMap<Uuid, Instant>,
+    reading: Option<(Uuid, Arc<Progress>)>,
+    deadlines: HashMap<Uuid, i64>,
+    anchors: HashMap<Uuid, i64>,
     problem: Option<Problem>,
+}
+
+fn duration_until(deadline: i64, now: i64) -> Duration {
+    Duration::from_millis(deadline.saturating_sub(now).max(0) as u64)
+}
+
+// The legacy tree and an unrestricted recursive registration have the same
+// meaning. Never restore a tree collected under different restrictions.
+fn binding(config: &IndexConfiguration, loc: &Location) -> Vec<u8> {
+    let common = config.common.as_ref().and_then(|r| r.collection.clone());
+    let location = loc.rules.as_ref().and_then(|r| r.collection.clone());
+    if loc.recursive && common.is_none() && location.is_none() {
+        return loc.root_identity.clone();
+    }
+    let policy = CollectRegisteredIndex {
+        root_identity: loc.root_identity.clone(),
+        recursive: loc.recursive,
+        common,
+        location,
+        ..Default::default()
+    };
+    policy.encode_to_vec()
 }
 
 impl Manager {
@@ -183,14 +264,18 @@ impl Manager {
             observations: HashMap::new(),
             live: HashMap::new(),
             queue: VecDeque::new(),
+            reading: None,
             deadlines: HashMap::new(),
+            anchors: HashMap::new(),
             problem: None,
         };
         if platform::index::check_root(&manager.catalog.data).is_ok() {
-            for loc in &manager.catalog.profile.locations {
+            for loc in &manager.catalog.profile.registrations {
                 let key = id(loc);
-                let success =
-                    Checkpoint::last_success(&manager.catalog.file(key), &loc.root_identity);
+                let success = Checkpoint::last_success(
+                    &manager.catalog.file(key),
+                    &binding(&manager.catalog.profile, loc),
+                );
                 if success.is_some() {
                     manager.observations.insert(
                         key,
@@ -208,6 +293,13 @@ impl Manager {
 
     fn state(&self) -> State {
         let mut state = State {
+            loaded: true,
+            configuration: self.catalog.profile.clone(),
+            reading: self.reading.clone(),
+            status: IndexStatus {
+                configuration_revision: self.catalog.profile.revision,
+                locations: vec![],
+            },
             paused: self.catalog.profile.paused,
             storage: self.catalog.data.clone(),
             custom_storage: self.catalog.profile.storage.is_some(),
@@ -218,7 +310,7 @@ impl Manager {
         if !storage_ready && state.problem.is_none() {
             state.problem = Some(Problem::Storage);
         }
-        for loc in &self.catalog.profile.locations {
+        for loc in &self.catalog.profile.registrations {
             let id = id(loc);
             if storage_ready {
                 state.disk_bytes += self
@@ -227,36 +319,85 @@ impl Manager {
                     .symlink_metadata()
                     .map_or(0, |m| m.len());
             }
+            let observation = self.observations.get(&id).cloned().unwrap_or_default();
+            let availability = if state.paused {
+                Availability::Blocked(Blocked::Paused.into())
+            } else if !loc.enabled {
+                Availability::Blocked(Blocked::Disabled.into())
+            } else if let Some(snapshot) = &observation.snapshot {
+                Availability::Readable(snapshot.clone())
+            } else {
+                let reason = match observation.problem {
+                    Some(Problem::Changed) => Blocked::RootChanged,
+                    Some(Problem::Folder(
+                        DirectoryError::Disconnected
+                        | DirectoryError::NotFound
+                        | DirectoryError::TimedOut,
+                    )) => Blocked::Disconnected,
+                    Some(Problem::Folder(DirectoryError::AccessDenied)) => Blocked::AccessDenied,
+                    Some(Problem::Cancelled) => Blocked::Recheck,
+                    Some(_) => Blocked::Failed,
+                    None => Blocked::NotReady,
+                };
+                Availability::Blocked(reason.into())
+            };
+            let next_scan = self.deadlines.get(&id).copied();
+            state.status.locations.push(Scope {
+                registration_id: loc.id.clone(),
+                availability: Some(availability),
+                watching: observation.watching,
+                last_success_unix_ms: observation.success,
+                next_scan_unix_ms: next_scan,
+            });
             state.locations.push(Status {
                 id,
                 root: root(loc),
                 excluded: loc.excluded.iter().filter_map(|p| path(p).ok()).collect(),
-                enabled: !loc.disabled,
-                schedule: loc.schedule(),
+                enabled: loc.enabled,
+                refresh: loc.refresh.unwrap(),
+                recursive: loc.recursive,
+                retain: loc.retain_when_disconnected,
+                hidden: loc.hidden.iter().filter_map(|p| path(p).ok()).collect(),
+                watching: observation.watching,
+                next_scan,
                 queued: self.queue.iter().any(|(key, _)| *key == id),
-                observation: self.observations.get(&id).cloned().unwrap_or_default(),
+                observation,
             });
         }
         state
     }
 
     fn next_wakeup(&self) -> Option<Duration> {
-        let deadline = self
+        let now = chrono::Utc::now().timestamp_millis();
+        let after = self
             .deadlines
             .values()
-            .min()?
-            .saturating_duration_since(Instant::now());
-        Some(if self.live.is_empty() {
-            deadline
+            .min()
+            .map(|deadline| duration_until(*deadline, now).min(Duration::from_secs(60)));
+        if self.observations.values().any(|o| o.watching) {
+            Some(after.unwrap_or(Duration::MAX).min(Duration::from_secs(2)))
         } else {
-            deadline.min(Duration::from_secs(2))
-        })
+            after
+        }
+    }
+
+    fn enqueue(&mut self, key: Uuid, requested: Work, front: bool) {
+        let mut work = requested;
+        if let Some(at) = self.queue.iter().position(|(id, _)| *id == key) {
+            work = work.max(self.queue.remove(at).unwrap().1);
+        }
+        if front {
+            self.queue.push_front((key, work));
+        } else {
+            self.queue.push_back((key, work));
+        }
     }
 
     fn stop(&mut self, key: Uuid) {
         self.queue.retain(|(id, _)| *id != key);
         self.live.remove(&key);
         self.deadlines.remove(&key);
+        self.anchors.remove(&key);
         if let Some(previous) = self.observations.get_mut(&key) {
             previous.stop();
         }
@@ -269,16 +410,18 @@ impl Manager {
             previous.stop();
         }
         self.deadlines.clear();
+        self.anchors.clear();
     }
 
     fn resume(&mut self) {
         if self.catalog.profile.paused {
             return;
         }
-        for loc in &self.catalog.profile.locations {
+        for loc in &self.catalog.profile.registrations {
             let key = id(loc);
-            if !loc.disabled
-                && loc.schedule() != Schedule::Manual
+            if loc.enabled
+                && schedule::automatic(loc)
+                && !self.live.contains_key(&key)
                 && !self.deadlines.contains_key(&key)
                 && !self.queue.iter().any(|(k, _)| *k == key)
             {
@@ -294,11 +437,72 @@ impl Manager {
         result
     }
 
+    fn current_revision(&self, key: Uuid) -> Option<&drift_core::v1::IndexRevision> {
+        self.observations
+            .get(&key)?
+            .snapshot
+            .as_ref()?
+            .revision
+            .as_ref()
+    }
+
     fn change(&mut self, command: Command) -> Result<(), Problem> {
         let mut profile = self.catalog.profile.clone();
         match command {
             Command::Retry => {}
-            Command::Add(folder) => self.catalog.register(folder)?,
+            Command::Revoke(key, revision, reason) => {
+                if self.current_revision(key) != Some(&revision) {
+                    return Ok(());
+                }
+                let loc = profile
+                    .registrations
+                    .iter()
+                    .find(|l| id(l) == key)
+                    .ok_or(Problem::Invalid)?;
+                let previous = self.observations[&key].success;
+                self.stop(key);
+                let state = self.failure(loc, reason, previous);
+                self.observations.insert(key, state);
+            }
+            Command::At(revision, cmd) => {
+                if profile.revision != revision {
+                    return Err(Problem::StaleRevision);
+                }
+                return self.change(*cmd);
+            }
+            Command::Add(folder) => self.catalog.register(vec![folder], false)?,
+            #[cfg(any(feature = "onboarding", test))]
+            Command::Introduce(folders) => {
+                if !folders.is_empty() {
+                    let available = platform::index::fixed_roots();
+                    if folders.iter().any(|folder| !available.contains(folder)) {
+                        return Err(Problem::Invalid);
+                    }
+                }
+                self.catalog.register(folders, true)?;
+            }
+            Command::Rules(scope, rules) => {
+                let rules = (*rules != IndexRules::default()).then_some(*rules);
+                if let Some(key) = scope {
+                    profile
+                        .registrations
+                        .iter_mut()
+                        .find(|l| id(l) == key)
+                        .ok_or(Problem::Invalid)?
+                        .rules = rules;
+                } else {
+                    profile.common = rules;
+                }
+                let changed: Vec<_> = profile
+                    .registrations
+                    .iter()
+                    .zip(&self.catalog.profile.registrations)
+                    .filter(|(a, b)| binding(&profile, a) != binding(&self.catalog.profile, b))
+                    .map(|(l, _)| id(l))
+                    .collect();
+                self.catalog.save(profile)?;
+                self.discard(&changed)?;
+            }
             Command::Pause(paused) => {
                 profile.paused = paused;
                 self.catalog.save(profile)?;
@@ -311,7 +515,7 @@ impl Manager {
                 self.catalog.save(profile)?;
                 self.stop_all();
                 let mut result = Ok(());
-                for loc in &self.catalog.profile.locations {
+                for loc in &self.catalog.profile.registrations {
                     let key = id(loc);
                     match self.catalog.remove_data(key) {
                         Ok(()) => {
@@ -329,255 +533,288 @@ impl Manager {
             Command::Sync(key) | Command::Rebuild(key) => {
                 if profile.paused
                     || !profile
-                        .locations
+                        .registrations
                         .iter()
-                        .any(|l| id(l) == key && !l.disabled)
+                        .any(|l| id(l) == key && l.enabled)
                 {
                     return Err(Problem::Invalid);
                 }
-                self.queue.retain(|(k, _)| *k != key);
                 let work = if matches!(command, Command::Rebuild(_)) {
                     Work::Rebuild
                 } else {
                     Work::Verify
                 };
-                self.queue.push_front((key, work));
+                self.enqueue(key, work, true);
             }
             Command::Remove(key) => {
                 let at = profile
-                    .locations
+                    .registrations
                     .iter()
                     .position(|l| id(l) == key)
                     .ok_or(Problem::Invalid)?;
-                self.stop(key);
-                self.catalog.remove_data(key)?;
-                self.observations.remove(&key);
-                profile.locations.remove(at);
+                profile.registrations.remove(at);
                 self.catalog.save(profile)?;
+                self.discard(&[key])?;
             }
             Command::Enable(key, _)
-            | Command::Schedule(key, _)
+            | Command::Refresh(key, _)
+            | Command::Recursive(key, _)
+            | Command::Retain(key, _)
+            | Command::Hide(key, _, _)
             | Command::Exclude(key, _)
             | Command::Include(key, _) => {
                 let loc = profile
-                    .locations
+                    .registrations
                     .iter_mut()
                     .find(|l| id(l) == key)
                     .ok_or(Problem::Invalid)?;
-                let policy_change = matches!(command, Command::Exclude(..) | Command::Include(..));
+                let hide = matches!(command, Command::Hide(..));
+                let invalidate = matches!(
+                    command,
+                    Command::Recursive(..) | Command::Exclude(..) | Command::Include(..)
+                );
+                let restart = matches!(command, Command::Enable(..));
+                let was_watching = matches!(command, Command::Refresh(..))
+                    .then(|| loc.refresh.as_ref().unwrap().watch_changes);
                 match command {
-                    Command::Enable(_, enabled) => loc.disabled = !enabled,
-                    Command::Schedule(_, schedule) => {
-                        if schedule == loc.schedule() {
-                            return Ok(());
-                        }
-                        loc.schedule = schedule.into();
-                    }
-                    Command::Exclude(_, folder) => {
-                        let parent = root(loc);
-                        if !contains(&parent, &folder) || contains(&folder, &parent) {
+                    Command::Enable(_, value) => loc.enabled = value,
+                    Command::Refresh(_, refresh) => loc.refresh = Some(refresh),
+                    Command::Recursive(_, value) => loc.recursive = value,
+                    Command::Retain(_, value) => loc.retain_when_disconnected = value,
+                    Command::Hide(_, folder, true) | Command::Exclude(_, folder) => {
+                        if !contains(&root(loc), &folder) || contains(&folder, &root(loc)) {
                             return Err(Problem::Invalid);
                         }
-                        platform::index::check_root(&folder)?;
-                        for other in &loc.excluded {
-                            let sub = path(other)?;
-                            if contains(&sub, &folder) || contains(&folder, &sub) {
-                                return Err(Problem::Overlap);
-                            }
-                        }
-                        loc.excluded.push(encode(&folder));
+                        platform::index::check_directory(&folder)?;
+                        let items = if hide {
+                            &mut loc.hidden
+                        } else {
+                            &mut loc.excluded
+                        };
+                        items.push(encode(&folder));
                     }
-                    Command::Include(_, folder) => {
-                        let at = loc
-                            .excluded
+                    Command::Hide(_, folder, false) | Command::Include(_, folder) => {
+                        let items = if hide {
+                            &mut loc.hidden
+                        } else {
+                            &mut loc.excluded
+                        };
+                        let at = items
                             .iter()
                             .position(|p| *p == encode(&folder))
                             .ok_or(Problem::Invalid)?;
-                        loc.excluded.remove(at);
+                        items.remove(at);
                     }
                     _ => unreachable!(),
                 }
-                if policy_change {
-                    self.stop(key);
-                    self.catalog.remove_data(key)?;
-                    self.observations.remove(&key);
+                if profile == self.catalog.profile {
+                    return Ok(());
                 }
                 self.catalog.save(profile)?;
-                if !policy_change {
+                if invalidate {
+                    self.discard(&[key])?;
+                } else if restart {
                     self.stop(key);
+                } else if let Some(was_watching) = was_watching {
+                    self.replan(key, was_watching);
                 }
             }
         }
         Ok(())
     }
 
+    // Scheduling and watching affect future observations. A timer change
+    // alone never invalidates data, releases a watch or opens the source.
+    fn replan(&mut self, key: Uuid, was_watching: bool) {
+        // A running reader owns its watch until it returns. Apply the
+        // latest schedule when publishing its result.
+        if self.reading.as_ref().is_some_and(|(id, _)| *id == key) {
+            return;
+        }
+        let Some(live) = self.live.get(&key) else {
+            // resume() will requeue only enabled automatic registrations.
+            self.stop(key);
+            return;
+        };
+        let loc = self
+            .catalog
+            .profile
+            .registrations
+            .iter()
+            .find(|l| id(l) == key)
+            .unwrap();
+        let watch = loc.refresh.as_ref().unwrap().watch_changes;
+        self.anchors.remove(&key);
+        self.deadlines.remove(&key);
+        let now = chrono::Utc::now().timestamp_millis();
+        if let Some(next) = schedule::next(loc, now) {
+            self.anchors.insert(key, now);
+            self.deadlines.insert(key, next);
+        }
+        if was_watching && !watch {
+            live.lock().unwrap().changes = None;
+            self.observations.get_mut(&key).unwrap().watching = false;
+            self.queue
+                .retain(|(id, work)| *id != key || *work != Work::Refresh);
+        } else if !was_watching && watch {
+            // The unwatched interval has no continuity guarantee.
+            self.enqueue(key, Work::Verify, false);
+        }
+    }
+
+    fn discard(&mut self, keys: &[Uuid]) -> Result<(), Problem> {
+        let mut result = Ok(());
+        for &key in keys {
+            self.stop(key);
+            self.observations.remove(&key);
+            if let Err(problem) = self.catalog.remove_data(key) {
+                result = Err(problem);
+            }
+        }
+        result
+    }
+
     fn tick(&mut self) -> bool {
-        let now = Instant::now();
+        let now = chrono::Utc::now().timestamp_millis();
+        for loc in &self.catalog.profile.registrations {
+            let key = id(loc);
+            if let Some(&anchor) = self.anchors.get(&key)
+                && let Some(next) = schedule::next(loc, anchor)
+            {
+                self.deadlines.insert(key, next);
+            }
+        }
+        let keys: Vec<_> = self.catalog.profile.registrations.iter().map(id).collect();
         let mut queued = false;
-        for (&key, &deadline) in &self.deadlines {
-            let mut work = (now >= deadline).then_some(Work::Verify);
+        for key in keys {
+            let mut work = self
+                .deadlines
+                .get(&key)
+                .filter(|&&t| now >= t)
+                .map(|_| Work::Verify);
             if let Some(live) = self.live.get(&key)
                 && let Ok(mut index) = live.try_lock()
             {
                 index.poll();
-                match index.freshness {
+                match index.engine.freshness() {
                     Freshness::Recheck => work = Some(Work::Rebuild),
                     Freshness::Pending if work.is_none() => work = Some(Work::Refresh),
                     _ => {}
                 }
             }
             if let Some(work) = work {
-                self.queue.push_back((key, work));
+                self.enqueue(key, work, false);
                 queued = true;
             }
         }
         queued
     }
 
-    fn process(&mut self, key: Uuid, work: Work, progress: Arc<Progress>) {
+    fn collect(
+        &mut self,
+        key: Uuid,
+        work: Work,
+        progress: Arc<Progress>,
+        run: impl FnOnce(&mut Manager, scan::Scan) -> Result<scan::Completed, Problem>,
+    ) {
         let Some(loc) = self
             .catalog
             .profile
-            .locations
+            .registrations
             .iter()
             .find(|l| id(l) == key)
             .cloned()
         else {
             return;
         };
-        if loc.disabled || self.catalog.profile.paused {
+        if !loc.enabled || self.catalog.profile.paused {
             return;
         }
-        let schedule = loc.schedule();
-        let mut previous = self.observations.get(&key).and_then(|o| o.success);
-        let result = self.sync(&loc, work, &mut previous, progress.clone());
+
+        let previous = self.observations.get(&key).and_then(|o| o.success);
+        // A verification replaces the tree. Never advertise a weak pointer
+        // to the retired tree while restoring or walking its replacement.
+        if work != Work::Refresh
+            && let Some(last) = self.observations.get_mut(&key)
+        {
+            last.stop();
+        }
+        self.reading = Some((key, progress.clone()));
+        let result = self
+            .prepare(key, &loc, work, progress.clone())
+            .and_then(|scan| run(self, scan));
+        self.reading = None;
+        let original_refresh = loc.refresh.unwrap();
+        let loc = self
+            .catalog
+            .profile
+            .registrations
+            .iter()
+            .find(|l| id(l) == key)
+            .expect("a registration cannot be removed while its reader is active")
+            .clone();
         let reschedule = work != Work::Refresh || result.is_err();
-        let mut next = match schedule {
-            Schedule::Automatic => Duration::from_secs(86400),
-            Schedule::Hourly => Duration::from_secs(3600),
-            Schedule::Manual => Duration::ZERO,
-        };
+        let now = chrono::Utc::now().timestamp_millis();
+        if reschedule {
+            self.deadlines.remove(&key);
+            self.anchors.remove(&key);
+        }
         let state = match result {
-            Ok(observation) => observation,
+            Ok(scan::Completed { index, observation }) => {
+                self.live.insert(key, index);
+                if reschedule && let Some(next) = schedule::next(&loc, now) {
+                    self.deadlines.insert(key, next);
+                    self.anchors.insert(key, now);
+                }
+                observation
+            }
             Err(error) => {
                 self.live.remove(&key);
-                let problem = if progress.cancelled.load(Ordering::Relaxed) {
+                let problem = if error == Problem::Folder(DirectoryError::Io)
+                    && progress.cancelled.load(Ordering::Relaxed)
+                {
                     Problem::Cancelled
                 } else {
                     error
                 };
-                if matches!(
-                    problem,
-                    Problem::Folder(DirectoryError::AccessDenied) | Problem::Changed
-                ) {
-                    if self.catalog.remove_data(key).is_err() {
-                        self.problem = Some(Problem::Storage);
-                    }
-                    previous = None;
-                }
-                next = Duration::from_secs(60);
-                Observation {
-                    success: previous,
-                    problem: Some(problem),
-                    ..Default::default()
-                }
+                self.failure(&loc, problem, previous)
             }
         };
         self.observations.insert(key, state);
-        if schedule != Schedule::Manual && reschedule {
-            self.deadlines.insert(key, Instant::now() + next);
+        if self.live.contains_key(&key) && loc.refresh != Some(original_refresh) {
+            self.replan(key, original_refresh.watch_changes);
         }
     }
 
-    fn sync(
+    fn failure(
         &mut self,
         loc: &Location,
-        work: Work,
-        success: &mut Option<i64>,
-        progress: Arc<Progress>,
-    ) -> Result<Observation, Problem> {
-        progress.check()?;
+        problem: Problem,
+        mut previous: Option<i64>,
+    ) -> Observation {
         let key = id(loc);
-        let folder = root(loc);
-        let identity = platform::index::root_token(&folder)?;
-        if identity != loc.root_identity {
-            return Err(Problem::Changed);
-        }
-        self.catalog.ensure_data()?;
-        let file = self.catalog.file(key);
-        let mut db = match Checkpoint::open(&file) {
-            Err(Error::Corrupt) => {
-                self.catalog.remove_data(key)?;
-                Checkpoint::open(&file)?
+        if matches!(
+            problem,
+            Problem::Folder(DirectoryError::AccessDenied) | Problem::Changed
+        ) || (!loc.retain_when_disconnected
+            && matches!(
+                problem,
+                Problem::Folder(DirectoryError::Disconnected | DirectoryError::NotFound)
+            ))
+        {
+            if self.catalog.remove_data(key).is_err() {
+                self.problem = Some(Problem::Storage);
             }
-            other => other?,
-        };
-        let live = self.live.remove(&key);
-        let index = if let Some(live) = live.filter(|_| work == Work::Refresh) {
-            let mut index = live.lock().unwrap();
-            index.progress = Some(progress.clone());
-            index.refresh()?;
-            drop(index);
-            live
-        } else {
-            let mut request = CollectIndex {
-                root: loc.root.clone(),
-                scope_id: Uuid::new_v4().as_bytes().to_vec(),
-                excluded: loc.excluded.clone(),
-                mode: Mode::Track.into(),
-            };
-            for dir in [&self.catalog.base, &self.catalog.data] {
-                if contains(&folder, dir) && !request.excluded.contains(&encode(dir)) {
-                    request.excluded.push(encode(dir));
-                }
-            }
-            let mut index = LocalIndex::open(request)?;
-            index.progress = Some(progress.clone());
-            index.reader.expect_root(&identity);
-            if work != Work::Rebuild {
-                match db.restore(&mut index, &identity) {
-                    Ok(last) => *success = last.or(*success),
-                    // No rows or IDs have been published on a failed restore.
-                    Err(Error::Corrupt) => {}
-                    Err(error) => return Err(error.into()),
-                }
-            }
-            index.scan()?;
-            Arc::new(Mutex::new(index))
-        };
-        let mut current = index.lock().unwrap();
-        progress.check()?;
-        if platform::index::root_token(&folder)? != identity {
-            return Err(Problem::Changed);
+            previous = None;
         }
-        let snapshot = current.snapshot();
-        let coverage = snapshot.coverage.unwrap();
-        if coverage.freshness() == Freshness::Recheck {
-            return Err(DirectoryError::Io.into());
+        if problem != Problem::Cancelled && schedule::automatic(loc) {
+            self.deadlines
+                .insert(key, chrono::Utc::now().timestamp_millis() + 60_000);
         }
-        let pending = coverage.freshness() != Freshness::Current;
-        let omissions: Vec<_> = coverage.omissions().collect();
-        let complete = !pending && omissions.iter().all(|&o| o == IndexOmission::Excluded);
-        let last = if complete {
-            Some(chrono::Utc::now().timestamp_millis())
-        } else {
-            *success
-        };
-        db.save(&mut current, &identity, last)?;
-        current.progress = None;
-        let count = current.store.entries.len();
-        drop(current);
-        let observation = Observation {
-            count: Some(count),
-            success: last,
-            pending,
-            omissions,
-            problem: None,
-            index: Arc::downgrade(&index),
-        };
-        if loc.schedule() == Schedule::Automatic {
-            self.live.insert(key, index);
+        Observation {
+            success: previous,
+            problem: Some(problem),
+            ..Default::default()
         }
-        Ok(observation)
     }
 }

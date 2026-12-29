@@ -135,7 +135,24 @@ impl Explorer {
                             )
                             .child(title)
                     }),
-                    _ => PopupMenuItem::new(title),
+                    _ => {
+                        let icon = match action {
+                            Action::Create { section, .. } | Action::Wrap { section, .. } => {
+                                RowIcon::location(section)
+                            }
+                            Action::Convert(_) => RowIcon::location(label == text::CONVERT_SECTION),
+                            Action::Ungroup(_) => RowIcon::location(label == text::REMOVE_SECTION),
+                            _ => builtin_icon(label),
+                        };
+                        PopupMenuItem::element(move |_, _| {
+                            layout::label()
+                                .flex()
+                                .items_center()
+                                .gap(scaled(ICON_GAP))
+                                .child(icon.render(true))
+                                .child(title)
+                        })
+                    }
                 };
                 item.accessibility_label(title).on_click(move |_, w, cx| {
                     let _ = owner.update(cx, |view, cx| {
@@ -200,14 +217,18 @@ impl Explorer {
         });
         platform::redraw_on_change(&popup, window, cx);
         let dismiss = cx.subscribe_in(&popup, window, |this, menu, _: &DismissEvent, w, cx| {
-            if this.menu_session.as_ref().is_some_and(|m| m.view == *menu) {
+            if this
+                .menu_session
+                .as_ref()
+                .is_some_and(|m| m.view.entity_id() == menu.entity_id())
+            {
                 this.close_menu(w, cx);
             }
         });
         let focus = popup.read(cx).focus_handle(cx);
         focus.focus(window, cx);
         self.menu_session = Some(MenuSession {
-            view: popup,
+            view: popup.into(),
             position,
             row_targets: None,
             focus,

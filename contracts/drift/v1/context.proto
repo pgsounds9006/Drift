@@ -96,7 +96,7 @@ message SettingsContext {
   bool show_modified = 18;
   bool show_size = 19;
   optional bool show_navigation_buttons = 20;
-  optional uint32 drag_extra_width = 21; // Absent means through the last visible column.
+  optional uint32 drag_extra_width = 21; // Preferences.drag_extra_width (name radius in logical px).
 }
 
 message ContextBinding {

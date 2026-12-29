@@ -1,6 +1,9 @@
 //! The publisher owns the bilingual source. Installed clients and archives
 //! continue to use the original per-language protobuf, including older feeds.
-use drift_core::v1::ReleaseNotes;
+use drift_core::{
+    update_version,
+    v1::{NotesHistory, ReleaseNotes, VersionNotes},
+};
 use serde::Deserialize;
 use std::{collections::BTreeMap, error::Error};
 
@@ -65,25 +68,44 @@ impl Groups {
     }
 }
 
-fn select(source: &str, version: &str, preview: bool) -> Result<Vec<ReleaseNotes>> {
-    let releases: BTreeMap<String, Groups> = toml::from_str(source)?;
-    if let Some(draft) = releases.get("unreleased") {
-        if preview {
-            return draft.localized("unreleased");
-        }
+fn select(source: &str, version: &str, preview: bool) -> Result<(Vec<ReleaseNotes>, NotesHistory)> {
+    let mut releases: BTreeMap<String, Groups> = toml::from_str(source)?;
+    let latest = update_version(version).ok_or("invalid release version")?;
+    let draft = releases.remove("unreleased");
+    if draft.is_some() && !preview {
         return Err(format!("unreleased changes remain in release-notes.toml; finalize the notes for {version} before publishing").into());
     }
-    releases
-        .get(version)
+    let notes = draft
+        .or_else(|| releases.remove(version))
         .ok_or_else(|| format!("missing release-notes.toml entry for {version}"))?
-        .localized(version)
+        .localized(version)?;
+    let mut earlier = BTreeMap::new();
+    for (version, groups) in releases {
+        let number =
+            update_version(&version).ok_or_else(|| format!("invalid release version {version}"))?;
+        if number < latest {
+            earlier.insert(
+                number,
+                VersionNotes {
+                    notes: groups.localized(&version)?,
+                    version,
+                },
+            );
+        }
+    }
+    Ok((
+        notes,
+        NotesHistory {
+            releases: earlier.into_values().rev().collect(),
+        },
+    ))
 }
 
 pub fn for_version(
     version: &str,
     preview: bool,
     source: Option<std::ffi::OsString>,
-) -> Result<Vec<ReleaseNotes>> {
+) -> Result<(Vec<ReleaseNotes>, NotesHistory)> {
     if let Some(path) = source
         && std::fs::read_to_string(path)?.replace("\r\n", "\n") != RESOURCE.replace("\r\n", "\n")
     {
@@ -127,7 +149,7 @@ mod tests {
     fn publication_requires_an_exact_version_and_complete_translations() {
         let entry = r#"fixes = [{ ko = "수정", en = "Fix" }]"#;
         let published = format!("[\"1.2.3\"]\n{entry}");
-        let notes = select(&published, "1.2.3", false).unwrap();
+        let (notes, _) = select(&published, "1.2.3", false).unwrap();
         assert_eq!(notes[0].fixes, ["Fix"]);
         assert_eq!(notes[1].fixes, ["수정"]);
         assert!(select(&published, "1.2.4", false).is_err());
@@ -142,7 +164,56 @@ mod tests {
         }
         let pending = format!("{published}\n[unreleased]\n{entry}");
         assert!(select(&pending, "1.2.3", false).is_err());
-        assert_eq!(select(&pending, "1.2.3", true).unwrap(), notes);
+        assert_eq!(select(&pending, "1.2.3", true).unwrap().0, notes);
+    }
+
+    #[test]
+    fn skipped_versions_are_ordered_numerically_and_bound_to_the_offer() {
+        use drift_update::{Feed, NOTES, encode_history};
+        let source = ["1.9.0", "1.12.0", "1.8.0", "1.10.0", "1.11.0"]
+            .map(|v| {
+                format!(
+                    r#"["{v}"]
+fixes = [{{ ko = "수정 {v}", en = "Fix {v}" }}]"#
+                )
+            })
+            .join("\n");
+        let (notes, history) = select(&source, "1.11.0", false).unwrap();
+        let (bytes, previous_notes) = encode_history(&history).unwrap();
+        let offer = UpdateManifest {
+            version: "1.11.0".into(),
+            notes,
+            previous_notes,
+            ..Default::default()
+        };
+        let folder = tempfile::tempdir().unwrap();
+        let feed = Feed {
+            root: folder.path().to_owned(),
+            public_key: vec![],
+        };
+        let file = feed.root.join(NOTES);
+        std::fs::write(&file, &bytes).unwrap();
+        let changes = feed.changes_since("1.8.0", offer.clone());
+        assert_eq!(changes.latest.notes[1].fixes, ["수정 1.11.0"]);
+        assert_eq!(
+            changes
+                .earlier
+                .iter()
+                .map(|r| r.version.as_str())
+                .collect::<Vec<_>>(),
+            ["1.10.0", "1.9.0"]
+        );
+        assert_eq!(changes.earlier[1].notes[0].fixes, ["Fix 1.9.0"]);
+        assert!(
+            feed.changes_since("1.10.0", offer.clone())
+                .earlier
+                .is_empty()
+        );
+        std::fs::write(&file, &bytes[1..]).unwrap();
+        assert!(feed.history(&offer).is_err());
+        let fallback = feed.changes_since("1.8.0", offer);
+        assert!(fallback.earlier.is_empty());
+        assert_eq!(fallback.latest.notes[1].fixes, ["수정 1.11.0"]);
     }
 
     #[test]
@@ -165,6 +236,14 @@ mod tests {
                     sha256: vec![0; 32],
                 }),
                 notes: groups.localized(&key).unwrap(),
+                // Archived versions keep their original envelope. Reserve room
+                // for the extra field on the build being prepared and the draft.
+                previous_notes: (key == version || key == "unreleased").then(|| {
+                    drift_core::v1::PreviousNotes {
+                        newest_version: "65535.65535.65534".into(),
+                        sha256: vec![0; 32],
+                    }
+                }),
             };
             let index = SignedUpdate {
                 manifest: manifest.encode_to_vec(),

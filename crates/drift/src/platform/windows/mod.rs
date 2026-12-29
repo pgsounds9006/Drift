@@ -40,8 +40,6 @@ mod clipboard;
 mod cloud;
 mod context_menu;
 mod drives;
-#[cfg(feature = "everything")]
-pub mod everything;
 mod icon_resource;
 mod identity;
 mod incoming;

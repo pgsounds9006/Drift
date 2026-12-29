@@ -111,14 +111,7 @@ impl Host {
             child_probe: child_probes(),
             address_file: std::rc::Rc::new(address_file),
             server_hints: navigation::server_hints,
-            #[cfg(feature = "everything")]
-            search: Some(crate::search::Provider::new(
-                platform::everything::ID,
-                platform::everything::start,
-                Some(platform::everything::availability),
-            )),
-            #[cfg(not(feature = "everything"))]
-            search: None,
+            search: crate::index::manager::Service::provider(cx),
             copy: Box::new(platform::copy_text),
             can_paste: platform::can_paste,
             transfer: Box::new(platform::transfers(window, cx)),

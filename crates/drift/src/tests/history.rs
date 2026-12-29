@@ -82,7 +82,7 @@ fn recent_folders_use_visit_order_and_return_to_the_last_active_matching_tab(
 }
 
 #[gpui_kit::test]
-fn recent_filter_and_removal_are_local_even_when_everything_is_unavailable(
+fn recent_filter_and_removal_are_local_even_when_global_search_is_unavailable(
     cx: &mut TestAppContext,
 ) {
     let app = open(cx, &[LOCAL, r"D:\개발\보고서", r"C:\other"]);

@@ -433,6 +433,11 @@ impl Explorer {
         let hint = occurrence.and_then(|id| self.location_hint(id, state.modifiers));
         let root = entry.is_root() || occurrence.is_some();
         let expandable = entry.is_folder();
+        let probe = if root || self.tree.placeholders.contains(&item.id) {
+            Probe::Folder
+        } else {
+            Probe::Ordinary
+        };
         // A location hint owns the visual slot, including on hovered or expanded
         // roots. Keep the same toggle and label hit targets in both states.
         let marker = if let Some(binding) = hint {
@@ -445,12 +450,7 @@ impl Explorer {
                 && !cx.has_active_drag()
                 && self.drag.shortcut().is_none();
             let hidden = (!root).then(|| self.tree.hidden.contains(&item.id));
-            let probe = if root || self.tree.placeholders.contains(&item.id) {
-                Probe::Folder
-            } else {
-                Probe::Ordinary
-            };
-            let (artwork, _) = self.item_icon(path, true, hidden, probe, p);
+            let (artwork, _) = self.item_icon(path, true, hidden, probe.clone(), p);
             tree_marker(
                 artwork,
                 expandable.then_some(expanded),
@@ -520,6 +520,7 @@ impl Explorer {
                         root,
                         id: item.id.clone(),
                     },
+                    probe,
                     cx,
                 ),
             )
