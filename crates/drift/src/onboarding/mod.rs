@@ -108,6 +108,10 @@ pub struct Workspace {
 }
 
 impl Workspace {
+    pub(crate) fn context_entity(&self, cx: &App) -> Option<Entity<Explorer>> {
+        self.context_source(cx).map(|_| self.live.clone())
+    }
+
     pub(crate) fn context_source<'a>(&self, cx: &'a App) -> Option<&'a Explorer> {
         if self.copy.is_some()
             || self.picker.is_some()

@@ -48,7 +48,7 @@ use crate::{
 #[derive(Clone)]
 pub enum Target {
     Entry(Arc<crate::listing::Row>),
-    Search(usize),
+    Result(usize),
     Place {
         root: bool,
         id: gpui_kit::SharedString,
@@ -526,7 +526,7 @@ impl Explorer {
         let origin = self.tabs.origin();
         cx.listener(move |this, event: &MouseDownEvent, window, cx| {
             cx.stop_propagation();
-            let targets_row = matches!(target, Target::Entry(_) | Target::Search(_));
+            let targets_row = matches!(target, Target::Entry(_) | Target::Result(_));
             if this.tabs.active_id() != origin.tab()
                 || this.active().scan_id != scan
                 || (targets_row && this.tabs.origin() != origin)
@@ -565,14 +565,12 @@ impl Explorer {
                         MenuKind::File
                     }
                 }
-                Target::Search(index) => {
-                    let Some(search) = view.search() else {
+                Target::Result(index) => {
+                    let Some(hit) = view.result_hit(index as u64).filter(|hit| hit.path == path)
+                    else {
                         return;
                     };
-                    let Some(hit) = search.hit(index).filter(|hit| hit.item.path == path) else {
-                        return;
-                    };
-                    let single = if hit.item.directory {
+                    let single = if hit.directory {
                         MenuKind::Folder
                     } else {
                         MenuKind::File
@@ -642,7 +640,7 @@ impl Explorer {
                 }
                 first.push((text::WRAP_GROUP, Command::Wrap { id, section: false }));
             }
-            if matches!(target, Target::Search(_)) && kind != MenuKind::Selection {
+            if matches!(target, Target::Result(_)) && kind != MenuKind::Selection {
                 first.retain(|(_, cmd)| !matches!(cmd, Command::OpenTab));
                 if platform::parent(&path).is_some() {
                     first.insert(1, (text::MENU_REVEAL, Command::Reveal));

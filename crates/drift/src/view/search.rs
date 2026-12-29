@@ -146,6 +146,7 @@ impl Explorer {
             _ if self.host.search.is_none() => self.locale.text(text::SEARCH_DISABLED),
             Some(SearchError::Unavailable) => self.locale.text(text::SEARCH_UNAVAILABLE),
             Some(SearchError::Disconnected) => self.locale.text(text::SEARCH_DISCONNECTED),
+            Some(SearchError::Cancelled) => self.locale.text(text::SEARCH_CANCELLED),
             Some(SearchError::TimedOut) => self.locale.text(text::SEARCH_TIMEOUT),
             Some(_) => self.locale.text(text::SEARCH_INVALID),
             None if session.query.is_empty() => self.locale.text(text::SEARCH_PROMPT),

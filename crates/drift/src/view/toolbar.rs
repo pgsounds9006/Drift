@@ -130,6 +130,18 @@ impl Explorer {
             .is_focused(window);
         let bar = Self::title_field("path-bar", editing, p, cx);
 
+        if !editing
+            && self.page.is_none()
+            && let Some(c) = self
+                .tabs
+                .active_tab()
+                .and_then(|t| t.collection())
+                .and_then(|s| s.collection.as_ref())
+        {
+            return bar
+                .child(div().flex_1().min_w_0().truncate().child(c.title.clone()))
+                .into_any_element();
+        }
         let analysis = listing.analysis().filter(|_| self.page.is_none());
         let address = div()
             .id("address")

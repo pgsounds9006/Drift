@@ -1,5 +1,7 @@
 //! The running explorer owns discovery, URI resolution and the public MCP payloads.
+mod items;
 mod json;
+pub(crate) mod tools;
 
 use super::Capture;
 use drift_core::v1::{
@@ -98,6 +100,7 @@ pub(crate) enum Pending {
         snapshot: Box<Result<Capture, NoContextReason>>,
         bridge_version: String,
     },
+    Items(String, Box<items::Page>),
     Other(Operation),
 }
 
@@ -106,14 +109,22 @@ pub(crate) enum Pending {
 pub(crate) fn prepare(
     operation: Operation,
     bridge_version: String,
-    capture: impl FnOnce(Query) -> Result<Capture, NoContextReason>,
+    view: Option<&crate::explorer::Explorer>,
 ) -> Pending {
+    if let Operation::ReadResource(uri) = &operation
+        && let Some(page) = view.and_then(|v| items::capture(v, uri))
+    {
+        return Pending::Items(uri.clone(), Box::new(page));
+    }
     if let Operation::ReadResource(uri) = &operation
         && let Some(query) = query(uri)
     {
         return Pending::Read {
             uri: uri.clone(),
-            snapshot: Box::new(capture(query.clone())),
+            snapshot: Box::new(
+                view.ok_or(NoContextReason::UnsupportedView)
+                    .and_then(|v| v.capture(&v.window_id, Some(query.clone()))),
+            ),
             query,
             bridge_version,
         };
@@ -144,6 +155,7 @@ impl Pending {
                 snapshot,
                 bridge_version,
             } => read(&uri, &query, *snapshot, &bridge_version),
+            Self::Items(uri, page) => resource(&uri, page.finish()),
             Self::Other(operation) => dispatch(operation),
         }
     }
@@ -159,15 +171,19 @@ fn read(
         .for_query(query)
         .and_then(|result| json::project(uri, result, bridge_version));
     match result {
-        Ok(value) => Outcome::Resource(encode(json!({
-            "contents": [{"uri":uri, "mimeType":JSON, "text":value.to_string()}]
-        }))),
+        Ok(value) => resource(uri, value),
         Err(ContextError::WindowNotFound | ContextError::TabNotFound) => unknown(),
         Err(reason) => Outcome::Error(encode(json!({
             "code": -32603, "message": "Unable to read Drift resource",
             "data": {"reason":reason.as_str_name()}
         }))),
     }
+}
+
+fn resource(uri: &str, value: Value) -> Outcome {
+    Outcome::Resource(encode(json!({
+        "contents": [{"uri":uri, "mimeType":JSON, "text":value.to_string()}]
+    })))
 }
 
 fn dispatch(operation: Operation) -> Outcome {
@@ -181,7 +197,7 @@ fn dispatch(operation: Operation) -> Outcome {
         {
             invalid("Unknown Drift cursor")
         }
-        Operation::ListTools(_) => Outcome::Tools(encode(json!({"tools":[]}))),
+        Operation::ListTools(_) => Outcome::Tools(encode(json!({"tools":tools::definitions()}))),
         Operation::ListResources(_) => {
             let resources = RESOURCES.iter().map(|(uri, name, description)| {
                 json!({"uri":uri, "name":name, "description":description, "mimeType":JSON})
@@ -192,6 +208,9 @@ fn dispatch(operation: Operation) -> Outcome {
             "resourceTemplates":[{
                 "uriTemplate":TAB_TEMPLATE, "name":"Tab details", "mimeType":JSON,
                 "description":"Use the exact URI from current or tabs. Returns the committed target and selection without activating the tab. Only resolved selections identify items."
+            },{
+                "uriTemplate":"drift://tabs/{id}/items","name":"Tab items","mimeType":JSON,
+                "description":"Read folder, search or collection items, or usage analysis target summaries. Follow the exact itemsUri and nextUri for generation-bound pages. Does not activate a tab."
             }]
         }))),
     }

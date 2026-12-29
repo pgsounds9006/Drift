@@ -19,6 +19,7 @@ pub(crate) struct Report {
 
 #[derive(Default)]
 pub(crate) struct Analysis {
+    observer: Option<Observer>,
     request_id: u64,
     reports: Vec<Report>,
     tree: Option<Breakdown>,
@@ -43,8 +44,21 @@ enum State {
     Interrupted(Interruption),
 }
 
-#[derive(Default)]
+struct Observer {
+    completion: async_channel::Sender<Result<usize, Interruption>>,
+    progress: async_channel::Sender<Progress>,
+}
+
+pub(crate) struct Observation {
+    pub completion: async_channel::Receiver<Result<usize, Interruption>>,
+    pub progress: async_channel::Receiver<Progress>,
+}
+
+#[derive(Default, Clone, Copy)]
 pub(crate) struct Progress {
+    // Unlike visited, this includes completed targets. A cached target
+    // contributes one report even if it required no directory traversal.
+    pub work: u64,
     pub visited: u64,
     pub completed: usize,
     pub bytes: Option<u64>,
@@ -62,6 +76,19 @@ pub(crate) enum ScanUpdate {
 }
 
 impl Analysis {
+    pub(crate) fn observe(&mut self) -> Observation {
+        let (done, completion) = async_channel::bounded(1);
+        let (latest, progress) = async_channel::bounded(1);
+        self.observer = Some(Observer {
+            completion: done,
+            progress: latest,
+        });
+        Observation {
+            completion,
+            progress,
+        }
+    }
+
     pub fn request_id(&self) -> u64 {
         self.request_id
     }
@@ -283,6 +310,7 @@ impl Analysis {
     }
 
     pub fn begin(&mut self, request: &AnalyzeFolders, reports: Vec<Report>, task: Task<()>) {
+        self.observer = None;
         self.request_id = request.request_id;
         self.tree.get_or_insert_with(|| Breakdown::start(request));
         self.reports = reports;
@@ -299,8 +327,11 @@ impl Analysis {
         // A rescan leaves the previous complete observation interactive.
         let live = self.tree.as_mut().filter(|tree| tree.live());
         let target = progress.completed;
-        match update {
+        let changes = match update {
             ScanUpdate::Visited(visited, sizes, preview) => {
+                progress.work = progress
+                    .work
+                    .saturating_add(visited.saturating_sub(progress.visited));
                 progress.visited = progress.visited.max(visited);
                 let changed = preview.is_some_and(|batch| {
                     progress.bytes = batch.observed.map(|total| total.logical_bytes);
@@ -316,15 +347,26 @@ impl Analysis {
                     false
                 };
                 self.reports[target].result = Some(result);
+                progress.work = progress.work.saturating_add(1);
                 progress.visited = 0;
                 progress.completed += 1;
                 progress.bytes = None;
                 (None, changed)
             }
+        };
+        if let Some(observer) = &self.observer {
+            // A slow observer only needs the newest measurement. It must never
+            // block rendering or displace the separate terminal result.
+            let _ = observer.progress.force_send(*progress);
         }
+        changes
     }
 
     pub fn finish(&mut self, result: Result<Breakdown, Interruption>) {
+        let completion = result
+            .as_ref()
+            .map(|_| self.reports.len())
+            .map_err(|error| *error);
         let live = self.tree().is_some_and(Breakdown::live);
         if live && result.is_err() {
             self.tree = None;
@@ -364,6 +406,9 @@ impl Analysis {
                     .map(|sum| sum.logical_bytes),
             )
         });
+        if let Some(observer) = self.observer.take() {
+            let _ = observer.completion.try_send(completion);
+        }
     }
 
     // The request owns its uncommitted roots. A failed target still allows

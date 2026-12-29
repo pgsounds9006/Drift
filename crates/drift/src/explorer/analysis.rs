@@ -61,12 +61,11 @@ impl Explorer {
         let Some(session) = self.tabs.active_tab().and_then(|t| t.analysis()) else {
             return;
         };
-        self.end_analysis(
-            self.tabs.active_id(),
-            session.request_id,
-            Err(Interruption::Stopped),
-            cx,
-        );
+        self.cancel_analysis(self.tabs.active_id(), session.request_id, cx);
+    }
+
+    pub(crate) fn cancel_analysis(&mut self, tab_id: u64, request_id: u64, cx: &mut Context<Self>) {
+        self.end_analysis(tab_id, request_id, Err(Interruption::Stopped), cx);
     }
 
     fn end_analysis(
@@ -271,7 +270,7 @@ impl Explorer {
 
     pub(super) fn activate_analysis(&mut self, opened: bool, cx: &mut Context<Self>) {
         if opened {
-            self.scan_analysis(false, cx);
+            self.scan_analysis(self.tabs.active_id(), false, cx);
         } else if let Some((tab, listing)) = self.tabs.pair_mut(self.tabs.active_id())
             && let (Some(session), Some(analysis)) = (tab.analysis(), listing.analysis_mut())
         {
@@ -280,11 +279,27 @@ impl Explorer {
     }
 
     pub(crate) fn rescan(&mut self, cx: &mut Context<Self>) {
-        self.scan_analysis(true, cx);
+        self.scan_analysis(self.tabs.active_id(), true, cx);
     }
 
-    fn scan_analysis(&mut self, force_rescan: bool, cx: &mut Context<Self>) {
-        let Some(session) = self.tabs.active_tab().and_then(|t| t.analysis()) else {
+    pub(crate) fn replace_analysis(
+        &mut self,
+        change: drift_core::v1::ReplaceAnalysis,
+        cx: &mut Context<Self>,
+    ) -> Option<()> {
+        let id = change.tab_id;
+        self.tabs.replace_analysis(change)?;
+        if self.tabs.active_id() == id {
+            self.retire_listing_inputs();
+        }
+        self.scan_analysis(id, false, cx);
+        self.remember_tabs(cx);
+        cx.notify();
+        Some(())
+    }
+
+    fn scan_analysis(&mut self, tab: u64, force_rescan: bool, cx: &mut Context<Self>) {
+        let Some(session) = self.tabs.state().tab(tab).and_then(|t| t.analysis()) else {
             return;
         };
         if session.request_id != 0 {
@@ -294,7 +309,6 @@ impl Explorer {
             return self.notify(Notice::Error(text::FOLDER_READ_ERROR), cx);
         };
         let folders = session.folders.clone();
-        let tab = self.tabs.active_id();
         let Some(request_id) = self.tabs.start_analysis(tab) else {
             return;
         };
@@ -330,7 +344,10 @@ impl Explorer {
                 this.end_analysis(tab, request_id, result, cx)
             });
         });
-        self.analysis_mut().unwrap().begin(&request, reports, task);
+        self.tabs
+            .pending_analysis(tab, request_id)
+            .expect("started analysis")
+            .begin(&request, reports, task);
     }
 
     fn apply_measurements(&mut self, sizes: listing::FolderSizes, cx: &mut Context<Self>) {

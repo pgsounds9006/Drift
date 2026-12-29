@@ -1,8 +1,8 @@
 //! Bind the decoded reply to the read before a caller can project it.
 use crate::v1::{
-    ContextError, ContextResult, CurrentContextReply, ItemKind, NoContextReason, OpenTabsContext,
-    PathValue, ResolvedSelection, SelectionUnavailableReason, TabRef, WorkContext,
-    context_result::Outcome, context_selection::State, context_target::Kind, read_resource::Query,
+    ContextError, ContextResult, ItemKind, NoContextReason, OpenTabsContext, PathValue,
+    ResolvedSelection, SelectionUnavailableReason, TabRef, WorkContext, context_result::Outcome,
+    context_selection::State, context_target::Kind, read_resource::Query,
 };
 use prost::Message;
 use std::collections::HashSet;
@@ -20,16 +20,6 @@ impl Query {
             Self::Tab(read) => read.tab.as_ref().is_some_and(TabRef::valid),
             _ => true,
         }
-    }
-}
-
-impl CurrentContextReply {
-    pub fn for_request(self, id: u64, query: &Query) -> Result<Outcome, ContextError> {
-        let invalid = ContextError::Unavailable;
-        if id == 0 || self.request_id != id {
-            return Err(invalid);
-        }
-        self.result.ok_or(invalid)?.for_query(query)
     }
 }
 
@@ -87,6 +77,8 @@ impl WorkContext {
             Some(Kind::Folder(folder)) => folder.path.as_ref().is_some_and(PathValue::valid),
             Some(Kind::Search(search)) => !search.provider.is_empty(),
             Some(Kind::Recent(_)) => true,
+            Some(Kind::UsageAnalysis(a)) => a.count > 0,
+            Some(Kind::Collection(c)) => !c.title.is_empty() && c.count > 0,
             None => false,
         };
         target

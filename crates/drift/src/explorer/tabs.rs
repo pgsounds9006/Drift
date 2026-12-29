@@ -169,6 +169,13 @@ impl Tabs {
         Some(())
     }
 
+    pub(crate) fn replace_collection(
+        &mut self,
+        change: drift_core::v1::ReplaceCollection,
+    ) -> Option<()> {
+        self.update(Action::ReplaceCollection(change))
+    }
+
     pub(super) fn accept_directory(&mut self, event: DirectoryEvent) -> bool {
         self.update(Action::Directory(event)).is_some()
     }
@@ -201,6 +208,17 @@ impl Tabs {
 
     pub(crate) fn search_status(&mut self, status: SearchStatus) {
         self.update(Action::SearchStatus(status));
+    }
+
+    pub(super) fn replace_analysis(
+        &mut self,
+        change: drift_core::v1::ReplaceAnalysis,
+    ) -> Option<()> {
+        let id = change.tab_id;
+        self.update(Action::ReplaceAnalysis(change))?;
+        // Drop the scan, pending file reads, tree and selection as one unit.
+        *self.listing_mut(id)?.analysis_mut()? = Analysis::default();
+        Some(())
     }
 
     pub(super) fn start_analysis(&mut self, id: u64) -> Option<u64> {
@@ -339,6 +357,9 @@ impl Tabs {
                 copy.displayed = list.displayed;
                 copy.selection = list.selection.clone();
                 copy.sort = list.sort;
+                if list.is_collection() {
+                    copy.details = list.details.clone();
+                }
                 if let crate::listing::ListingSource::Trash(copy_trash) = &mut copy.source
                     && let Some(trash) = list.trash()
                 {
@@ -362,8 +383,14 @@ impl Tabs {
 
     fn saved(&self, closing: bool) -> SavedTabs {
         let mut saved = self.state.saved_tabs();
+        let durable: Vec<_> = self
+            .state
+            .tabs
+            .iter()
+            .filter(|t| t.collection().is_none())
+            .collect();
         for entry in &mut saved.tabs {
-            let tab = &self.state.tabs[entry.position as usize];
+            let tab = durable[entry.position as usize];
             if let Some(Content::Navigation(nav)) = &mut entry.content
                 && !tab.is_trash()
             {

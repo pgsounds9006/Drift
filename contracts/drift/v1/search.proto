@@ -65,6 +65,7 @@ enum SearchError {
   SEARCH_ERROR_DISCONNECTED = 4;
   SEARCH_ERROR_EXPIRED = 5; // Discard all pages before starting a new query.
   SEARCH_ERROR_UNSUPPORTED_QUERY = 6; // Never silently change the query's meaning.
+  SEARCH_ERROR_CANCELLED = 7; // The caller withdrew the in-flight query.
 }
 
 // The built-in index pins one revision per non-overlapping scope, in request

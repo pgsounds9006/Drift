@@ -1,7 +1,7 @@
 //! One ephemeral pipe per operation. No window, peer or result is pinned across calls.
 use crate::{ACTIVATED, CATALOG, Endpoint, MAX_REPLY, MAX_REQUEST, mcp_message, peer::Peer};
 use drift_context::v1::{
-    ContextError, McpReply, McpRequest, mcp_reply::Outcome, mcp_request::Operation,
+    ContextError, McpProgress, McpReply, McpRequest, mcp_reply::Outcome, mcp_request::Operation,
 };
 use prost::Message;
 use std::{os::windows::io::AsRawHandle, process, time::Duration};
@@ -19,6 +19,9 @@ use windows::{
     core::{BOOL, GUID},
 };
 
+const REQUEST_LIMIT: Duration = Duration::from_secs(2);
+const TOOL_LIMIT: Duration = Duration::from_secs(30 * 60);
+
 /// An untrusted hint for list invalidation. Never use it to authorize a request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Catalog {
@@ -33,27 +36,53 @@ struct ActiveWindow {
     activated: usize,
 }
 
-unsafe extern "system" fn visit(hwnd: HWND, data: LPARAM) -> BOOL {
-    // SAFETY: EnumWindows borrows the slot synchronously. Window properties
-    // are integers, never dereferenced as pointers.
-    unsafe {
-        let latest = &mut *(data.0 as *mut Option<ActiveWindow>);
-        let activated = GetPropW(hwnd, ACTIVATED).0 as usize;
-        if activated != 0
-            && latest.is_none_or(|w| w.activated < activated)
-            && IsWindowVisible(hwnd).as_bool()
-        {
+#[derive(Clone, Copy)]
+enum Scope {
+    Active,
+    Origin,
+}
+
+impl ActiveWindow {
+    fn visible(hwnd: HWND) -> Option<Self> {
+        // SAFETY: all window properties are integers. No foreign pointers are read.
+        unsafe {
+            let activated = GetPropW(hwnd, ACTIVATED).0 as usize;
+            if activated == 0 || !IsWindowVisible(hwnd).as_bool() {
+                return None;
+            }
             let mut pid = 0;
             GetWindowThreadProcessId(hwnd, Some(&mut pid));
-            *latest = Some(ActiveWindow {
+            Some(Self {
                 catalog: Catalog {
                     hwnd: hwnd.0 as usize,
                     pid,
                     generation: GetPropW(hwnd, CATALOG).0 as usize,
                 },
                 activated,
-            });
+            })
         }
+    }
+
+    fn matches(self, scope: Scope) -> Result<bool, ContextError> {
+        match scope {
+            Scope::Active => Ok(current_window()? == Some(self)),
+            // Once dispatched a tool only returns the result of its own work.
+            // Clicking back into Drift must not cancel it. Check the original
+            // window lifetime even when some other window is now active.
+            Scope::Origin => Ok(Self::visible(HWND(self.catalog.hwnd as _)).is_some_and(
+                |window| window.catalog == self.catalog && window.catalog.generation != 0,
+            )),
+        }
+    }
+}
+
+unsafe extern "system" fn visit(hwnd: HWND, data: LPARAM) -> BOOL {
+    // SAFETY: EnumWindows borrows the slot synchronously.
+    let latest = unsafe { &mut *(data.0 as *mut Option<ActiveWindow>) };
+    if let Some(window) = ActiveWindow::visible(hwnd)
+        && latest.is_none_or(|w| w.activated < window.activated)
+    {
+        *latest = Some(window);
     }
     true.into()
 }
@@ -126,13 +155,13 @@ impl Endpoint {
         })
     }
 
-    async fn receive(
+    async fn dispatch(
         &self,
-        mut pipe: NamedPipeServer,
+        pipe: &mut NamedPipeServer,
         pid: u32,
         request: &McpRequest,
-        check: impl Fn() -> Result<(), ContextError>,
-    ) -> Result<Outcome, ContextError> {
+        check: &impl Fn(Scope) -> Result<(), ContextError>,
+    ) -> Result<(), ContextError> {
         let invalid = ContextError::Unavailable;
         pipe.connect().await.map_err(|_| invalid)?;
         let mut owner = 0;
@@ -144,12 +173,16 @@ impl Endpoint {
         }
         // Verification and pipe setup can take time. Do not dispatch a call
         // after losing the target, and never retry it against another window.
-        check()?;
+        check(Scope::Active)?;
         let bytes = request.encode_to_vec();
         pipe.write_u32_le(bytes.len() as u32)
             .await
             .map_err(|_| invalid)?;
-        pipe.write_all(&bytes).await.map_err(|_| invalid)?;
+        pipe.write_all(&bytes).await.map_err(|_| invalid)
+    }
+
+    async fn read_frame(&self, pipe: &mut NamedPipeServer) -> Result<Outcome, ContextError> {
+        let invalid = ContextError::Unavailable;
         let size = pipe.read_u32_le().await.map_err(|_| invalid)? as usize;
         if !(1..=MAX_REPLY).contains(&size) {
             return Err(invalid);
@@ -157,17 +190,49 @@ impl Endpoint {
         let mut bytes = vec![0; size];
         pipe.read_exact(&mut bytes).await.map_err(|_| invalid)?;
         let reply = McpReply::decode(bytes.as_slice()).map_err(|_| invalid)?;
-        check()?;
         if reply.request_id != self.nonce as u64 {
             return Err(invalid);
         }
         reply.outcome.ok_or(invalid)
     }
+
+    async fn receive<F: Future<Output = ()>>(
+        &self,
+        mut pipe: NamedPipeServer,
+        pid: u32,
+        request: &McpRequest,
+        check: impl Fn(Scope) -> Result<(), ContextError>,
+        mut progress: impl FnMut(McpProgress) -> F,
+    ) -> Result<Outcome, ContextError> {
+        timeout(
+            REQUEST_LIMIT,
+            self.dispatch(&mut pipe, pid, request, &check),
+        )
+        .await
+        .map_err(|_| ContextError::TimedOut)??;
+        let tool = matches!(request.operation, Some(Operation::CallTool(_)));
+        let mut previous = None;
+        loop {
+            let outcome = self.read_frame(&mut pipe).await?;
+            check(if tool { Scope::Origin } else { Scope::Active })?;
+            let Outcome::Progress(update) = outcome else {
+                return Ok(outcome);
+            };
+            // MCP numbers must remain strictly increasing as JSON doubles.
+            if !tool || update.progress >= 1 << 53 || previous.is_some_and(|n| n >= update.progress)
+            {
+                return Err(ContextError::Unavailable);
+            }
+            previous = Some(update.progress);
+            progress(update).await;
+        }
+    }
 }
 
-async fn send(
+async fn send<F: Future<Output = ()>>(
     operation: Operation,
     version: &str,
+    progress: impl FnMut(McpProgress) -> F,
 ) -> Result<Option<(Catalog, Outcome)>, ContextError> {
     let Some(window) = current_window()? else {
         return Ok(None);
@@ -183,32 +248,46 @@ async fn send(
         return Err(ContextError::RequestTooLarge);
     }
     let pid = window.catalog.pid;
-    let peer = tokio::task::spawn_blocking(move || Peer::explorer(pid))
-        .await
-        .map_err(|_| ContextError::Unavailable)?
-        .ok_or(ContextError::AccessDenied)?;
-    let check = || {
-        if !peer.alive() || current_window()? != Some(window) {
+    let peer = timeout(
+        REQUEST_LIMIT,
+        tokio::task::spawn_blocking(move || Peer::explorer(pid)),
+    )
+    .await
+    .map_err(|_| ContextError::TimedOut)?
+    .map_err(|_| ContextError::Unavailable)?
+    .ok_or(ContextError::AccessDenied)?;
+    let check = |scope| {
+        if !peer.alive() || !window.matches(scope)? {
             return Err(ContextError::WindowNotFound);
         }
         Ok(())
     };
-    check()?;
+    check(Scope::Active)?;
     if window.catalog.generation == 0 {
         return Err(ContextError::UpgradeRequired);
     }
     let pipe = endpoint.create_pipe()?;
     endpoint.post()?;
-    let outcome = endpoint.receive(pipe, pid, &request, check).await?;
+    let outcome = endpoint
+        .receive(pipe, pid, &request, check, progress)
+        .await?;
     Ok(Some((window.catalog, outcome)))
 }
 
 /// None means there is no visible Drift window, including tray-only mode.
-pub async fn exchange(
+/// Progress cannot extend the absolute deadline. Dropping the future closes
+/// this request's pipe, even when the peer never subscribed to progress.
+pub async fn exchange<F: Future<Output = ()>>(
     operation: Operation,
     version: &str,
+    progress: impl FnMut(McpProgress) -> F,
 ) -> Result<Option<(Catalog, Outcome)>, ContextError> {
-    timeout(Duration::from_secs(2), send(operation, version))
+    let limit = if matches!(operation, Operation::CallTool(_)) {
+        TOOL_LIMIT
+    } else {
+        REQUEST_LIMIT
+    };
+    timeout(limit, send(operation, version, progress))
         .await
         .unwrap_or(Err(ContextError::TimedOut))
 }

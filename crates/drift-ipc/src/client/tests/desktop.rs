@@ -118,15 +118,24 @@ async fn newest_visible_window_across_processes_and_reopen() {
             .unwrap();
         let second = wait_for(other.id(), true);
         assert_ne!(first.catalog, second.catalog);
+        assert!(!first.matches(Scope::Active).unwrap());
+        assert!(first.matches(Scope::Origin).unwrap());
         activate(a);
         let again = wait_for(process::id(), true);
         assert_eq!(first.catalog, again.catalog);
-        assert_ne!(first, again); // A → B → A still invalidates an outstanding call.
+        assert_ne!(first, again);
+        assert!(!first.matches(Scope::Active).unwrap());
+        assert!(first.matches(Scope::Origin).unwrap());
         other.stdin.as_mut().unwrap().write_all(b"o").unwrap();
         wait_for(other.id(), false);
         assert_eq!(catalog(), None);
         assert_eq!(
-            exchange(Operation::ListTools(Default::default()), "test").await,
+            exchange(
+                Operation::ListTools(Default::default()),
+                "test",
+                |_| async {}
+            )
+            .await,
             Err(ContextError::AccessDenied)
         );
         assert!(other.wait().unwrap().success());
@@ -136,12 +145,19 @@ async fn newest_visible_window_across_processes_and_reopen() {
             let _ = ShowWindow(a, SW_HIDE);
         }
         assert_eq!(catalog(), None);
+        assert!(!first.matches(Scope::Origin).unwrap());
         assert_eq!(
-            exchange(Operation::ListTools(Default::default()), "test").await,
+            exchange(
+                Operation::ListTools(Default::default()),
+                "test",
+                |_| async {}
+            )
+            .await,
             Ok(None)
         );
         let next = window();
         assert_ne!(catalog().unwrap().generation, first.catalog.generation);
+        assert!(!first.matches(Scope::Origin).unwrap());
         unsafe {
             DestroyWindow(next).unwrap();
         }

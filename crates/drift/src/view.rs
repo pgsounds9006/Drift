@@ -609,6 +609,10 @@ impl Explorer {
             .pl(PANE_INSET)
             .test_support();
         if !listing.is_directory() {
+            let body = body.when_some(
+                listing.field.as_ref().filter(|_| listing.is_collection()),
+                |el, field| el.child(self.query_bar(field, p, window, cx)),
+            );
             return body.child(self.detail_contents(
                 width - PANE_INSET - SCROLLBAR_GUTTER,
                 p,

@@ -292,7 +292,9 @@ impl Explorer {
         let id = tab.id;
         let active = id == self.tabs.active_id();
         let recent = tab.recent().is_some();
-        let symbol = if tab.analysis().is_some() {
+        let symbol = if tab.collection().is_some() {
+            gpui_kit::assets::IconName::Layers
+        } else if tab.analysis().is_some() {
             gpui_kit::assets::IconName::ChartPie
         } else if tab.is_trash() {
             gpui_kit::assets::IconName::Trash
@@ -302,32 +304,36 @@ impl Explorer {
             gpui_kit::assets::IconName::Search
         };
         let folder = tab.location().and_then(path);
-        let (title, subtitle, full) = if let Some(session) = tab.analysis() {
-            let kind = self.locale.text(text::ANALYSIS_TITLE);
-            let (name, path) = self.analysis_target(session);
-            let full = match path {
-                Some(path) => format!("{kind} · {}", path.display()),
-                None => format!("{kind} · {name}"),
-            };
-            (name, Some(kind), full)
-        } else if let Some(folder) = &folder {
-            (label(folder), None, folder.to_string_lossy().into_owned())
-        } else if let Some(search) = tab.search().filter(|s| !s.query.is_empty()) {
-            (
-                search.query.clone(),
-                Some(self.locale.text(text::SEARCH_GLOBAL)),
-                text::search_tab_label(self.locale, search.query.as_str()),
-            )
-        } else {
-            let title = self.locale.text(if tab.is_trash() {
-                text::TRASH_TITLE
-            } else if recent {
-                text::SETTINGS_HISTORY
+        let (title, subtitle, full) =
+            if let Some(c) = tab.collection().and_then(|s| s.collection.as_ref()) {
+                let kind = self.locale.text(text::COLLECTION_TITLE);
+                (c.title.clone(), Some(kind), format!("{kind} · {}", c.title))
+            } else if let Some(session) = tab.analysis() {
+                let kind = self.locale.text(text::ANALYSIS_TITLE);
+                let (name, path) = self.analysis_target(session);
+                let full = match path {
+                    Some(path) => format!("{kind} · {}", path.display()),
+                    None => format!("{kind} · {name}"),
+                };
+                (name, Some(kind), full)
+            } else if let Some(folder) = &folder {
+                (label(folder), None, folder.to_string_lossy().into_owned())
+            } else if let Some(search) = tab.search().filter(|s| !s.query.is_empty()) {
+                (
+                    search.query.clone(),
+                    Some(self.locale.text(text::SEARCH_GLOBAL)),
+                    text::search_tab_label(self.locale, search.query.as_str()),
+                )
             } else {
-                text::SEARCH_GLOBAL
-            });
-            (title.to_owned(), None, title.to_owned())
-        };
+                let title = self.locale.text(if tab.is_trash() {
+                    text::TRASH_TITLE
+                } else if recent {
+                    text::SETTINGS_HISTORY
+                } else {
+                    text::SEARCH_GLOBAL
+                });
+                (title.to_owned(), None, title.to_owned())
+            };
         let show_keys = keys::show_hints(modifiers);
         let hint = TabHint {
             alt: keys::show_alt_hints(modifiers),

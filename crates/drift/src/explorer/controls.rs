@@ -110,10 +110,13 @@ impl Explorer {
                 };
                 self.dispatch(Action::Navigate(location(&parent)), window, cx)
             }
+            Key::Filter if self.active().is_collection() => self.focus_query(window, cx),
             Key::Filter | Key::Address if global || self.active().is_directory() => {
                 self.focus_query(window, cx)
             }
-            Key::RevealResult if global => self.invoke_selection(ListInput::Reveal, window, cx),
+            Key::RevealResult if global || self.active().is_collection() => {
+                self.invoke_selection(ListInput::Reveal, window, cx)
+            }
             Key::Search => self.dispatch(Action::OpenSearch(Empty {}), window, cx),
             Key::NewFolder if !global && self.page.is_none() => {
                 let Some(folder) = self.current_path() else {

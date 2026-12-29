@@ -8,18 +8,15 @@ use drift_core::v1::{
 use drift_core::v1::{MoveTab, ReadTabContext, event::Action, read_resource::Query};
 
 #[gpui_kit::test]
-fn the_app_advertises_only_readable_resources_and_scopes_detail_to_the_original_window(
+fn the_app_advertises_resources_and_tools_and_scopes_detail_to_the_original_window(
     cx: &mut TestAppContext,
 ) {
     use crate::context::mcp;
     use drift_core::v1::{McpCall, mcp_reply::Outcome as Reply, mcp_request::Operation as Op};
-    use serde_json::{Value, json};
+    use serde_json::Value;
 
     fn invoke(view: &Explorer, op: Op) -> Reply {
-        mcp::prepare(op, "bridge-test".into(), |q| {
-            view.capture(&view.window_id, Some(q))
-        })
-        .finish()
+        mcp::prepare(op, "bridge-test".into(), Some(view)).finish()
     }
     fn decode(bytes: &[u8]) -> Value {
         serde_json::from_slice(bytes).unwrap()
@@ -63,10 +60,24 @@ fn the_app_advertises_only_readable_resources_and_scopes_detail_to_the_original_
             decode(&templates)["resourceTemplates"][0]["uriTemplate"],
             "drift://tabs/{id}"
         );
+        assert_eq!(
+            decode(&templates)["resourceTemplates"][1]["uriTemplate"],
+            "drift://tabs/{id}/items"
+        );
         let Reply::Tools(tools) = invoke(first, Op::ListTools(Default::default())) else {
             panic!()
         };
-        assert_eq!(decode(&tools)["tools"], json!([]));
+        let catalog = decode(&tools);
+        let names: Vec<_> = catalog["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            names,
+            ["set_search", "set_usage_analysis", "set_collection"]
+        );
         let Reply::Error(err) = invoke(
             first,
             Op::CallTool(McpCall {
@@ -465,4 +476,421 @@ fn applied_queries_do_not_inherit_the_origin_or_old_hits(cx: &mut TestAppContext
             if r.filter.as_deref() == Some("work")));
     });
     assert!(app.requests.is_empty() && app.searches.is_empty());
+}
+
+pub(super) fn tool(
+    name: &str,
+    args: serde_json::Value,
+) -> Result<crate::context::mcp::tools::Prepared, drift_core::v1::mcp_reply::Outcome> {
+    crate::context::mcp::tools::prepare(drift_core::v1::McpCall {
+        name: name.into(),
+        arguments_json: Some(args.to_string().into_bytes()),
+    })
+}
+
+pub(super) fn tool_result(op: crate::context::mcp::tools::Operation) -> serde_json::Value {
+    let drift_core::v1::mcp_reply::Outcome::Tool(bytes) = smol::block_on(op.finish()) else {
+        panic!()
+    };
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+#[gpui_kit::test]
+fn tools_bind_to_one_kind_and_window_without_stealing_focus(cx: &mut TestAppContext) {
+    use serde_json::json;
+    let app = open(cx, &[LOCAL]);
+    scan(&app, vec![]);
+    cx.run_until_parked();
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("a.txt");
+    let folder = dir.path().join("sub");
+    let b = folder.join("a.txt");
+    std::fs::create_dir(&folder).unwrap();
+    for path in [&a, &b] {
+        std::fs::write(path, "original").unwrap();
+    }
+    for args in [
+        json!({"title":"","paths":[a]}),
+        json!({"title":"bad","paths":[a,a]}),
+        json!({"title":"bad","paths":[a,"relative"]}),
+        json!({"title":"bad","paths":[a,dir.path().join("missing")]}),
+        json!({"title":"bad","paths":[a],"id":null}),
+    ] {
+        assert!(tool("set_collection", args).is_err());
+    }
+    let create = |name: &str, args, cx: &mut TestAppContext| {
+        let prepared = tool(name, args).unwrap();
+        cx.update_window(app.window.into(), |_, w, cx| {
+            app.view.update(cx, |v, cx| prepared.apply(v, w, cx))
+        })
+        .unwrap()
+    };
+    let original = cx.update(|cx| app.view.read(cx).tabs.active_id());
+    let created = tool_result(create(
+        "set_collection",
+        json!({"title":"검토","paths":[a,b,folder]}),
+        cx,
+    ));
+    let id = created["structuredContent"]["id"].clone();
+    let uri = created["structuredContent"]["itemsUri"].as_str().unwrap();
+    let (tab, old) = cx
+        .update_window(app.window.into(), |_, w, cx| {
+            w.render_frame(cx);
+            assert!(w.try_find(("result", 1_u64)).is_some());
+            app.view.update(cx, |v, cx| {
+                let tab = v.tabs.active_id();
+                assert_ne!(original, tab);
+                assert_eq!(v.active().rows.len(), 3);
+                assert_eq!(items(v, uri)["items"][1]["path"]["text"], json!(b));
+                assert_eq!(v.active().result_hit(1).unwrap().path, b);
+                assert!(v.active().result_hit(2).unwrap().directory);
+                v.tabs.active_mut().select(1, false, false);
+                let snap = resolve(v.current_context(&v.window_id, Default::default()));
+                let Some(Outcome::Context(context)) = snap.outcome else {
+                    panic!()
+                };
+                let path = crate::platform::encode(b.as_os_str());
+                let State::Resolved(selected) = selection(context) else {
+                    panic!()
+                };
+                assert_eq!(selected.items[0].path, Some(path));
+                v.tabs.active_mut().begin_filter();
+                v.tabs.active_mut().filter_by("txt".into(), tab, cx);
+                assert_eq!(v.active().rows.len(), 2);
+                (tab, v.tabs.origin())
+            })
+        })
+        .unwrap();
+    let wrong = create("set_search", json!({"id":id,"query":"bad"}), cx);
+    assert_eq!(tool_result(wrong)["isError"], true);
+    let opened = create("set_search", json!({"query":"ext:mp3"}), cx);
+    let search_id = match &opened {
+        crate::context::mcp::tools::Operation::Search { uri, .. } => json!(uri),
+        _ => panic!(),
+    };
+    let replaced = create(
+        "set_collection",
+        json!({"id":id,"title":"교체","paths":[folder,a]}),
+        cx,
+    );
+    assert_eq!(tool_result(replaced)["structuredContent"]["id"], id);
+    cx.update_window(app.window.into(), |_, w, cx| {
+        use gpui_kit::Focusable;
+        app.view.update(cx, |v, cx| {
+            let input = &v.active().field.as_ref().unwrap().input;
+            assert!(input.read(cx).focus_handle(cx).is_focused(w));
+            assert_eq!(items(v, uri)["status"], "stale");
+            assert!(v.tabs.at_mut(old).is_none());
+            let list = v.tabs.listing(tab).unwrap();
+            assert_eq!(list.rows.len(), 1);
+            assert!(list.selection.ordinals.is_empty());
+            assert_eq!(list.result_hit(1).unwrap().path, a);
+            v.dispatch(Action::ActivateTab(original), w, cx);
+        });
+    })
+    .unwrap();
+    let foreign = json!(format!(
+        "drift://tabs/00000000000000000000000000000000-{tab}"
+    ));
+    for wrong in [search_id, foreign] {
+        let rejected = create(
+            "set_collection",
+            json!({"id":wrong,"title":"x","paths":[a]}),
+            cx,
+        );
+        assert_eq!(tool_result(rejected)["isError"], true);
+    }
+    assert!(app.opened.is_empty() && app.commands.is_empty());
+}
+
+pub(super) fn items(view: &Explorer, uri: &str) -> serde_json::Value {
+    use drift_core::v1::{mcp_reply::Outcome, mcp_request::Operation};
+    let op = Operation::ReadResource(uri.to_owned());
+    let Outcome::Resource(bytes) =
+        crate::context::mcp::prepare(op, String::new(), Some(view)).finish()
+    else {
+        panic!("missing {uri}")
+    };
+    let result: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    serde_json::from_str(result["contents"][0]["text"].as_str().unwrap()).unwrap()
+}
+
+#[gpui_kit::test]
+fn set_search_returns_the_accepted_page_status_and_reuses_the_exact_tab(cx: &mut TestAppContext) {
+    use serde_json::json;
+    let app = open(cx, &[LOCAL]);
+    scan(&app, vec![entry(0, "original.txt")]);
+    cx.run_until_parked();
+    let run = |args, cx: &mut TestAppContext| {
+        let prepared = tool("set_search", args).unwrap();
+        cx.update_window(app.window.into(), |_, w, cx| {
+            app.view.update(cx, |v, cx| prepared.apply(v, w, cx))
+        })
+        .unwrap()
+    };
+    for args in [
+        json!({"query":""}),
+        json!({"query":"a","open":true}),
+        json!({"query":"a","id":null}),
+    ] {
+        assert!(tool("set_search", args).is_err());
+    }
+    assert!(tool("search", json!({"query":"a"})).is_err());
+    let original = cx.update(|cx| {
+        let v = app.view.read(cx);
+        let tab = v.tabs.active_id();
+        let uri = format!("drift://tabs/{}-{tab}/items", v.window_id);
+        assert_eq!(
+            items(v, &uri)["items"][0]["path"]["text"],
+            r"C:\work\original.txt"
+        );
+        tab
+    });
+    let opened = run(json!({"query":"ext:mp3"}), cx);
+    app.busy_after_ms(cx, 180);
+    let (req, tx) = app.searches.try_recv().unwrap();
+    assert_eq!(req.query, "ext:mp3");
+    let hit = |i| SearchHit {
+        path: Some(crate::platform::encode(format!(r"C:\test{i}.mp3").as_ref())),
+        ..Default::default()
+    };
+    let total = req.limit + 1;
+    let hits = (0..req.limit).map(hit).collect();
+    tx.try_send(req.reply(Ok(SearchPage { total, hits })))
+        .unwrap();
+    cx.run_until_parked();
+    let result = tool_result(opened);
+    let value = &result["structuredContent"];
+    assert_eq!(value["status"], "ready");
+    assert_eq!(value["total"], total);
+    let uri = value["itemsUri"].as_str().unwrap();
+    let id = &value["id"];
+    let search = cx
+        .update_window(app.window.into(), |_, w, cx| {
+            app.view.update(cx, |v, cx| {
+                let search = v.tabs.active_id();
+                let page = items(v, uri);
+                assert_eq!(page["items"][0]["path"]["text"], r"C:\test0.mp3");
+                assert_eq!(page["items"].as_array().unwrap().len(), req.limit as usize);
+                assert!(app.searches.is_empty());
+                let queue = app.searches.clone();
+                let worker = std::thread::spawn(move || {
+                    let (next, reply) = smol::block_on(smol::future::or(
+                        async { queue.recv().await.ok() },
+                        async {
+                            smol::Timer::after(std::time::Duration::from_secs(2)).await;
+                            None
+                        },
+                    ))
+                    .unwrap();
+                    assert_eq!(next.query_id, req.query_id);
+                    assert_eq!(next.offset, req.limit);
+                    reply
+                        .try_send(next.reply(Ok(SearchPage {
+                            total,
+                            hits: vec![hit(next.offset)],
+                        })))
+                        .unwrap();
+                });
+                let last = items(v, page["nextUri"].as_str().unwrap());
+                worker.join().unwrap();
+                assert_eq!(last["items"].as_array().unwrap().len(), 1);
+                assert!(last.get("nextUri").is_none());
+                assert_eq!(v.active().selection.single(), Some(0));
+                v.dispatch(Action::ActivateTab(original), w, cx);
+                search
+            })
+        })
+        .unwrap();
+    assert!(app.searches.is_empty());
+    let old = run(json!({"id":id,"query":"old"}), cx);
+    let update = run(json!({"id":id,"query":"ext:pdf"}), cx);
+    assert_eq!(
+        tool_result(old)["structuredContent"]["status"],
+        "superseded"
+    );
+    app.busy_after_ms(cx, 180);
+    let (req, tx) = app.searches.try_recv().unwrap();
+    assert_eq!(req.query, "ext:pdf");
+    tx.try_send(req.reply(Ok(SearchPage::default()))).unwrap();
+    cx.run_until_parked();
+    let reply = tool_result(update);
+    assert_eq!(reply["structuredContent"]["id"], *id);
+    assert_eq!(reply["structuredContent"]["total"], 0);
+    let failed = run(json!({"id":id,"query":"invalid"}), cx);
+    app.busy_after_ms(cx, 180);
+    let (bad, tx) = app.searches.try_recv().unwrap();
+    tx.try_send(bad.reply(Err(drift_core::v1::SearchError::UnsupportedQuery)))
+        .unwrap();
+    cx.run_until_parked();
+    let error = tool_result(failed);
+    assert_eq!(error["isError"], true);
+    assert_eq!(error["structuredContent"]["status"], "failed");
+    assert!(error["structuredContent"].get("total").is_none());
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view.update(cx, |v, cx| {
+            assert_eq!(v.tabs.active_id(), original);
+            assert!(v.focus.is_focused(w));
+            assert_eq!(v.tabs.ordered().len(), 2);
+            assert_eq!(items(v, uri)["status"], "stale");
+            let input = &v
+                .tabs
+                .listing(search)
+                .unwrap()
+                .field
+                .as_ref()
+                .unwrap()
+                .input;
+            assert_eq!(input.read(cx).text().to_string(), "invalid");
+            v.dispatch(Action::CloseTab(search), w, cx);
+        });
+    })
+    .unwrap();
+    let closed = run(json!({"id":id,"query":"closed"}), cx);
+    assert_eq!(tool_result(closed)["isError"], true);
+    cx.update(|cx| assert_eq!(app.view.read(cx).tabs.ordered().len(), 1));
+}
+
+#[gpui_kit::test]
+fn a_pending_tool_search_follows_index_updates_but_never_another_input(cx: &mut TestAppContext) {
+    use crate::context::mcp::tools::Operation;
+    use serde_json::json;
+    let app = open(cx, &[LOCAL]);
+    scan(&app, vec![]);
+    cx.run_until_parked();
+    let run = |args, cx: &mut TestAppContext| {
+        let prepared = tool("set_search", args).unwrap();
+        cx.update_window(app.window.into(), |_, w, cx| {
+            app.view.update(cx, |v, cx| prepared.apply(v, w, cx))
+        })
+        .unwrap()
+    };
+    let search = run(json!({"query":"first"}), cx);
+    let Operation::Search { ref uri, .. } = search else {
+        panic!()
+    };
+    let id = uri.clone();
+    app.busy_after_ms(cx, 180);
+    let (first, old) = app.searches.try_recv().unwrap();
+    cx.update(|cx| app.view.update(cx, |v, cx| v.index_changed(true, cx)));
+    cx.run_until_parked();
+    let (next, reply) = app.searches.try_recv().unwrap();
+    assert!(old.is_closed());
+    assert_ne!(first.query_id, next.query_id);
+    assert_eq!(first.query, next.query);
+    reply
+        .try_send(next.reply(Ok(SearchPage::default())))
+        .unwrap();
+    cx.run_until_parked();
+    let result = tool_result(search);
+    let value = &result["structuredContent"];
+    assert_eq!(value["status"], "ready");
+    assert_eq!(
+        value["itemsUri"],
+        format!("{id}/items?generation={}&offset=0", next.query_id)
+    );
+    cx.update(|cx| {
+        assert_eq!(
+            items(app.view.read(cx), value["itemsUri"].as_str().unwrap())["status"],
+            "ready"
+        )
+    });
+
+    let replaced = run(json!({"id":id,"query":"replaced"}), cx);
+    let stale = replaced.target().unwrap();
+    let current = run(json!({"id":id,"query":"current"}), cx);
+    let cancel = current.target().unwrap();
+    cx.update(|cx| app.view.update(cx, |v, cx| stale.cancel(v, cx)));
+    assert_eq!(
+        tool_result(replaced)["structuredContent"]["status"],
+        "superseded"
+    );
+    app.busy_after_ms(cx, 180);
+    let (req, waiting) = app.searches.try_recv().unwrap();
+    assert_eq!(req.query, "current");
+    assert!(!waiting.is_closed());
+    keys(&app, cx, &["ctrl-1"]);
+    cx.update(|cx| app.view.update(cx, |v, cx| v.index_changed(true, cx)));
+    cx.run_until_parked();
+    let (refreshed, active) = app.searches.try_recv().unwrap();
+    assert_ne!(req.query_id, refreshed.query_id);
+    assert!(waiting.is_closed());
+    cx.update(|cx| app.view.update(cx, |v, cx| cancel.cancel(v, cx)));
+    cx.run_until_parked();
+    assert!(active.is_closed());
+    let result = tool_result(current);
+    assert_eq!(result["isError"], true);
+    assert_eq!(result["structuredContent"]["status"], "stopped");
+    cx.update(|cx| {
+        app.view.update(cx, |v, cx| {
+            assert!(v.active().is_directory());
+            assert_eq!(v.tabs.ordered().len(), 2);
+            v.index_changed(true, cx);
+        })
+    });
+    app.busy_after_ms(cx, 180);
+    assert!(app.searches.is_empty());
+    let retried = run(json!({"id":id,"query":"retry"}), cx);
+    app.busy_after_ms(cx, 180);
+    let (req, reply) = app.searches.try_recv().unwrap();
+    assert_eq!(req.query, "retry");
+    reply
+        .try_send(req.reply(Ok(SearchPage::default())))
+        .unwrap();
+    cx.run_until_parked();
+    assert_eq!(tool_result(retried)["structuredContent"]["status"], "ready");
+}
+
+#[test]
+fn slow_calls_return_one_terminal_result_without_an_intermediate_read() {
+    use crate::{
+        context::mcp::tools::Operation, listing::analysis::Observation, search::FirstPage,
+    };
+    use drift_core::v1::mcp_reply::Outcome;
+    let (matches, first) = async_channel::bounded(1);
+    let (done, completion) = async_channel::bounded(1);
+    let (_updates, progress) = async_channel::bounded(1);
+    let search = Operation::Search {
+        tab_id: 1,
+        query_id: 2,
+        uri: "drift://tabs/test-1".into(),
+        query: "ext:mp3".into(),
+        first,
+    };
+    let scan = Operation::Usage {
+        tab_id: 3,
+        request_id: 4,
+        uri: "drift://tabs/test-3".into(),
+        count: 2,
+        observation: Observation {
+            completion,
+            progress,
+        },
+    };
+    let (search, scan, ()) = smol::block_on(async {
+        futures_util::join!(search.finish(), scan.finish(), async {
+            // Neither the old app cutoff nor the old whole-request timeout
+            // should turn a still-running operation into a polling protocol.
+            smol::Timer::after(std::time::Duration::from_millis(2100)).await;
+            matches
+                .try_send(FirstPage {
+                    query_id: 2,
+                    result: Ok(193),
+                })
+                .unwrap();
+            done.try_send(Ok(2)).unwrap();
+        })
+    });
+    for (reply, total) in [(search, 193), (scan, 2)] {
+        let Outcome::Tool(bytes) = reply else {
+            panic!()
+        };
+        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(value["isError"], false);
+        let execution = &value["structuredContent"];
+        assert_eq!(execution["status"], "ready");
+        assert_eq!(execution["total"], total);
+        assert!(execution["itemsUri"].is_string());
+        assert!(execution.get("items").is_none());
+    }
 }

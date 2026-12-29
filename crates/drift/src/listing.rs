@@ -392,6 +392,20 @@ impl Listing {
     ) -> Option<Vec<ItemTarget>> {
         match &self.source {
             ListingSource::Trash(_) | ListingSource::Analysis(_) => None,
+            ListingSource::Collection { .. } => {
+                let items = self
+                    .rows
+                    .iter()
+                    .filter(|r| self.selection.contains(r.ordinal))
+                    .map(|r| {
+                        self.details
+                            .entries
+                            .get(r.ordinal as usize)
+                            .map(|d| item_target(&d.path, r.directory))
+                    })
+                    .collect::<Option<Vec<_>>>()?;
+                (!items.is_empty() && items.len() == self.selection.ordinals.len()).then_some(items)
+            }
             ListingSource::History => {
                 let items: Vec<_> = self
                     .selected_details()
@@ -444,7 +458,9 @@ impl Listing {
     pub fn begin_filter(&mut self) {
         self.cancel_restore();
         self.reveal = None;
-        let ListingSource::Directory { filter } = &mut self.source else {
+        let (ListingSource::Directory { filter } | ListingSource::Collection { filter }) =
+            &mut self.source
+        else {
             return;
         };
         *filter = Some(Box::new(Filter {
@@ -457,7 +473,8 @@ impl Listing {
 
     pub fn end_filter(&mut self) {
         self.cancel_restore();
-        if let ListingSource::Directory { filter } = &mut self.source
+        if let ListingSource::Directory { filter } | ListingSource::Collection { filter } =
+            &mut self.source
             && let Some(filter) = filter.take()
         {
             if !filter.query.is_empty() {
@@ -514,6 +531,11 @@ impl Listing {
         }
         let source = filter.source.clone();
         let query = filter.query.clone();
+        if self.is_collection() {
+            self.show_matches(matching(&source, &query));
+            return;
+        }
+        let filter = self.source.filter_mut().unwrap();
         let current = self.displayed;
         filter.work = Some(cx.spawn(async move |this, cx| {
             let (matches, source, query) = cx

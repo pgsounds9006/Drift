@@ -46,6 +46,7 @@ impl Source for DetailRows {
         let ordinal = row.ordinal as usize;
         let entry = list.details.entries.get(ordinal)?;
         let (probe, when) = match &list.source {
+            ListingSource::Collection { .. } => (Probe::Ordinary, None),
             ListingSource::History => {
                 let when = entry.time.map(|time| {
                     let full =
@@ -89,12 +90,15 @@ impl Source for DetailRows {
                 crate::search::SearchStart::Sort(field.search_order()),
                 cx,
             ),
-            ListingSource::History | ListingSource::Trash(_) => {
+            ListingSource::Collection { .. } | ListingSource::History | ListingSource::Trash(_) => {
+                let id = v.tabs.active_id();
                 let list = v.tabs.active_mut();
                 let options = &mut list.details;
                 options.ascending = options.field != field || !options.ascending;
                 options.field = field;
-                options.sort(&mut list.rows);
+                let mut rows = list.unfiltered_rows().clone();
+                list.details.sort(&mut rows);
+                list.set_rows(rows, id, cx);
                 cx.notify();
             }
             ListingSource::Directory { .. } | ListingSource::Analysis(_) => {}
@@ -207,6 +211,7 @@ impl Explorer {
             ListingSource::Trash(_) if list.scan.is_some() => text::TRASH_LOADING,
             ListingSource::Trash(trash) if trash.incomplete => return body,
             ListingSource::Trash(trash) => trash.error.unwrap_or(text::TRASH_EMPTY),
+            ListingSource::Collection { .. } => text::SEARCH_NO_RESULTS,
             ListingSource::History if self.recent.has_entries() => text::SEARCH_NO_RESULTS,
             ListingSource::History => text::HISTORY_EMPTY,
             _ => return body,

@@ -10,7 +10,7 @@ use drift_core::v1::{
 use drift_core::v1::{SettingsContext, TabRef};
 use serde_json::{Value, json};
 
-fn path(path: Option<PathValue>) -> Option<Value> {
+pub(super) fn path(path: Option<PathValue>) -> Option<Value> {
     let path = path?;
     Some(match path.representation? {
         Representation::Text(text) => json!({ "text": text }),
@@ -19,7 +19,7 @@ fn path(path: Option<PathValue>) -> Option<Value> {
     })
 }
 
-fn item(item: ContextItem) -> Option<Value> {
+pub(super) fn item(item: ContextItem) -> Option<Value> {
     let kind = match item.kind() {
         ItemKind::File => "file",
         ItemKind::Folder => "folder",
@@ -36,6 +36,10 @@ fn target(target: Kind) -> Option<Value> {
         Kind::Search(search) => json!({
             "kind": "search", "provider": search.provider, "query": search.query,
         }),
+        Kind::Collection(c) => {
+            json!({"kind":"collection","title":c.title,"count":c.count,"filter":c.filter})
+        }
+        Kind::UsageAnalysis(a) => json!({"kind":"usage_analysis","count":a.count}),
         Kind::Recent(recent) => json!({ "kind": "recent", "filter": recent.filter }),
     })
 }
@@ -118,7 +122,7 @@ fn pointer(window: &str, id: u64) -> Result<Value, ContextError> {
 }
 
 // The resource layout has its own version, independent of the IPC envelope.
-const SCHEMA: u32 = 2;
+pub(super) const SCHEMA: u32 = 2;
 
 pub(super) fn project(
     uri: &str,
@@ -178,11 +182,16 @@ pub(super) fn project(
             let tab = context.tab.ok_or(invalid)?;
             let kind = context.target.and_then(|t| t.kind).ok_or(invalid)?;
             let state = context.selection.and_then(|s| s.state).ok_or(invalid)?;
-            json!({
+            let has_items = !matches!(kind, Kind::Recent(_));
+            let mut detail = json!({
                 "windowId": tab.window_id, "tabId": tab.key(),
                 "target": target(kind).ok_or(invalid)?,
                 "selection": selection(state).ok_or(invalid)?,
-            })
+            });
+            if has_items {
+                detail["itemsUri"] = json!(format!("{}/items", tab.uri()));
+            }
+            detail
         }
         Outcome::Settings(s) => settings(uri, s).ok_or(invalid)?,
         Outcome::Locations(l) => {

@@ -13,6 +13,7 @@ impl Listing {
     pub(crate) fn row_order(&self) -> RowOrder<'_> {
         match &self.source {
             ListingSource::Directory { .. }
+            | ListingSource::Collection { .. }
             | ListingSource::History
             | ListingSource::Trash(_)
             | ListingSource::Analysis(_) => RowOrder::Local(&self.rows),

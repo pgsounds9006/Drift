@@ -15,6 +15,7 @@ pub(crate) enum ListingSource {
     Directory { filter: Option<Box<Filter>> },
     Trash(Trash),
     History,
+    Collection { filter: Option<Box<Filter>> },
     Analysis(Box<super::analysis::Analysis>),
     Search(Box<Search>),
 }
@@ -29,6 +30,7 @@ impl ListingSource {
     fn for_tab(tab: &Tab) -> Self {
         match tab.content.as_ref().expect("valid tab") {
             Content::Search(_) => Self::Search(Box::default()),
+            Content::Collection(_) => Self::Collection { filter: None },
             Content::Recent(_) => Self::History,
             Content::Analysis(_) => Self::Analysis(Box::default()),
             Content::Navigation(_) if tab.is_trash() => Self::Trash(Trash::default()),
@@ -38,7 +40,7 @@ impl ListingSource {
 
     pub(super) fn filter_mut(&mut self) -> Option<&mut Filter> {
         match self {
-            Self::Directory { filter } => filter.as_deref_mut(),
+            Self::Directory { filter } | Self::Collection { filter } => filter.as_deref_mut(),
             _ => None,
         }
     }
@@ -77,6 +79,10 @@ impl Listing {
         matches!(self.source, ListingSource::Directory { .. })
     }
 
+    pub(crate) fn is_collection(&self) -> bool {
+        matches!(self.source, ListingSource::Collection { .. })
+    }
+
     pub(crate) fn is_history(&self) -> bool {
         matches!(self.source, ListingSource::History)
     }
@@ -104,7 +110,9 @@ impl Listing {
 
     pub(crate) fn filter(&self) -> Option<&Filter> {
         match &self.source {
-            ListingSource::Directory { filter } => filter.as_deref(),
+            ListingSource::Directory { filter } | ListingSource::Collection { filter } => {
+                filter.as_deref()
+            }
             _ => None,
         }
     }

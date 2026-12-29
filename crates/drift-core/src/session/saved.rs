@@ -157,11 +157,22 @@ fn saved_analysis(folders: &[ItemTarget]) -> Saved {
 impl SessionState {
     /// The host adds view widths, expanded branches and verified bookmarks.
     pub fn saved_tabs(&self) -> SavedTabs {
-        let mut entries: Vec<_> = self.tabs.iter().enumerate().collect();
+        let mut entries: Vec<_> = self
+            .tabs
+            .iter()
+            .filter(|t| t.collection().is_none())
+            .enumerate()
+            .collect();
+        let mut active = self.active_tab();
+        while let Some(tab) = active.filter(|t| t.collection().is_some()) {
+            active = tab
+                .return_to
+                .and_then(|id| self.tabs.iter().find(|t| t.id == id));
+        }
         entries.sort_unstable_by_key(|(_, tab)| tab.id);
         let mut saved = SavedTabs::default();
         for &(position, tab) in &entries {
-            if tab.id == self.active_tab_id {
+            if active.is_some_and(|t| t.id == tab.id) {
                 saved.active_position = position as u32;
             }
             let return_index = tab.return_to.and_then(|id| {
@@ -171,6 +182,7 @@ impl SessionState {
                     .map(|i| i as u32)
             });
             let content = match tab.content.as_ref().expect("validated session") {
+                Content::Collection(_) => unreachable!("transient tab"),
                 Content::Analysis(a) => saved_analysis(&a.folders),
                 Content::Navigation(nav) => {
                     let at = nav.cursor as usize;

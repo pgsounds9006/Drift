@@ -26,7 +26,11 @@ enum Selection {
 
 impl Selection {
     fn capture(listing: &Listing, target: &Kind, tab: &Tab) -> Result<Self, Reason> {
-        if listing.is_history() {
+        if listing.analysis().is_some() {
+            // Analysis rows include synthetic totals. They are not file selections.
+            return Err(Reason::Unresolved);
+        }
+        if listing.is_history() || listing.is_collection() {
             if listing.selection.ordinals.len() > ResolvedSelection::MAX_ITEMS {
                 return Err(Reason::TooLarge);
             }
@@ -137,6 +141,17 @@ impl Explorer {
         let listing = self.tabs.listing(tab.id).ok_or(unsupported)?;
         use crate::listing::ListingSource;
         let target = match &listing.source {
+            ListingSource::Collection { .. } => {
+                let collection = tab
+                    .collection()
+                    .and_then(|s| s.collection.as_ref())
+                    .ok_or(unsupported)?;
+                Kind::Collection(drift_core::v1::CollectionContext {
+                    title: collection.title.clone(),
+                    count: collection.items.len() as u32,
+                    filter: listing.filter_query().filter(|s| !s.is_empty()),
+                })
+            }
             ListingSource::History => {
                 let query = &tab.recent().ok_or(unsupported)?.filter;
                 Kind::Recent(RecentContext {
@@ -157,7 +172,12 @@ impl Explorer {
                     filter: listing.filter_query().filter(|s| !s.is_empty()),
                 })
             }
-            ListingSource::Trash(_) | ListingSource::Analysis(_) => return Err(unsupported),
+            ListingSource::Analysis(_) => {
+                Kind::UsageAnalysis(drift_core::v1::UsageAnalysisContext {
+                    count: tab.analysis().ok_or(unsupported)?.folders.len() as u32,
+                })
+            }
+            ListingSource::Trash(_) => return Err(unsupported),
         };
         Ok(Snapshot {
             tab: TabRef {
@@ -269,6 +289,12 @@ impl Explorer {
         use crate::localization::text;
         match &tab.content {
             _ if tab.is_trash() => self.locale.text(text::TRASH_TITLE).to_owned(),
+            Some(Content::Collection(s)) => s
+                .collection
+                .as_ref()
+                .expect("validated collection")
+                .title
+                .clone(),
             Some(Content::Recent(_)) => self.locale.text(text::SETTINGS_HISTORY).to_owned(),
             Some(Content::Analysis(a)) => self.analysis_title(a),
             Some(Content::Search(search)) if !search.query.is_empty() => search.query.clone(),
@@ -357,51 +383,115 @@ type Root = crate::onboarding::Workspace;
 type Root = Explorer;
 
 pub(crate) fn listen(root: &Entity<Root>, window: &Window, cx: &mut App) {
-    enum Pending {
-        Legacy(Result<Capture, NoContextReason>),
-        Mcp(mcp::Pending),
-    }
+    use drift_core::v1::{McpCall, mcp_request::Operation};
+    use futures_util::StreamExt;
+    use mcp::tools;
+
     let Some(requests) = platform::context_requests(window) else {
         return;
     };
+    let (calls, queue) = async_channel::bounded::<(McpCall, drift_ipc::Reply)>(8);
+    let source = root.downgrade();
+    cx.spawn(async move |cx| {
+        let executor = cx.background_executor().clone();
+        // Authenticate on workers. Keep reads independent of path validation,
+        // in-flight scans and slow readers at the other end of the pipe.
+        requests
+            .map(|request| executor.spawn(async move { request.connect() }))
+            .buffered(4)
+            .for_each_concurrent(8, |connection| {
+                let Ok((incoming, pipe)) = connection else {
+                    return gpui_kit::Task::ready(());
+                };
+                if let Operation::CallTool(call) = incoming.operation {
+                    return match calls.try_send((call, pipe)) {
+                        Ok(()) => gpui_kit::Task::ready(()),
+                        Err(error) => executor.spawn(async move {
+                            let (_, pipe) = error.into_inner();
+                            let _ = pipe.send_mcp(tools::busy());
+                        }),
+                    };
+                }
+                let pending = source.read_with(cx, |root, _cx| {
+                    #[cfg(feature = "onboarding")]
+                    let view = root.context_source(_cx);
+                    #[cfg(not(feature = "onboarding"))]
+                    let view = Some(root);
+                    mcp::prepare(incoming.operation, incoming.bridge_version, view)
+                });
+                executor.spawn(async move {
+                    if let Ok(request) = pending {
+                        let _ = pipe.send_mcp(request.finish());
+                    }
+                })
+            })
+            .await;
+    })
+    .detach();
+
+    let window = window.window_handle();
     let root = root.downgrade();
     cx.spawn(async move |cx| {
-        while let Ok(request) = requests.recv().await {
-            let Ok((incoming, pipe)) = cx
-                .background_executor()
-                .spawn(async move { request.connect() })
-                .await
-            else {
-                continue;
-            };
-            let Ok(pending) = root.read_with(cx, |root, _cx| {
-                let capture = |query| {
-                    #[cfg(feature = "onboarding")]
-                    let root = root
-                        .context_source(_cx)
-                        .ok_or(NoContextReason::UnsupportedView)?;
-                    root.capture(&root.window_id, query)
-                };
-                match incoming {
-                    drift_ipc::Incoming::Context(query) => Pending::Legacy(capture(query)),
-                    drift_ipc::Incoming::Mcp {
-                        operation,
-                        bridge_version,
-                    } => Pending::Mcp(mcp::prepare(operation, bridge_version, |q| {
-                        capture(Some(q))
-                    })),
+        let executor = cx.background_executor().clone();
+        // Validate concurrently, commit tab changes in arrival order and
+        // release the UI before waiting for each independent execution.
+        let prepared = queue
+            .map(|(call, pipe)| {
+                let task = executor.spawn(async move { tools::prepare(call) });
+                async move {
+                    let result = smol::future::or(task, async {
+                        smol::Timer::after(std::time::Duration::from_secs(10)).await;
+                        Err(tools::validation_timeout())
+                    })
+                    .await;
+                    (result, pipe)
                 }
-            }) else {
-                break;
-            };
-            cx.background_executor()
-                .spawn(async move {
-                    let _ = match pending {
-                        Pending::Legacy(snapshot) => pipe.send(finish(snapshot)),
-                        Pending::Mcp(request) => pipe.send_mcp(request.finish()),
-                    };
-                })
-                .await;
+            })
+            .buffered(4);
+        let mut prepared = std::pin::pin!(prepared);
+        let slots = std::sync::Arc::new(smol::lock::Semaphore::new(8));
+        while let Some((request, pipe)) = prepared.next().await {
+            if !pipe.connected() {
+                continue;
+            }
+            let request = request.and_then(|request| {
+                let slot = slots.try_acquire_arc().ok_or_else(tools::busy)?;
+                window
+                    .update(cx, |_, w, cx| {
+                        #[cfg(feature = "onboarding")]
+                        let view = root
+                            .upgrade()
+                            .and_then(|root| root.read(cx).context_entity(cx));
+                        #[cfg(not(feature = "onboarding"))]
+                        let view = root.upgrade();
+                        view.map(|view| {
+                            let operation = view.update(cx, |view, cx| request.apply(view, w, cx));
+                            (view.downgrade(), operation, slot)
+                        })
+                    })
+                    .ok()
+                    .flatten()
+                    .ok_or_else(tools::unavailable)
+            });
+            match request {
+                Ok((view, operation, slot)) => {
+                    let result = executor.spawn(async move {
+                        let _slot = slot;
+                        operation.respond(pipe).await
+                    });
+                    cx.spawn(async move |cx| {
+                        if let Some(target) = result.await {
+                            let _ = view.update(cx, |view, cx| target.cancel(view, cx));
+                        }
+                    })
+                    .detach();
+                }
+                Err(error) => executor
+                    .spawn(async move {
+                        let _ = pipe.send_mcp(error);
+                    })
+                    .detach(),
+            }
         }
     })
     .detach();

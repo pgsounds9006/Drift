@@ -277,6 +277,7 @@ retry-search-pages = Reload missing results
 
 ## Search
 
+collection-title = Collection
 search-global = Search everywhere
 search-filter = Filter this folder
 search-filter-placeholder = Filter by name in this folder
@@ -290,6 +291,7 @@ search-loading-index = Preparing the file index.
 search-indexing = Indexing files…
 search-unsupported = Check the query. Try names, paths, ext:, size: or dm:. File contents are not indexed.
 search-disconnected = The search connection was lost. Try again.
+search-cancelled = Search cancelled.
 search-timeout = The search timed out.
 search-invalid = The search results changed or are invalid.
 search-prompt = Enter a file or folder name, for example project ext:pdf.

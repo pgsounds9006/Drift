@@ -14,39 +14,25 @@ pub use client::{Catalog, catalog, exchange};
 #[cfg(feature = "host")]
 mod host;
 #[cfg(feature = "host")]
-pub use host::{Incoming, Request, listen};
+pub use host::{Incoming, Reply, Request, listen};
 
-#[cfg(feature = "host")]
-use drift_context::v1::CurrentContextReply;
-use drift_context::v1::{McpReply, McpRequest};
-use prost::Name;
 use windows::{
     Win32::UI::WindowsAndMessaging::RegisterWindowMessageW,
-    core::{HSTRING, PCWSTR, w},
+    core::{PCWSTR, w},
 };
 
 // Separate rendezvous from legacy same-directory bridges, even in debug builds.
 const ACTIVATED: PCWSTR = w!("Drift.CurrentContextReply.Activated.v1");
-// Old clients still need ACTIVATED. Never skip the newest window simply
-// because it lacks this second, discovery-only property.
-const CATALOG: PCWSTR = w!("Drift.McpReply.Catalog.v1");
+// Discovery and rendezvous must agree on the framing protocol. An older
+// window still participates in active-window selection but cannot accept a call.
+const CATALOG: PCWSTR = w!("Drift.Mcp.Catalog.v2");
 const MAX_REPLY: usize = 2 * 1024 * 1024;
-const MAX_REQUEST: usize = 256;
-
-fn message<T: Name, R: Name>() -> Option<u32> {
-    let name = HSTRING::from(format!("{}:{}", T::full_name(), R::full_name()));
-    // SAFETY: name remains live for the call.
-    let id = unsafe { RegisterWindowMessageW(&name) };
-    (id != 0).then_some(id)
-}
+const MAX_REQUEST: usize = 256 * 1024;
 
 fn mcp_message() -> Option<u32> {
-    message::<McpRequest, McpReply>()
-}
-
-#[cfg(feature = "host")]
-fn legacy_message<T: Name>() -> Option<u32> {
-    message::<T, CurrentContextReply>()
+    // SAFETY: the protocol name is a static, nul-terminated string.
+    let id = unsafe { RegisterWindowMessageW(CATALOG) };
+    (id != 0).then_some(id)
 }
 
 struct Endpoint {

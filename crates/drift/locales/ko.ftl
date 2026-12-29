@@ -274,6 +274,7 @@ retry-search-pages = 누락된 결과 다시 불러오기
 
 ## Search
 
+collection-title = 모음
 search-global = 전체 검색
 search-filter = 현재 폴더 필터
 search-filter-placeholder = 현재 폴더에서 이름 필터링
@@ -287,6 +288,7 @@ search-loading-index = 파일 색인을 준비하고 있습니다.
 search-indexing = 파일 색인 중…
 search-unsupported = 검색식을 확인하세요. 이름, 경로, ext:, size:, dm: 등을 사용할 수 있습니다. 본문은 색인하지 않습니다.
 search-disconnected = 검색 연결이 끊겼습니다. 다시 시도하세요.
+search-cancelled = 검색이 취소되었습니다.
 search-timeout = 검색 응답 시간이 초과되었습니다.
 search-invalid = 검색 결과가 변경되었거나 올바르지 않습니다.
 search-prompt = 파일이나 폴더 이름을 입력하세요. 예를 들어 설계 ext:pdf로 도면을 찾을 수 있습니다.

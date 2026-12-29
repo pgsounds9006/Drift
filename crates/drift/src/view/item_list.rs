@@ -263,7 +263,7 @@ impl ItemList<DetailRows> {
                     ValueColumn::Modified,
                 ],
             ),
-            ListingSource::Search(_) => (
+            ListingSource::Collection { .. } | ListingSource::Search(_) => (
                 RESULTS,
                 text::COLUMN_LOCATION,
                 &[ValueColumn::Modified, ValueColumn::Size],
@@ -526,7 +526,9 @@ impl<S: Source> ItemList<S> {
         let source = &view.active().source;
         let file_target = match source {
             ListingSource::Directory { .. } => Some(Target::Entry(item.row.clone())),
-            ListingSource::Search(_) => Some(Target::Search(ordinal as usize)),
+            ListingSource::Collection { .. } | ListingSource::Search(_) => {
+                Some(Target::Result(ordinal as usize))
+            }
             ListingSource::History | ListingSource::Trash(_) | ListingSource::Analysis(_) => None,
         };
         let id = (self.ids.row, ordinal);

@@ -48,7 +48,7 @@ impl Provider {
         })
     }
 
-    fn queue(&self) -> Result<Sender<Job>, SearchError> {
+    pub(crate) fn queue(&self) -> Result<Sender<Job>, SearchError> {
         let mut queue = self.queue.borrow_mut();
         if queue.as_ref().is_none_or(Sender::is_closed) {
             *queue = (self.start)();
@@ -57,7 +57,13 @@ impl Provider {
     }
 
     pub async fn request(&self, request: SearchRequest) -> Result<SearchResult, SearchError> {
-        let queue = self.queue()?;
+        Self::request_on(self.queue()?, request).await
+    }
+
+    pub(crate) async fn request_on(
+        queue: Sender<Job>,
+        request: SearchRequest,
+    ) -> Result<SearchResult, SearchError> {
         let (reply, rx) = async_channel::bounded(1);
         // The page task owns both waits. Dropping it cancels a blocked send
         // or closes the reply channel so the worker can skip an obsolete job.
@@ -69,7 +75,7 @@ impl Provider {
     }
 }
 
-const PAGE: usize = 128;
+pub(crate) const PAGE: usize = 128;
 
 pub struct QueryField {
     pub input: Entity<InputState>,
@@ -184,7 +190,18 @@ fn changed_page(selected: &BTreeMap<usize, SelectedHit>, start: usize, rows: &[S
     })
 }
 
+pub(crate) struct FirstPage {
+    pub query_id: u64,
+    pub result: Result<usize, SearchError>,
+}
+
+struct FirstPageListener {
+    original_query_id: u64,
+    sender: Sender<FirstPage>,
+}
+
 pub struct Search {
+    first_result: Option<FirstPageListener>,
     revision: u64,
     // Observation changes the query ID, but not the user's search.
     icon_epoch: u64,
@@ -202,6 +219,7 @@ pub struct Search {
 impl Default for Search {
     fn default() -> Self {
         Self {
+            first_result: None,
             revision: 0,
             icon_epoch: 0,
             replacement: None,
@@ -247,7 +265,16 @@ impl Listing {
             .search()
             .filter(|_| observing)
             .map_or(snapshot.sequence(), |s| s.icon_epoch);
-        *self.source.search_mut().unwrap() = Search {
+        // A new index revision may replace the provider request while the
+        // same input is pending. Edits, sorts and explicit reloads supersede it.
+        let search = self.source.search_mut().unwrap();
+        let first_result = if observing {
+            search.first_result.take()
+        } else {
+            None
+        };
+        *search = Search {
+            first_result,
             revision,
             icon_epoch,
             select_first,
@@ -293,6 +320,18 @@ impl Listing {
 }
 
 impl Search {
+    pub(crate) fn first_result(
+        &mut self,
+        original_query_id: u64,
+    ) -> async_channel::Receiver<FirstPage> {
+        let (sender, rx) = async_channel::bounded(1);
+        self.first_result = Some(FirstPageListener {
+            original_query_id,
+            sender,
+        });
+        rx
+    }
+
     pub(crate) fn selection_status(
         &self,
     ) -> Result<(), drift_core::v1::SelectionUnavailableReason> {
@@ -527,7 +566,9 @@ impl Explorer {
             .iter()
             .filter_map(|tab| {
                 tab.search()
-                    .filter(|session| !session.query.is_empty())
+                    .filter(|session| {
+                        !session.query.is_empty() && session.error() != Some(SearchError::Cancelled)
+                    })
                     .map(|_| tab.id)
             })
             .collect();
@@ -570,11 +611,21 @@ impl Explorer {
             let mut previous = input.read(cx).text().clone();
             let subscription = cx.observe(&input, move |this, input, cx| {
                 let text = input.read(cx).text();
-                if this.tabs.active_id() != id || text == &previous {
+                if text == &previous {
                     return;
                 }
                 previous = text.clone();
                 let text = text.to_string();
+                if this.tabs.active_id() != id
+                    || this
+                        .tabs
+                        .state()
+                        .tab(id)
+                        .and_then(|t| t.search())
+                        .is_some_and(|s| s.query == text.trim())
+                {
+                    return;
+                }
                 this.gesture.cancel();
                 this.menu_session = None;
                 if recent {
@@ -648,6 +699,37 @@ impl Explorer {
             // A reload, including after a cancelled delete, is not a new user query.
             self.start_search_in(id, SearchStart::Reload, cx);
         }
+    }
+
+    pub(crate) fn cancel_search(&mut self, tab_id: u64, query_id: u64, cx: &mut Context<Self>) {
+        let Some((tab, listing)) = self.tabs.pair_mut(tab_id) else {
+            return;
+        };
+        let Some(search) = listing.source.search_mut() else {
+            return;
+        };
+        // An automatic index refresh can advance the provider ID without
+        // changing the call. A finished or replaced call has no such listener.
+        if search
+            .first_result
+            .as_ref()
+            .is_none_or(|l| l.original_query_id != query_id)
+        {
+            return;
+        }
+        let query_id = tab.search().expect("search session").query_id;
+        let listener = search.first_result.take().unwrap();
+        search.loading.clear();
+        self.tabs.search_status(SearchStatus {
+            tab_id,
+            query_id,
+            error: Some(SearchError::Cancelled.into()),
+        });
+        let _ = listener.sender.try_send(FirstPage {
+            query_id,
+            result: Err(SearchError::Cancelled),
+        });
+        cx.notify();
     }
 
     pub(crate) fn start_search_in(&mut self, id: u64, reason: SearchStart, cx: &mut Context<Self>) {
@@ -851,11 +933,20 @@ impl Explorer {
                     }
                 }
                 if let Some(load) = view.accept_search_page(&request, reply) {
+                    let listener = view.source.search_mut().and_then(|s| s.first_result.take());
+                    let result = load.and_then(|_| {
+                        view.search()
+                            .and_then(|s| s.total)
+                            .ok_or(SearchError::InvalidResult)
+                    });
                     this.tabs.search_status(SearchStatus {
                         tab_id: id,
                         query_id,
                         error: load.err().map(Into::into),
                     });
+                    if let Some(listener) = listener {
+                        let _ = listener.sender.try_send(FirstPage { query_id, result });
+                    }
                 }
                 if replace && id == this.tabs.active_id() {
                     this.retire_listing_inputs();

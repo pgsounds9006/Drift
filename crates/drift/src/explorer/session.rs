@@ -54,6 +54,7 @@ impl Explorer {
         match &self.active().source {
             ListingSource::Analysis(_) => self.rescan(cx),
             ListingSource::History => self.sync_recents(cx),
+            ListingSource::Collection { .. } => {}
             ListingSource::Search(_) => {
                 self.refresh_places(cx);
                 self.menu_session = None;
@@ -119,6 +120,7 @@ impl Explorer {
             }
             ListingSource::Directory { .. }
             | ListingSource::Trash(_)
+            | ListingSource::Collection { .. }
             | ListingSource::Search(_) => {}
         }
     }

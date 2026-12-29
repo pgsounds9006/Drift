@@ -53,8 +53,23 @@ impl ListingSource {
             Self::History => Some(&[Visit, Reveal, Copy, CopyPath, Forget]),
             Self::Trash(_) => Some(&[Restore, OriginalPath, Purge]),
             Self::Analysis(_) => Some(&[]),
-            Self::Directory { .. } | Self::Search(_) => None,
+            Self::Collection { .. } | Self::Directory { .. } | Self::Search(_) => None,
         }
+    }
+}
+
+impl crate::listing::Listing {
+    pub(crate) fn result_hit(&self, ordinal: u64) -> Option<Hit> {
+        if self.is_collection() {
+            let row = self.rows.iter().find(|row| row.ordinal == ordinal)?;
+            return Some(Hit {
+                path: self.details.entries.get(ordinal as usize)?.path.clone(),
+                directory: row.directory,
+            });
+        }
+        self.search()?
+            .hit(ordinal as usize)
+            .map(|hit| hit.item.clone())
     }
 }
 
@@ -144,6 +159,13 @@ impl Explorer {
                     .search()
                     .and_then(|search| search.single_hit())
                     .cloned()
+                    .or_else(|| {
+                        if list.is_collection() {
+                            list.result_hit(list.selection.single()?)
+                        } else {
+                            None
+                        }
+                    })
                 else {
                     return;
                 };

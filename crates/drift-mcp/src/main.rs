@@ -1,7 +1,8 @@
 //! stdio bridge. A fresh authenticated exchange selects the window for each
 //! operation. The bridge never caches a definition or replays a failed call.
 use drift_context::v1::{
-    ContextError, McpCall, McpPage, NoContextReason, mcp_reply::Outcome, mcp_request::Operation,
+    ContextError, McpCall, McpPage, McpProgress, NoContextReason, mcp_reply::Outcome,
+    mcp_request::Operation,
 };
 use rmcp::{
     ErrorData, RoleServer, ServerHandler, ServiceExt,
@@ -23,10 +24,28 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 type Reply<C> = Result<Option<(C, Outcome)>, ContextError>;
 
+#[derive(Clone)]
+struct Progress {
+    peer: rmcp::service::Peer<RoleServer>,
+    token: ProgressToken,
+}
+
+impl Progress {
+    async fn report(&self, update: McpProgress) {
+        let params = ProgressNotificationParam::new(self.token.clone(), update.progress as f64)
+            .with_message(update.message);
+        let _ = self.peer.notify_progress(params).await;
+    }
+}
+
 trait Application: Clone + Send + Sync + 'static {
     type Catalog: Eq + Copy + Send + Sync;
     fn catalog(&self) -> Option<Self::Catalog>;
-    fn exchange(&self, op: Operation) -> impl Future<Output = Reply<Self::Catalog>> + Send;
+    fn exchange(
+        &self,
+        op: Operation,
+        progress: Option<Progress>,
+    ) -> impl Future<Output = Reply<Self::Catalog>> + Send;
 }
 
 #[derive(Clone)]
@@ -39,8 +58,16 @@ impl Application for Windows {
         drift_ipc::catalog()
     }
 
-    async fn exchange(&self, op: Operation) -> Reply<Self::Catalog> {
-        drift_ipc::exchange(op, VERSION).await
+    async fn exchange(&self, op: Operation, progress: Option<Progress>) -> Reply<Self::Catalog> {
+        drift_ipc::exchange(op, VERSION, |update| {
+            let progress = progress.clone();
+            async move {
+                if let Some(progress) = progress {
+                    progress.report(update).await;
+                }
+            }
+        })
+        .await
     }
 }
 
@@ -86,11 +113,19 @@ impl<A: Application> Bridge<A> {
     }
 
     async fn request(&self, op: Operation) -> Result<Option<Outcome>, ErrorData> {
+        self.request_with_progress(op, None).await
+    }
+
+    async fn request_with_progress(
+        &self,
+        op: Operation,
+        progress: Option<Progress>,
+    ) -> Result<Option<Outcome>, ErrorData> {
         let listing = matches!(
             op,
             Operation::ListTools(_) | Operation::ListResources(_) | Operation::ListTemplates(_)
         );
-        let reply = match self.app.exchange(op).await {
+        let reply = match self.app.exchange(op, progress).await {
             Ok(reply) => reply,
             // An old installation cannot provide a catalog. Keep clients that
             // probe tools/list at startup connected through a staged upgrade.
@@ -168,7 +203,7 @@ impl<A: Application> ServerHandler for Bridge<A> {
     async fn call_tool(
         &self,
         params: CallToolRequestParams,
-        _: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
         if params.input_responses.is_some() || params.request_state.is_some() {
             return Err(ErrorData::invalid_params(
@@ -185,7 +220,18 @@ impl<A: Application> ServerHandler for Bridge<A> {
             name: params.name.into_owned(),
             arguments_json,
         };
-        match self.request(Operation::CallTool(call)).await? {
+        let progress = context.meta.get_progress_token().map(|token| Progress {
+            peer: context.peer,
+            token,
+        });
+        // rmcp suppresses replies for cancelled request IDs. Stop the exchange
+        // too, so the app can release exactly this call's work.
+        let reply = tokio::select! {
+            biased;
+            _ = context.ct.cancelled() => return Err(ErrorData::internal_error("Request cancelled", None)),
+            result = self.request_with_progress(Operation::CallTool(call), progress) => result?,
+        };
+        match reply {
             Some(Outcome::Tool(bytes)) => Ok(decode::<CallToolResult>(&bytes)?.into()),
             None => Err(ErrorData::invalid_params("No Drift window is open", None)),
             _ => Err(invalid_reply()),

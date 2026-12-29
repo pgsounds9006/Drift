@@ -32,7 +32,24 @@ message Tab {
     SearchSession search = 14;
     RecentSession recent = 15;
     AnalysisSession analysis = 16;
+    CollectionSession collection = 17;
   }
+}
+
+// Window-local ordered originals. Never persisted as a folder or a query.
+message Collection {
+  string title = 1;
+  repeated ItemTarget items = 2;
+}
+
+message CollectionSession {
+  Collection collection = 1;
+  uint64 generation = 2; // Tab ID at creation, fresh ID after each replacement.
+}
+
+message ReplaceCollection {
+  uint64 tab_id = 1;
+  Collection collection = 2;
 }
 
 message NavigationSession {
@@ -73,6 +90,12 @@ message AnalysisSession {
   reserved 1; // Former archive source.
   uint64 request_id = 2; // Nonzero only while this tab owns a scan.
   repeated ItemTarget folders = 3;
+}
+
+// Retarget a live analysis tab. Retire the old request before starting another.
+message ReplaceAnalysis {
+  uint64 tab_id = 1;
+  repeated ItemTarget folders = 2;
 }
 
 message EndAnalysis {
@@ -131,6 +154,9 @@ message Event {
     uint64 start_analysis = 19; // Tab ID. Allocate a fresh scan request ID.
     EndAnalysis end_analysis = 20;
     AnalysisTargets open_analysis = 21;
+    Collection open_collection = 22;
+    ReplaceCollection replace_collection = 23;
+    ReplaceAnalysis replace_analysis = 24;
   }
 }
 

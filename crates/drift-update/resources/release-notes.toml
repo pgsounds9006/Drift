@@ -1,5 +1,20 @@
 # Add one bilingual entry with each user-visible change. At release time
 # rename [unreleased] to ["x.y.z"]. Keep published entries unchanged.
+["0.21.0"]
+features = [
+  { ko = "AI 클라이언트에 연결하려면 Drift 플러그인도 0.7.0 이상으로 업데이트한 뒤 새 세션을 여세요.", en = "To connect your AI client, also update the Drift plugin to 0.7.0 or later and open a new session." },
+  { ko = "플러그인에서 실행한 공간 사용량 분석은 완료될 때까지 기다린 뒤 결과를 반환합니다.", en = "Disk usage scans started through the plugin return their result on completion." },
+  { ko = "검색이나 분석을 기다리는 동안에도 플러그인에서 다른 탭의 정보를 조회할 수 있습니다.", en = "The plugin can inspect other tabs while a search or scan runs." },
+  { ko = "지원하는 클라이언트에서 검색이나 분석을 취소하면 해당 작업만 멈추고 탭은 그대로 남습니다.", en = "In supported clients, cancelling a search or scan stops only that operation and leaves the tab open." },
+  { ko = "Drift 플러그인의 set_usage_analysis로 여러 폴더의 공간 사용량을 한 탭에서 비교하거나 기존 분석 탭의 대상을 교체할 수 있습니다.", en = "Use set_usage_analysis in the Drift plugin to compare disk usage across folders in one tab or replace the targets of an existing analysis tab." },
+  { ko = "플러그인에서 공간 사용량 분석 진행 상황과 폴더별 용량, 파일 수, 하위 폴더 수를 확인할 수 있습니다. 일부만 집계한 결과는 따로 표시합니다.", en = "The plugin reports analysis progress, logical size, file count and subfolder count for each target and identifies partial measurements." },
+  { ko = "Drift 플러그인에서 폴더, 검색, 모음 탭의 목록을 탭 전환 없이 페이지별로 읽을 수 있습니다.", en = "The Drift plugin can read folder, search and collection items one page at a time without switching tabs." },
+  { ko = "set_search는 탭에 첫 페이지가 준비되면 전체 검색 결과 수를 반환합니다.", en = "set_search returns the total match count once the first page is ready in the tab." },
+  { ko = "set_search로 새 검색 탭을 열거나 기존 검색 탭의 ID를 지정해 그 탭의 검색어만 바꿀 수 있습니다.", en = "Use set_search to open a new search tab or supply an existing search tab ID to change its query without switching tabs." },
+  { ko = "Drift 플러그인에서 set_collection으로 여러 위치의 파일과 폴더를 한 모음 탭에 표시할 수 있습니다. 창을 닫으면 모음은 사라지고 원본은 그대로 남습니다.", en = "Use set_collection through the Drift plugin to review files and folders from different locations in one temporary collection tab. Closing the window discards the collection and leaves the originals untouched." },
+  { ko = "set_collection에 기존 모음의 ID를 지정하면 현재 탭을 전환하지 않고 모음의 제목과 전체 목록을 교체합니다.", en = "Pass an existing collection ID to set_collection to replace its title and entire list without switching tabs." },
+]
+
 ["0.20.0"]
 features = [
   { ko = "Drift 플러그인 0.6.0부터 최근에 활성화한 창에서 제공하는 MCP 리소스를 조회합니다. 새 리소스는 본체만 업데이트해도 목록에 반영됩니다.", en = "Drift plugin 0.6.0 and later can discover MCP resources from the most recently active window. New resources can appear after an app update alone." },

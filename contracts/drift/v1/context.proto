@@ -27,8 +27,13 @@ message McpCall {
   optional bytes arguments_json = 2; // An object, never an action or command line.
 }
 
-// Exactly one MCP result or error object, encoded as UTF-8 JSON. The bridge
-// checks the operation, decodes its MCP type and supplies the stdio request ID.
+// A call may send zero or more progress frames, then exactly one typed JSON
+// result or error. Only the bridge knows the MCP request ID and progress token.
+message McpProgress {
+  uint64 progress = 1; // Strictly increasing work units. No estimated percentage.
+  string message = 2;
+}
+
 message McpReply {
   fixed64 request_id = 1;
   oneof outcome {
@@ -38,10 +43,11 @@ message McpReply {
     bytes templates = 5;
     bytes resource = 6;
     bytes error = 7;
+    McpProgress progress = 8;
   }
 }
 
-// Keep the original current-context message name for installed 0.3 servers.
+// Reads are captured and checked against their typed query inside the app.
 message ReadCurrentContext {}
 message ReadOpenTabs {}
 message ReadSettings {}
@@ -49,8 +55,6 @@ message ReadLocations {}
 message ReadHistory {}
 message ReadAbout {}
 
-// One bounded, authenticated request per pipe. Only the tab lookup takes
-// an argument, scoped to the original window. No path, URL or action input.
 message ReadResource {
   oneof query {
     ReadCurrentContext current = 1;
@@ -61,13 +65,6 @@ message ReadResource {
     ReadHistory history = 6;
     ReadAbout about = 7;
   }
-}
-
-// A single response to the outstanding read. Reject missing/mismatched IDs
-// and outcomes for a different resource or tab. Keep wire-incompatible changes in a new package.
-message CurrentContextReply {
-  fixed64 request_id = 1;
-  ContextResult result = 2;
 }
 
 // Never activate a window or a dormant tab to read it.
@@ -174,7 +171,19 @@ message ContextTarget {
     FolderContext folder = 1;
     SearchContext search = 2;
     RecentContext recent = 3;
+    CollectionContext collection = 4;
+    UsageAnalysisContext usage_analysis = 5;
   }
+}
+
+message UsageAnalysisContext {
+  uint32 count = 1;
+}
+
+message CollectionContext {
+  string title = 1;
+  uint32 count = 2;
+  optional string filter = 3;
 }
 
 message FolderContext {

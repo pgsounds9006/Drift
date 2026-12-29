@@ -3,10 +3,10 @@ mod saved;
 use crate::analysis::valid_targets;
 use crate::directory;
 use crate::v1::{
-    AnalysisSession, Effect, Empty, Event, ItemKind, Location, MoveTab, NavigationSession, Outcome,
-    Placement, RecentSession, SearchError, SearchSession, SessionState, SnapshotRef, Tab,
-    effect::Command, event::Action, navigation_session::Load, placement_preview,
-    search_session::Load as SearchLoad, tab::Content,
+    AnalysisSession, Collection, CollectionSession, Effect, Empty, Event, ItemKind, Location,
+    MoveTab, NavigationSession, Outcome, Placement, RecentSession, SearchError, SearchSession,
+    SessionState, SnapshotRef, Tab, effect::Command, event::Action, navigation_session::Load,
+    placement_preview, search_session::Load as SearchLoad, tab::Content,
 };
 use std::collections::BTreeSet;
 
@@ -18,7 +18,11 @@ impl Action {
     pub fn is_open_request(&self) -> bool {
         matches!(
             self,
-            Self::OpenTab(_) | Self::OpenSearch(_) | Self::OpenRecent(_) | Self::OpenAnalysis(_)
+            Self::OpenTab(_)
+                | Self::OpenSearch(_)
+                | Self::OpenRecent(_)
+                | Self::OpenAnalysis(_)
+                | Self::OpenCollection(_)
         )
     }
 }
@@ -31,7 +35,28 @@ impl From<Command> for Effect {
     }
 }
 
+impl Collection {
+    pub const MAX_ITEMS: usize = 512;
+    pub const MAX_TITLE: usize = 120;
+    pub fn valid(&self) -> bool {
+        !self.title.trim().is_empty()
+            && self.title.chars().count() <= Self::MAX_TITLE
+            && !self.title.chars().any(char::is_control)
+            && (1..=Self::MAX_ITEMS).contains(&self.items.len())
+            && self.items.iter().all(|item| {
+                item.valid() && matches!(item.kind(), ItemKind::File | ItemKind::Folder)
+            })
+    }
+}
+
 impl Tab {
+    pub fn collection(&self) -> Option<&CollectionSession> {
+        match self.content.as_ref()? {
+            Content::Collection(collection) => Some(collection),
+            _ => None,
+        }
+    }
+
     pub fn analysis(&self) -> Option<&AnalysisSession> {
         match self.content.as_ref()? {
             Content::Analysis(analysis) => Some(analysis),
@@ -81,7 +106,7 @@ impl Tab {
             Content::Navigation(nav) => nav.location(),
             Content::Search(s) => s.origin.as_ref(),
             Content::Recent(r) => r.origin.as_ref(),
-            Content::Analysis(_) => None,
+            Content::Analysis(_) | Content::Collection(_) => None,
         }
     }
 
@@ -168,6 +193,11 @@ impl SessionState {
         let mut snapshots = BTreeSet::new();
         let mut register = |id| id != 0 && id <= self.last_id && ids.insert(id);
         self.tabs.iter().all(|tab| match &tab.content {
+            Some(Content::Collection(s)) => {
+                tab.return_to.is_none_or(|id| id < tab.id)
+                    && s.collection.as_ref().is_some_and(Collection::valid)
+                    && (s.generation == tab.id || s.generation > tab.id && register(s.generation))
+            }
             Some(Content::Analysis(a)) => {
                 tab.return_to.is_none_or(|id| id < tab.id)
                     && valid_targets(&a.folders)
@@ -233,6 +263,39 @@ pub(super) fn apply(state: &mut SessionState, event: Event) -> Effects {
 
     match event.action.ok_or(Outcome::InvalidEvent)? {
         Action::OpenTab(location) => open(state, location),
+        Action::OpenCollection(collection) => {
+            if !collection.valid() {
+                return Err(Outcome::InvalidEvent);
+            }
+            let generation = state.last_id.checked_add(1).ok_or(Outcome::IdExhausted)?;
+            insert_tab(
+                state,
+                Content::Collection(CollectionSession {
+                    collection: Some(collection),
+                    generation,
+                }),
+            )
+        }
+        Action::ReplaceCollection(change) => {
+            if !change.collection.as_ref().is_some_and(Collection::valid) {
+                return Err(Outcome::InvalidEvent);
+            }
+            let tab = state
+                .tabs
+                .iter_mut()
+                .find(|t| t.id == change.tab_id)
+                .ok_or(Outcome::TabNotFound)?;
+            let Some(Content::Collection(session)) = &mut tab.content else {
+                return Err(Outcome::InvalidEvent);
+            };
+            let generation = state.last_id.checked_add(1).ok_or(Outcome::IdExhausted)?;
+            *session = CollectionSession {
+                collection: change.collection,
+                generation,
+            };
+            state.last_id = generation;
+            Ok(Vec::new())
+        }
         Action::OpenAnalysis(source) => {
             if !valid_targets(&source.folders) {
                 return Err(Outcome::InvalidEvent);
@@ -244,6 +307,24 @@ pub(super) fn apply(state: &mut SessionState, event: Event) -> Effects {
                     request_id: 0,
                 }),
             )
+        }
+        Action::ReplaceAnalysis(change) => {
+            if !valid_targets(&change.folders) {
+                return Err(Outcome::InvalidEvent);
+            }
+            let tab = state
+                .tabs
+                .iter_mut()
+                .find(|t| t.id == change.tab_id)
+                .ok_or(Outcome::TabNotFound)?;
+            let Some(Content::Analysis(session)) = &mut tab.content else {
+                return Err(Outcome::InvalidEvent);
+            };
+            *session = AnalysisSession {
+                request_id: 0,
+                folders: change.folders,
+            };
+            Ok(Vec::new())
         }
         Action::StartAnalysis(id) => {
             let next = state.last_id.checked_add(1).ok_or(Outcome::IdExhausted)?;

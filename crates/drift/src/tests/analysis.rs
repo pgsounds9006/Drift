@@ -1696,3 +1696,200 @@ fn analysis_of_current_folder_can_be_stopped_before_a_late_reply(cx: &mut TestAp
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn set_usage_analysis_replaces_only_its_own_targets_and_reports_verified_sizes(
+    cx: &mut TestAppContext,
+) {
+    use super::context::{items, tool, tool_result};
+    use serde_json::json;
+    let app = open(cx, &[LOCAL]);
+    let calls = mock_analysis(&app, cx);
+    scan(&app, vec![]);
+    cx.run_until_parked();
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("a");
+    let b = dir.path().join("b");
+    let file = dir.path().join("file");
+    std::fs::create_dir(&a).unwrap();
+    std::fs::create_dir(&b).unwrap();
+    std::fs::write(&file, "test").unwrap();
+    let name = "set_usage_analysis";
+    for args in [
+        json!({"paths":[]}),
+        json!({"paths":[a,file]}),
+        json!({"paths":[a,a]}),
+        json!({"paths":[a],"id":null}),
+    ] {
+        assert!(tool(name, args).is_err());
+    }
+    let run = |args, cx: &mut TestAppContext| {
+        let prepared = tool(name, args).unwrap();
+        cx.update_window(app.window.into(), |_, w, cx| {
+            app.view.update(cx, |v, cx| prepared.apply(v, w, cx))
+        })
+        .unwrap()
+    };
+    let folder = cx.update(|cx| {
+        let v = app.view.read(cx);
+        format!("drift://tabs/{}-{}", v.window_id, v.tabs.active_id())
+    });
+    let wrong = run(json!({"id":folder,"paths":[a]}), cx);
+    assert_eq!(tool_result(wrong)["isError"], true);
+    assert!(calls.is_empty());
+    let opened = run(json!({"paths":[a]}), cx);
+    let (first, old) = calls.try_recv().unwrap();
+    let crate::context::mcp::tools::Operation::Usage {
+        ref uri,
+        request_id,
+        ref observation,
+        ..
+    } = opened
+    else {
+        panic!()
+    };
+    let id = uri.clone();
+    let original = format!("{id}/items?generation={request_id}&offset=0");
+    old.try_send(progress(first.request_id, 0, 4, vec![]))
+        .unwrap();
+    old.try_send(progress(first.request_id, 0, 9, vec![]))
+        .unwrap();
+    cx.run_until_parked();
+    cx.update(|cx| {
+        assert_eq!(observation.progress.len(), 1);
+        let update = observation.progress.try_recv().unwrap();
+        assert_eq!((update.work, update.visited), (9, 9));
+        assert!(observation.completion.is_empty());
+        let page = items(app.view.read(cx), &original);
+        assert_eq!(page["status"], "pending");
+        assert_eq!(page["visited"], 9);
+    });
+    keys(&app, cx, &["ctrl-1"]);
+    let replaced = run(json!({"id":id,"paths":[b,a]}), cx);
+    assert_eq!(
+        tool_result(opened)["structuredContent"]["status"],
+        "superseded"
+    );
+    let (request, tx) = calls.try_recv().unwrap();
+    assert_ne!(request.request_id, first.request_id);
+    assert_eq!(request.folders.len(), 2);
+    let _ = old.try_send(complete(&first, 0, sample(9999), vec![]));
+    tx.try_send(progress(request.request_id, 0, 7, vec![]))
+        .unwrap();
+    tx.try_send(complete(&request, 0, sample(123), vec![]))
+        .unwrap();
+    tx.try_send(progress(request.request_id, 1, 2, vec![]))
+        .unwrap();
+    cx.run_until_parked();
+    let crate::context::mcp::tools::Operation::Usage {
+        ref observation, ..
+    } = replaced
+    else {
+        panic!()
+    };
+    let update = observation.progress.try_recv().unwrap();
+    assert_eq!((update.work, update.completed, update.visited), (10, 1, 2));
+    let mut partial = sample(0);
+    partial
+        .coverage
+        .as_mut()
+        .unwrap()
+        .omissions
+        .push(IndexOmission::AccessDenied.into());
+    tx.try_send(complete(&request, 1, partial, vec![])).unwrap();
+    cx.run_until_parked();
+    let result = tool_result(replaced);
+    let value = &result["structuredContent"];
+    assert_eq!(value["status"], "ready");
+    assert_eq!(value["id"], id);
+    assert_eq!(value["total"], 2);
+    cx.update_window(app.window.into(), |_, w, cx| {
+        let v = app.view.read(cx);
+        assert!(v.focus.is_focused(w));
+        assert!(v.active().is_directory());
+        assert_eq!(v.tabs.ordered().len(), 2);
+        assert_eq!(items(v, &original)["status"], "stale");
+        let page = items(v, value["itemsUri"].as_str().unwrap());
+        assert_eq!(page["items"][0]["path"]["text"], json!(b));
+        assert_eq!(page["items"][0]["logicalBytes"], 123);
+        assert_eq!(page["items"][0]["files"], 1);
+        assert_eq!(page["items"][1]["status"], "partial");
+        assert!(page["items"][1]["logicalBytes"].is_null());
+        let restored = v.tabs.state().saved_tabs().resume().unwrap();
+        assert_eq!(restored.tabs[1].analysis().unwrap().folders.len(), 2);
+        assert_eq!(restored.tabs[1].analysis().unwrap().request_id, 0);
+    })
+    .unwrap();
+
+    let stopped = run(json!({"id":id,"paths":[a]}), cx);
+    let (request, tx) = calls.try_recv().unwrap();
+    tx.try_send(FolderAnalysisEvent {
+        request_id: request.request_id,
+        target_index: 0,
+        update: Some(Update::Cancelled(Default::default())),
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let status = tool_result(stopped);
+    assert_eq!(status["isError"], true);
+    assert_eq!(status["structuredContent"]["status"], "stopped");
+    let uri = status["structuredContent"]["itemsUri"].as_str().unwrap();
+    cx.update(|cx| assert_eq!(items(app.view.read(cx), uri)["status"], "stopped"));
+}
+
+#[gpui_kit::test]
+fn cancelling_a_tool_scan_does_not_stop_a_replacement_or_another_tab(cx: &mut TestAppContext) {
+    use super::context::{tool, tool_result};
+    use crate::context::mcp::tools::Operation;
+    use serde_json::json;
+    let app = open(cx, &[LOCAL]);
+    let calls = mock_analysis(&app, cx);
+    scan(&app, vec![]);
+    cx.run_until_parked();
+    let dir = tempfile::tempdir().unwrap();
+    let run = |args, cx: &mut TestAppContext| {
+        let prepared = tool("set_usage_analysis", args).unwrap();
+        cx.update_window(app.window.into(), |_, w, cx| {
+            app.view.update(cx, |v, cx| prepared.apply(v, w, cx))
+        })
+        .unwrap()
+    };
+    let first = run(json!({"paths":[dir.path()]}), cx);
+    let stale = first.target().unwrap();
+    let Operation::Usage { ref uri, .. } = first else {
+        panic!()
+    };
+    let (_, old) = calls.try_recv().unwrap();
+    let second = run(json!({"id":uri, "paths":[dir.path()]}), cx);
+    let cancel = second.target().unwrap();
+    let (_, pending) = calls.try_recv().unwrap();
+    let other = run(json!({"paths":[dir.path()]}), cx);
+    let (other_request, active) = calls.try_recv().unwrap();
+    let focused = cx.update(|cx| app.view.read(cx).tabs.active_id());
+    cx.update(|cx| app.view.update(cx, |v, cx| stale.cancel(v, cx)));
+    cx.run_until_parked();
+    assert_eq!(
+        tool_result(first)["structuredContent"]["status"],
+        "superseded"
+    );
+    assert!(old.is_closed());
+    assert!(!pending.is_closed() && !active.is_closed());
+    cx.update(|cx| app.view.update(cx, |v, cx| cancel.cancel(v, cx)));
+    cx.run_until_parked();
+    assert!(pending.is_closed());
+    assert!(!active.is_closed());
+    assert_eq!(
+        tool_result(second)["structuredContent"]["status"],
+        "stopped"
+    );
+    active
+        .try_send(complete(&other_request, 0, sample(321), vec![]))
+        .unwrap();
+    cx.run_until_parked();
+    assert_eq!(tool_result(other)["structuredContent"]["status"], "ready");
+    cx.update(|cx| {
+        let v = app.view.read(cx);
+        assert_eq!(v.tabs.active_id(), focused);
+        assert_eq!(v.tabs.ordered().len(), 3);
+    });
+}

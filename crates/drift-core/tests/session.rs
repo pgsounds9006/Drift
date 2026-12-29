@@ -648,3 +648,55 @@ fn malformed_events_and_exhausted_ids_never_partially_commit() {
     state.tabs[0].navigation_mut().unwrap().cursor = 4;
     rejected(&state, Action::CopyPath(Empty {}), Outcome::InvalidState);
 }
+
+#[test]
+fn collection_replacement_is_atomic_and_transient_tabs_do_not_shift_saved_positions() {
+    use drift_core::v1::{Collection, ItemKind, ItemTarget, ReplaceCollection};
+    let mut state = SessionState::default();
+    apply(&mut state, Action::OpenTab(location(LOCAL)));
+    let origin = state.active_tab_id;
+    let collection = Collection {
+        title: "검토".into(),
+        items: vec![ItemTarget {
+            path: Some(Representation::Text(LOCAL.into()).into()),
+            kind: ItemKind::Folder.into(),
+            ..Default::default()
+        }],
+    };
+    let replace = |tab_id| {
+        Action::ReplaceCollection(ReplaceCollection {
+            tab_id,
+            collection: Some(collection.clone()),
+        })
+    };
+    rejected(&state, replace(origin), Outcome::InvalidEvent);
+    rejected(
+        &state,
+        Action::OpenCollection(Default::default()),
+        Outcome::InvalidEvent,
+    );
+    assert!(apply(&mut state, Action::OpenCollection(collection.clone())).is_empty());
+    let tab = state.active_tab_id;
+    apply(&mut state, Action::OpenTab(location(SHARE)));
+    let other = state.active_tab_id;
+    apply(&mut state, replace(tab));
+    assert_eq!(state.active_tab_id, other);
+    assert!(state.tab(tab).unwrap().collection().unwrap().generation > tab);
+    apply(
+        &mut state,
+        Action::MoveTab(MoveTab {
+            tab_id: tab,
+            gap: 0,
+        }),
+    );
+    apply(&mut state, Action::ActivateTab(tab));
+    let restored = state.saved_tabs().resume().unwrap();
+    assert_eq!(restored.tabs.len(), 2);
+    assert_eq!(
+        restored.active_tab().unwrap().location(),
+        Some(&location(LOCAL))
+    );
+    apply(&mut state, Action::CloseTab(tab));
+    assert_eq!(state.active_tab_id, origin);
+    rejected(&state, replace(tab), Outcome::TabNotFound);
+}

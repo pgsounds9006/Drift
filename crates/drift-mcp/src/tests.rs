@@ -6,13 +6,14 @@ use tokio::{
     time::timeout,
 };
 
-// A replaceable application behind the same stdio session. The invented
-// definitions only exist here; production Drift exposes no callable tools.
+// A replaceable application behind the same stdio session. Only the fixture
+// knows these tool names and arguments.
 #[derive(Clone, Default)]
 struct Fixture {
     generation: Arc<AtomicUsize>,
     calls: Arc<AtomicUsize>,
     fixed_reply: Option<Reply<usize>>,
+    running: Arc<AtomicUsize>,
 }
 
 impl Fixture {
@@ -36,7 +37,7 @@ impl Application for Fixture {
         Some(self.generation.load(Ordering::SeqCst)).filter(|v| *v != 0)
     }
 
-    async fn exchange(&self, op: Operation) -> Reply<usize> {
+    async fn exchange(&self, op: Operation, progress: Option<Progress>) -> Reply<usize> {
         if let Some(reply) = &self.fixed_reply {
             return reply.clone();
         }
@@ -58,6 +59,27 @@ impl Application for Fixture {
                 } else {
                     let input: Value =
                         serde_json::from_slice(&call.arguments_json.unwrap()).unwrap();
+                    if input["word"] == "wait" {
+                        struct Running<'a>(&'a AtomicUsize);
+                        impl Drop for Running<'_> {
+                            fn drop(&mut self) {
+                                self.0.fetch_sub(1, Ordering::SeqCst);
+                            }
+                        }
+                        self.running.fetch_add(1, Ordering::SeqCst);
+                        let _running = Running(&self.running);
+                        for n in [0, 12] {
+                            if let Some(progress) = &progress {
+                                progress
+                                    .report(McpProgress {
+                                        progress: n,
+                                        message: format!("{n} entries"),
+                                    })
+                                    .await;
+                            }
+                            tokio::time::sleep(Duration::from_millis(1250)).await;
+                        }
+                    }
                     Outcome::Tool(bytes(
                         json!({"content":[{"type":"text", "text":input["word"]}]}),
                     ))
@@ -343,4 +365,72 @@ async fn modern_clients_receive_only_subscribed_changes_and_private_uncached_res
         .await;
     assert_eq!(reply["result"]["ttlMs"], 0, "{reply}");
     assert_eq!(reply["result"]["cacheScope"], "private");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_single_long_call_can_report_progress_without_delaying_other_reads() {
+    let app = Fixture::default();
+    app.show(1);
+    let mut client = app.client();
+    client.init().await;
+    let call = json!({"name":"fixture_1","arguments":{"word":"wait"}});
+    let mut params = call.clone();
+    params["_meta"] = json!({"progressToken":"scan"});
+    client
+        .send(json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":params}))
+        .await;
+
+    let started = client.next().await;
+    assert_eq!(started["method"], "notifications/progress");
+    assert_eq!(started["params"]["progressToken"], "scan");
+    assert_eq!(started["params"]["progress"], 0.0);
+    assert!(started["params"].get("total").is_none());
+
+    let read = client
+        .request(4, "resources/read", json!({"uri":"fixture://1/item"}))
+        .await;
+    assert_eq!(read["result"]["contents"][0]["text"], "fixture_1");
+    assert_eq!(app.running.load(Ordering::SeqCst), 1);
+    let next = client.next().await;
+    assert_eq!(next["params"]["progressToken"], "scan");
+    assert_eq!(next["params"]["progress"], 12.0);
+    assert_eq!(next["params"]["message"], "12 entries");
+    let result = client.next().await;
+    assert_eq!(result["id"], 3);
+    assert_eq!(result["result"]["content"][0]["text"], "wait");
+    assert_eq!(app.calls.load(Ordering::SeqCst), 1);
+
+    // Without a token the only outgoing message must be the terminal result.
+    let silent = client.request(5, "tools/call", call).await;
+    assert_eq!(silent["result"], result["result"]);
+    assert_eq!(app.calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancelling_one_call_drops_only_its_exchange_and_stops_its_notifications() {
+    let app = Fixture::default();
+    app.show(1);
+    let mut client = app.client();
+    client.init().await;
+    for id in [3, 4] {
+        client.send(json!({
+            "jsonrpc":"2.0","id":id,"method":"tools/call",
+            "params":{"name":"fixture_1","arguments":{"word":"wait"},"_meta":{"progressToken":id+100}}
+        })).await;
+        let start = client.next().await;
+        assert_eq!(start["params"]["progressToken"], id + 100);
+    }
+    assert_eq!(app.running.load(Ordering::SeqCst), 2);
+    client
+        .send(json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":3}}))
+        .await;
+    client.request(5, "ping", json!({})).await;
+    assert_eq!(app.running.load(Ordering::SeqCst), 1);
+    let update = client.next().await;
+    assert_eq!(update["params"]["progressToken"], 104);
+    assert_eq!(update["params"]["progress"], 12.0);
+    assert_eq!(client.next().await["id"], 4);
+    assert_eq!(app.running.load(Ordering::SeqCst), 0);
+    client.request(6, "ping", json!({})).await;
+    assert_eq!(app.calls.load(Ordering::SeqCst), 2);
 }
