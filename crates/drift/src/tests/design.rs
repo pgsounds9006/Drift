@@ -4,6 +4,132 @@ use drift_core::v1::preferences::{ColorMode, TabBackdrop};
 use gpui_kit::{WindowAppearance, component::ActiveTheme, rgb};
 
 #[gpui_kit::test]
+fn expanded_index_settings_start_with_an_inset_rule_and_have_no_closing_rule(
+    cx: &mut TestAppContext,
+) {
+    use crate::index::manager::Service;
+    let _commands = cx.update(|cx| Service::fixture(cx, LOCAL.into()));
+    let app = open(cx, &[LOCAL]);
+    cx.simulate_window_resize(app.window.into(), size(px(1080.), px(900.)));
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        w.click("settings", cx);
+        w.click("drift://settings/index", cx);
+        w.click("index-details", cx);
+        w.render_frame(cx);
+        let scale = w.scale_factor();
+        let header = w.find("index-details").bounds().scale(scale);
+        let quads = w.painted_quads();
+        for id in [
+            "index-watch",
+            "index-retain",
+            "index-collection-rules",
+            "index-search-rules",
+            "index-common-collection",
+            "index-common-search",
+        ] {
+            let point = w.find(id).bounds().center().scale(scale);
+            // GPUI paints straight borders as solid fills clipped to each edge.
+            let mut rules = quads.iter().filter(|q| {
+                q.bounds.contains(&point)
+                    && q.bounds.top() >= header.bottom()
+                    && q.bounds.size.width > header.size.width * 0.75
+                    && q.background.as_solid() == Some(cx.theme().border)
+            });
+            let row = rules
+                .next()
+                .unwrap_or_else(|| panic!("missing leading rule on {id}"));
+            assert_eq!(row.content_mask.bounds.top(), row.bounds.top(), "{id}");
+            assert_eq!(
+                row.content_mask.bounds.size.height,
+                px(1.).scale(scale),
+                "{id}"
+            );
+            assert!(rules.next().is_none(), "extra divider on {id}");
+            if id == "index-watch" {
+                assert!(row.bounds.left() > header.left());
+            }
+        }
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn checkboxes_keep_their_edge_and_switches_distinguish_on_from_off(cx: &mut TestAppContext) {
+    use crate::theme::tokens::{ControlColors, ICON_SIZE, SWITCH_KNOB_OFF, SWITCH_KNOB_ON};
+    let app = open(cx, &[LOCAL]);
+    cx.update_window(app.window.into(), |_, w, cx| {
+        cx.set_reduce_motion(true);
+        w.render_frame(cx);
+        w.click("settings", cx);
+        for mode in [WindowAppearance::Light, WindowAppearance::Dark] {
+            crate::theme::apply(mode, Some(rgb(0xe94280).into()), cx);
+            let colors = ControlColors::new(mode == WindowAppearance::Dark);
+            w.click("drift://settings/context-menu", cx);
+            let command = "menu-command:file-copy";
+            for _ in 0..2 {
+                w.hover("categories", cx);
+                w.render_frame(cx);
+                let row = w.find(command);
+                let checked = row.checked().unwrap();
+                let bounds = row.bounds().scale(w.scale_factor());
+                let quads = w.painted_quads();
+                let edge = quads
+                    .iter()
+                    .find(|q| {
+                        bounds.contains(&q.bounds.center())
+                            && q.bounds.size.width == ICON_SIZE.scale(w.scale_factor())
+                            && q.border_color == colors.check_border
+                            && q.border_widths.top.0 > 0.
+                    })
+                    .expect("checkbox must keep its neutral outline");
+                // GPUI paints the border and fill as separate quads.
+                assert!(!quads.iter().any(|q| q.bounds == edge.bounds
+                    && q.background.as_solid().is_some_and(|color| color.a > 0.)));
+                w.click(command, cx);
+                w.render_frame(cx);
+                assert_eq!(w.find(command).checked(), Some(!checked));
+            }
+            w.click("drift://settings/navigation", cx);
+            let id = "tab-numbers";
+            for _ in 0..2 {
+                w.hover("categories", cx);
+                w.render_frame(cx);
+                let switch = w.find(id);
+                let checked = switch.checked().unwrap();
+                let bounds = switch.bounds().scale(w.scale_factor());
+                let (fill, diameter) = if checked {
+                    (colors.knob, SWITCH_KNOB_ON)
+                } else {
+                    (colors.off, SWITCH_KNOB_OFF)
+                };
+                let quads = w.painted_quads();
+                let border = if checked { colors.on } else { colors.off };
+                assert!(
+                    quads
+                        .iter()
+                        .any(|q| q.bounds == bounds && q.border_color == border)
+                );
+                assert_eq!(
+                    quads
+                        .iter()
+                        .any(|q| q.bounds == bounds && q.background.as_solid() == Some(colors.on)),
+                    checked
+                );
+                assert!(quads.iter().any(|q| bounds.contains(&q.bounds.center())
+                    && q.bounds.size.width == diameter.scale(w.scale_factor())
+                    && q.background.as_solid() == Some(fill)
+                    && (q.bounds.center().x > bounds.center().x) == checked));
+                w.click(id, cx);
+                w.render_frame(cx);
+                assert_eq!(w.find(id).checked(), Some(!checked));
+            }
+        }
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn accent_field_fits_localized_label_and_color_at_every_scale(cx: &mut TestAppContext) {
     let app = open(cx, &[LOCAL]);
     cx.simulate_window_resize(app.window.into(), size(px(540.), px(560.)));

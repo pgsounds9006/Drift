@@ -587,7 +587,9 @@ fn live_index_refresh_keeps_the_viewport_and_only_the_same_object(cx: &mut TestA
     cx.run_until_parked();
     cx.update_window(app.window.into(), |_, w, cx| {
         w.render_frame(cx);
-        w.click(("result", 300usize), cx);
+        w.right_click(("result", 300usize), cx);
+        w.render_frame(cx);
+        assert!(app.view.read(cx).menu_session.is_some());
         app.view.update(cx, |v, cx| v.index_changed(true, cx));
         w.render_frame(cx);
         assert!(w.find(("result", 300usize)).selected().unwrap());
@@ -608,6 +610,12 @@ fn live_index_refresh_keeps_the_viewport_and_only_the_same_object(cx: &mut TestA
         cx.update_window(app.window.into(), |_, w, cx| {
             w.render_frame(cx);
             assert_eq!(w.find(("result", 301usize)).selected().unwrap(), !replaced);
+            let menu = app.view.read(cx).menu_session.as_ref();
+            assert_eq!(menu.is_some(), !replaced);
+            if let Some(menu) = menu {
+                assert!(menu.targets_row(|i| i == 301));
+                assert!(w.find("popup-menu").visible());
+            }
             let row = app
                 .view
                 .read(cx)
@@ -1071,6 +1079,55 @@ fn review_filter_refresh_does_not_retarget_a_click(cx: &mut TestAppContext) {
             );
         }
     }
+}
+
+#[gpui_kit::test]
+fn result_menu_opens_the_original_file_after_repeated_index_changes(cx: &mut TestAppContext) {
+    let app = open(cx, &[LOCAL]);
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.press("ctrl-p", cx);
+        w.render_frame(cx);
+        w.input("notes", cx);
+    })
+    .unwrap();
+    app.busy_after_ms(cx, 180);
+    let deliver = |cx: &mut TestAppContext, ids: &[u8]| {
+        let (req, tx) = app.searches.try_recv().unwrap();
+        let hits = ids
+            .iter()
+            .map(|&id| SearchHit {
+                object_id: vec![id],
+                ..hit(&format!(r"C:\notes-{id}.txt"), false)
+            })
+            .collect();
+        tx.try_send(page(&req, hits)).unwrap();
+        cx.run_until_parked();
+    };
+    deliver(cx, &[1, 2]);
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        w.right_click(("result", 1usize), cx);
+        w.render_frame(cx);
+    })
+    .unwrap();
+    for order in [[2, 1], [3, 2], [2, 3]] {
+        cx.update(|cx| app.view.update(cx, |v, cx| v.index_changed(true, cx)));
+        cx.run_until_parked();
+        deliver(cx, &order);
+    }
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        let label = app.view.read(cx).locale.text(text::MENU_OPEN);
+        let at = w.find_by_label(label).bounds().center();
+        w.click_at("popup-menu", at - w.find("popup-menu").bounds().origin, cx);
+        let (path, done) = app.opened.try_recv().unwrap();
+        assert_eq!(path, PathBuf::from(r"C:\notes-2.txt"));
+        assert!(app.view.read(cx).feedback.busy());
+        done.try_send(ActionResult::completed()).unwrap();
+    })
+    .unwrap();
+    assert!(app.busy_after_ms(cx, 100));
+    assert!(!app.busy_after_ms(cx, 500));
 }
 
 #[gpui_kit::test]

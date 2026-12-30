@@ -282,7 +282,7 @@ impl Explorer {
                         Editor::Toggle(checked) => switch_row(
                             label,
                             None,
-                            Switch::new(id).checked(checked).on_change(cx.listener(
+                            Switch::new(id, checked).on_change(cx.listener(
                                 move |this, &checked, _, cx| {
                                     this.set_design(spec, u32::from(checked), cx);
                                 },

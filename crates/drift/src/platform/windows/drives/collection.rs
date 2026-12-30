@@ -3,7 +3,7 @@ use std::{
     fs::{File, OpenOptions},
     mem::offset_of,
     os::windows::{fs::OpenOptionsExt, io::AsRawHandle},
-    path::Path,
+    path::{Component, Path, Prefix},
     ptr,
 };
 use windows_sys::Win32::Storage::FileSystem::IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS;
@@ -15,15 +15,44 @@ use windows_sys::Win32::System::{
     },
 };
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct IndexDrive {
-    pub disk: Option<u32>,
-    pub parallel: bool,
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) enum IndexDrive {
+    Disk {
+        number: u32,
+        parallel: bool,
+    },
+    Server(String),
+    #[default]
+    Unknown,
 }
 
 impl IndexDrive {
     pub fn letter(path: &Path) -> Option<u8> {
         super::letter(path)
+    }
+
+    // Use only the spelling in the registration. No name resolution or
+    // network requests on the manager thread.
+    pub fn unc(path: &Path) -> Self {
+        if let Some(Component::Prefix(prefix)) = path.components().next()
+            && let Prefix::UNC(host, share) | Prefix::VerbatimUNC(host, share) = prefix.kind()
+            && !share.is_empty()
+            && let Some(host) = host.to_str()
+            && !host.is_empty()
+        {
+            return Self::Server(host.to_lowercase());
+        }
+        Self::Unknown
+    }
+
+    pub fn conflicts(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Disk { number: a, .. }, Self::Disk { number: b, .. }) => a == b,
+            (Self::Disk { .. }, _) | (_, Self::Disk { .. }) => false,
+            (Self::Server(a), Self::Server(b)) => a == b,
+            // An unidentified drive letter could map to any of the shares.
+            _ => true,
+        }
     }
 
     // A disconnected mapping can block even GetDriveType. Call on a worker.
@@ -58,8 +87,8 @@ impl IndexDrive {
         if ok == 0 || bytes < size_of_val(&extents) as u32 || extents.NumberOfDiskExtents != 1 {
             return Self::default();
         }
-        Self {
-            disk: Some(extents.Extents[0].DiskNumber),
+        Self::Disk {
+            number: extents.Extents[0].DiskNumber,
             parallel: no_seek_penalty(&volume),
         }
     }

@@ -6,13 +6,13 @@ use crate::{
     index::manager::{Command, Service},
     localization::text,
     platform,
-    theme::{StateLayers, tokens::*},
+    theme::tokens::*,
+    view::controls::Checkbox,
 };
 use gpui_kit::{
     component::{
         ActiveTheme, Disableable, Sizable,
         button::{Button, ButtonVariants},
-        checkbox::Checkbox,
         scroll::ScrollableElement,
     },
     prelude::*,
@@ -142,7 +142,7 @@ impl Choice {
     pub fn draw(&self, live: &Explorer, window: &Window, cx: &Context<Workspace>) -> Div {
         let locale = live.locale;
         let theme = cx.theme();
-        let layers = StateLayers::new(theme.is_dark());
+
         let radius = live.settings.resolved_design().row_radius;
         let selectable = self.disks.iter().any(|d| !d.covered);
         let checked = self.disks.iter().any(|d| d.selected && !d.covered);
@@ -161,17 +161,13 @@ impl Choice {
                     .and_then(|letter| live.host.places.drive(*letter))
                     .and_then(|info| info.label.as_deref())
                     .map_or_else(|| path.clone(), |label| format!("{path}   {label}"));
-                Checkbox::new(("index-disk", at))
+                Checkbox::new(("index-disk", at), disk.selected)
                     .w_full()
                     .min_h(ROW_HEIGHT)
                     .px(PANE_INSET)
-                    .small()
                     .rounded(radius)
-                    .hover(|s| s.bg(layers.hover))
-                    .active(|s| s.bg(layers.pressed))
                     .accessibility_label(label.clone())
                     .disabled(disk.covered || pending)
-                    .checked(disk.selected)
                     .child(div().flex_1().min_w_0().truncate().body_text().child(label))
                     .when(disk.covered, |row| {
                         row.child(

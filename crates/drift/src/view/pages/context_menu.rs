@@ -1,9 +1,17 @@
 use super::*;
+use crate::view::controls::Checkbox;
 use crate::{
     menu::{RowIcon, builtin_icon, command_visible},
     settings::MenuTab,
 };
-use gpui_kit::component::checkbox::Checkbox;
+
+const EXTENSION_ROW: &str = "extension-row";
+const INDENT: Pixels = px(20.);
+const REMOVE_SIZE: Pixels = px(24.);
+
+fn indent(depth: usize) -> Pixels {
+    INDENT * depth.min(8) as f32
+}
 
 fn empty_message(locale: Locale, p: Palette) -> Div {
     div()
@@ -76,7 +84,27 @@ impl Explorer {
                     .text_color(p.dim)
                     .child(locale.text(text::SETTINGS_MENU_HINT)),
             )
-            .child(tabs);
+            .child(
+                horizontal()
+                    .flex_wrap()
+                    .justify_between()
+                    .gap(INSET)
+                    .child(tabs)
+                    .when(settings.tab == MenuTab::Extensions, |bar| {
+                        bar.child(
+                            Button::new("menu-clear")
+                                .small()
+                                .ghost()
+                                .mt(INSET)
+                                .label(locale.text(text::SETTINGS_MENU_CLEAR))
+                                .tooltip(locale.text(text::SETTINGS_MENU_CLEAR_HINT))
+                                .disabled(settings.is_empty())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.settings.context_menu.forget(None, cx);
+                                })),
+                        )
+                    }),
+            );
 
         let matches = |label: &str| label.to_lowercase().contains(&query);
         match settings.tab {
@@ -104,6 +132,34 @@ impl Explorer {
             }
             MenuTab::Extensions => {
                 let mut rows = settings.extensions(locale);
+                // Measure the unfiltered tree once per visit. Removing the longest
+                // title must not move the next remove button under the pointer.
+                let width = match settings.column_width.get() {
+                    Some((lang, scale, width)) if lang == locale && scale == p.zoom => width,
+                    _ => {
+                        let longest = rows
+                            .iter()
+                            .map(|row| {
+                                let arrow = if row.submenu {
+                                    ICON_SIZE * p.zoom + ICON_GAP
+                                } else {
+                                    px(0.)
+                                };
+                                label_width(window, row.label.clone().into(), BODY_SIZE).ceil()
+                                    + indent(row.depth) * p.zoom
+                                    + arrow
+                            })
+                            .max()
+                            .unwrap_or_default();
+                        let width = longest
+                            + (ICON_SIZE * 2. + REMOVE_SIZE + GROUP_GAP) * p.zoom
+                            + INSET * 2.
+                            + GROUP_GAP
+                            + ICON_GAP;
+                        settings.column_width.set(Some((locale, p.zoom, width)));
+                        width
+                    }
+                };
                 if !query.is_empty() {
                     // Keep the ancestors of a matching child for context.
                     let mut depth = None;
@@ -142,9 +198,19 @@ impl Explorer {
                     content = content.child(div().flex().flex_col().children(
                         rows.into_iter().map(|extension| {
                             let icon = settings.extension_icon(&extension);
-                            div()
-                                .w_full()
-                                .pl(scaled(px(20.) * extension.depth.min(8) as f32))
+                            let record = extension.record_key();
+                            let id = SharedString::from(format!(
+                                "menu-forget:{}:{}",
+                                record.0,
+                                record.1.as_deref().unwrap_or_default()
+                            ));
+                            let remove = locale.text(text::SETTINGS_MENU_FORGET);
+                            horizontal()
+                                .group(EXTENSION_ROW)
+                                .w(width)
+                                .max_w_full()
+                                .gap(scaled(GROUP_GAP))
+                                .pl(scaled(indent(extension.depth)))
                                 .child(
                                     self.menu_checkbox(
                                         extension.key,
@@ -154,7 +220,29 @@ impl Explorer {
                                         p,
                                         cx,
                                     )
-                                    .w_full(),
+                                    .min_w_0()
+                                    .flex_1(),
+                                )
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .size(scaled(REMOVE_SIZE))
+                                        .invisible()
+                                        .group_hover(EXTENSION_ROW, |row| row.visible())
+                                        .child(
+                                            Button::new(id)
+                                                .ghost()
+                                                .xsmall()
+                                                .size(scaled(REMOVE_SIZE))
+                                                .icon(IconName::Close)
+                                                .accessibility_label(remove)
+                                                .tooltip(remove)
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.settings
+                                                        .context_menu
+                                                        .forget(Some(record.clone()), cx);
+                                                })),
+                                        ),
                                 )
                         }),
                     ));
@@ -167,6 +255,7 @@ impl Explorer {
     fn select_menu_tab(&mut self, tab: MenuTab, cx: &mut Context<Self>) {
         if self.settings.context_menu.tab != tab {
             self.settings.context_menu.tab = tab;
+            self.settings.context_menu.column_width.set(None);
             cx.notify();
         }
     }
@@ -192,8 +281,7 @@ impl Explorer {
         let icon_id = SharedString::from(format!("menu-icon:{key}:{label}"));
         let arrow_id = SharedString::from(format!("menu-submenu:{key}:{label}"));
         let ambiguous = self.locale.text(text::SETTINGS_MENU_AMBIGUOUS);
-        Checkbox::new(SharedString::from(id))
-            .checked(checked)
+        Checkbox::new(SharedString::from(id), checked)
             .disabled(locked)
             .accessibility_label(label.clone())
             .min_h(ROW_HEIGHT * p.zoom)
@@ -239,11 +327,9 @@ impl Explorer {
                     }),
             )
             .when(!locked, |row| {
-                row.hover(|style| style.bg(p.states.hover))
-                    .active(|style| style.bg(p.states.pressed))
-                    .on_change(cx.listener(move |this, &visible, _, cx| {
-                        this.set_menu_visible(&key, visible, cx)
-                    }))
+                row.on_change(cx.listener(move |this, &visible, _, cx| {
+                    this.set_menu_visible(&key, visible, cx)
+                }))
             })
     }
 }

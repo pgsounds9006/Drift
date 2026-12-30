@@ -829,12 +829,13 @@ fn index_page_routes_folder_selection_and_confirms_only_index_deletion(cx: &mut 
             cx.global_mut::<Service>().publish(state.clone());
             w.refresh();
             w.render_frame(cx);
+            assert!(w.try_find("index-summary").is_none());
             let expected = if queued {
-                text::index_search_ready(locale, "42".to_owned())
+                locale.text(text::INDEX_QUEUED).to_owned()
             } else {
                 text::index_verified(locale, "42".to_owned())
             };
-            assert_eq!(w.find("index-summary").label(), Some(expected.as_str()));
+            assert!(w.find("index-details").label().unwrap().contains(&format!("\n{expected}  ·  ")));
         }
         assert!(commands.try_recv().is_err());
         w.click("index-common-search", cx);
@@ -1149,7 +1150,13 @@ fn index_watch_refresh_keeps_counts_without_listing_omissions(cx: &mut TestAppCo
                 cx.global_mut::<Service>().publish(state.clone());
                 w.refresh();
                 w.render_frame(cx);
-                assert_eq!(w.find("index-summary").label(), Some(expected.as_str()));
+                assert!(w.try_find("index-summary").is_none());
+                assert!(
+                    w.find("index-details")
+                        .label()
+                        .unwrap()
+                        .contains(&format!("\n{expected}  ·  "))
+                );
                 let row = w.find("index-details").bounds();
                 assert_eq!(*bounds.get_or_insert(row), row);
                 assert!(w.try_find("index-excluded").is_none());
@@ -1163,9 +1170,7 @@ fn index_watch_refresh_keeps_counts_without_listing_omissions(cx: &mut TestAppCo
             let label = w.find("index-details").label().unwrap().to_owned();
             let locale = app.view.read(cx).locale;
             assert!(label.contains(&expected));
-            for key in [text::INDEX_CURRENT, text::FOLDER_ACCESS_DENIED] {
-                assert!(!label.contains(locale.text(key)));
-            }
+            assert!(!label.contains(locale.text(text::FOLDER_ACCESS_DENIED)));
             assert_eq!(
                 cx.global::<Service>().state().locations[0]
                     .omissions()
@@ -1174,6 +1179,18 @@ fn index_watch_refresh_keeps_counts_without_listing_omissions(cx: &mut TestAppCo
             );
             w.click("index-details", cx);
             w.render_frame(cx);
+            state.locations[0].watching = false;
+            for enabled in [true, false] {
+                state.locations[0].refresh.watch_changes = enabled;
+                cx.global_mut::<Service>().publish(state.clone());
+                w.refresh();
+                w.render_frame(cx);
+                let label = w.find("index-details").label().unwrap().to_owned();
+                assert_eq!(label.contains(locale.text(text::INDEX_NO_WATCH)), enabled);
+                assert!(label.contains(&expected));
+            }
+            state.locations[0].refresh.watch_changes = true;
+            state.locations[0].watching = true;
         }
     })
     .unwrap();

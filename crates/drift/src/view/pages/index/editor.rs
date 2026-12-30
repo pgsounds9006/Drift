@@ -1,8 +1,9 @@
 //! Editors keep their draft local to a single opening. Submit against the
 //! revision that was displayed, even if another window changes the settings.
 use super::*;
+use crate::view::controls::Checkbox;
 use drift_core::v1::{IndexNameRules, IndexRules};
-use gpui_kit::component::{WindowExt, checkbox::Checkbox};
+use gpui_kit::component::WindowExt;
 use std::{cell::Cell, path::PathBuf, rc::Rc};
 
 fn field(initial: String, window: &mut Window, cx: &mut App) -> Entity<InputState> {
@@ -220,14 +221,12 @@ pub(super) fn rules(
             let summary = rules
                 .and_then(|r| range.field(r))
                 .map(|rules| pattern_summary(locale, rules));
-            let row = div()
+            let row = setting_item(div(), p)
                 .min_w_0()
                 .flex()
                 .flex_col()
                 .py(PANE_INSET)
                 .gap(INSET)
-                .border_b_1()
-                .border_color(p.line)
                 .child(
                     horizontal()
                         .flex_wrap()
@@ -521,10 +520,8 @@ impl Draft {
                     ),
                 ]
                 .map(|(id, label, checked)| {
-                    Checkbox::new(id)
-                        .small()
+                    Checkbox::new(id, checked.get())
                         .label(locale.text(label))
-                        .checked(checked.get())
                         .on_change(move |&enabled, window, _| {
                             checked.set(enabled);
                             window.refresh();

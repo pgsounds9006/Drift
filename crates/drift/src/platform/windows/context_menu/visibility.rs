@@ -1,7 +1,11 @@
 //! Presentation only. A normalized title must never become a native verb,
 //! a prediction or a way to execute a cached command.
 use super::*;
-use std::collections::HashSet;
+use std::{
+    collections::HashSet,
+    path::{Component, Prefix},
+    sync::OnceLock,
+};
 
 const FILE: &str = "{filename}";
 const FOLDER: &str = "{folder}";
@@ -21,12 +25,75 @@ struct Caption {
 
 // Bound the work on the first popup for a large selection. The native request
 // still gets all its items; skip recording when we cannot redact all names.
-pub(super) struct Names(Option<Vec<(String, Part)>>);
+#[derive(Default)]
+pub(super) struct Names {
+    original: Option<Vec<(String, Part)>>,
+    with_target: OnceLock<Vec<(String, Part)>>,
+}
+
+fn leaf(path: &Path) -> Option<&std::ffi::OsStr> {
+    path.file_name().or_else(|| {
+        let mut parts = path.components();
+        let Component::Prefix(prefix) = parts.next()? else {
+            return None;
+        };
+        match prefix.kind() {
+            Prefix::UNC(_, share) | Prefix::VerbatimUNC(_, share)
+                if !share.is_empty() && parts.all(|c| c == Component::RootDir) =>
+            {
+                Some(share)
+            }
+            _ => None,
+        }
+    })
+}
+
+fn add_path(names: &mut Vec<(String, Part)>, path: &Path, file: bool) {
+    if let Some(name) = leaf(path)
+        && (!file || path.extension().is_some())
+    {
+        names.push((
+            name.to_string_lossy().to_lowercase(),
+            if file { Part::File } else { Part::Folder },
+        ));
+    }
+    if file && let Some(stem) = path.file_stem() {
+        names.push((stem.to_string_lossy().to_lowercase(), Part::Stem));
+    }
+}
+
+fn longest_first(names: &mut Vec<(String, Part)>) {
+    names.sort_unstable_by(|a, b| b.0.len().cmp(&a.0.len()).then(a.cmp(b)));
+    names.dedup();
+}
+
+// Only on the Classic STA. Read the stored path without resolving, following
+// or opening the destination (which may be on an unavailable network).
+fn shortcut_target(path: &Path) -> windows::core::Result<(PathBuf, bool)> {
+    use windows::Win32::{
+        Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, WIN32_FIND_DATAW},
+        System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, IPersistFile, STGM_READ},
+    };
+    let source = windows::core::HSTRING::from(path.as_os_str());
+    let mut buffer = vec![0u16; 32768];
+    let mut data = WIN32_FIND_DATAW::default();
+    // SAFETY: The STA owns the Shell link and both buffers live through GetPath.
+    unsafe {
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
+        link.cast::<IPersistFile>()?.Load(&source, STGM_READ)?;
+        link.GetPath(&mut buffer, &mut data, SLGP_RAWPATH.0 as u32)?;
+    }
+    let len = buffer.iter().position(|&c| c == 0).unwrap_or(buffer.len());
+    let path = PathBuf::from(String::from_utf16_lossy(&buffer[..len]));
+    let file =
+        data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 == 0 && path.file_name().is_some();
+    Ok((path, file))
+}
 
 impl Names {
     pub(super) fn new(query: &Query) -> Self {
         if query.items.len() > 128 {
-            return Self(None);
+            return Self::default();
         }
         let mut names = Vec::new();
         // An archive created from a group commonly uses its parent directory.
@@ -36,31 +103,36 @@ impl Names {
                 .items
                 .first()
                 .and_then(|(p, _)| p.parent())
-                .and_then(Path::file_name)
+                .and_then(leaf)
         {
             names.push((parent.to_string_lossy().to_lowercase(), Part::Folder));
         }
         for (path, kind) in &query.items {
-            let file = *kind == MenuKind::File;
-            if let Some(name) = path.file_name()
-                && (!file || path.extension().is_some())
-            {
-                names.push((
-                    name.to_string_lossy().to_lowercase(),
-                    if file { Part::File } else { Part::Folder },
-                ));
-            }
-            if file && let Some(stem) = path.file_stem() {
-                names.push((stem.to_string_lossy().to_lowercase(), Part::Stem));
-            }
+            add_path(&mut names, path, *kind == MenuKind::File);
         }
-        names.sort_unstable_by(|a, b| b.0.len().cmp(&a.0.len()).then(a.cmp(b)));
-        names.dedup();
-        Self(Some(names))
+        longest_first(&mut names);
+        Self {
+            original: Some(names),
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn read_shortcut(&self, query: &Query) {
+        if let [(path, MenuKind::File)] = query.items.as_slice()
+            && path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("lnk"))
+            && let Ok((target, file)) = shortcut_target(path)
+            && let Some(mut names) = self.original.clone()
+        {
+            add_path(&mut names, &target, file);
+            longest_first(&mut names);
+            let _ = self.with_target.set(names);
+        }
     }
 
     fn template(&self, label: &str) -> Option<Caption> {
-        let names = self.0.as_ref()?;
+        let names = self.with_target.get().or(self.original.as_ref())?;
         if label.trim().is_empty() || label.len() > 512 || label.chars().any(char::is_control) {
             return None;
         }
@@ -77,6 +149,15 @@ impl Names {
         let mut start = 0;
         for (i, _) in lower.char_indices() {
             if i < start || lower[..i].ends_with(char::is_alphanumeric) {
+                continue;
+            }
+            // Archive tools may shorten the proposed output with an ellipsis.
+            // Only consume it when a real input has that prefix and a suffix
+            // follows it. Leave ordinary menu ellipses alone.
+            if let Some((len, part)) = shortened_output(&lower[i..], names) {
+                title.push_str(label.get(start..i)?);
+                title.push_str(if part == Part::Folder { FOLDER } else { FILE });
+                start = i + len;
                 continue;
             }
             if let Some((name, part)) = names.iter().find(|(name, _)| {
@@ -97,6 +178,9 @@ impl Names {
             }
         }
         title.push_str(label.get(start..)?);
+        if uncertain_output(&title) {
+            return None;
+        }
         // Allow a destination such as "Extract to {filename}\" but never
         // keep a directory or a complete output path in the settings list.
         let plain = title.replace("{filename}\\", "").replace("{folder}\\", "");
@@ -136,6 +220,50 @@ impl Names {
         };
         (key, if lookup_only { String::new() } else { label })
     }
+}
+
+fn shortened_output(text: &str, names: &[(String, Part)]) -> Option<(usize, Part)> {
+    for dots in ["...", "…"] {
+        let Some((prefix, tail)) = text.split_once(dots) else {
+            continue;
+        };
+        if !tail.starts_with('.') || !output_name("", tail) || prefix.chars().count() < 4 {
+            continue;
+        }
+        let mut matches = names
+            .iter()
+            .filter(|(name, _)| name.len() > prefix.len() && name.starts_with(prefix));
+        let (_, part) = matches.next()?;
+        if matches.any(|(_, other)| (*other == Part::Folder) != (*part == Part::Folder)) {
+            return None;
+        }
+        return Some((prefix.len() + dots.len(), *part));
+    }
+    None
+}
+
+pub(super) fn uncertain_output(title: &str) -> bool {
+    // Unmatched ellipses before an extension, or literal quoted archive
+    // names, can expose transformed names even when the link can't be read.
+    // Keep the fixed new-archive command separate from the selection.
+    if ["....", "…."].iter().any(|marker| {
+        title
+            .split_once(marker)
+            .is_some_and(|(_, tail)| tail.starts_with(char::is_alphanumeric))
+    }) {
+        return true;
+    }
+    title.split('"').skip(1).step_by(2).any(|quoted| {
+        let Some((stem, ext)) = quoted.rsplit_once('.') else {
+            return false;
+        };
+        matches!(
+            ext.to_ascii_lowercase().as_str(),
+            "zip" | "7z" | "rar" | "tar" | "gz"
+        ) && !matches!(stem, "새 압축" | "New archive")
+            && !stem.contains(FILE)
+            && !stem.contains(FOLDER)
+    })
 }
 
 fn output_name(before: &str, after: &str) -> bool {
@@ -253,6 +381,78 @@ mod tests {
         assert_eq!(
             group.describe(&caption("RÉSUMÉ.PDF, 원본 → 자료.zip")).1,
             "{filename}, {folder} → {folder}.zip"
+        );
+    }
+
+    #[test]
+    fn archive_captions_follow_stored_shortcut_targets_and_shared_roots() {
+        use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, IPersistFile};
+        let _sta = Apartment::new().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Google Chrome.lnk");
+        let target = dir.path().join("chrome.exe");
+        std::fs::write(&target, []).unwrap();
+        // SAFETY: Test-owned Shell link and paths on an initialized apartment.
+        unsafe {
+            let link: IShellLinkW =
+                CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).unwrap();
+            link.SetPath(&windows::core::HSTRING::from(target.as_os_str()))
+                .unwrap();
+            link.cast::<IPersistFile>()
+                .unwrap()
+                .Save(&windows::core::HSTRING::from(path.as_os_str()), true)
+                .unwrap();
+        }
+        let query = Query {
+            kind: MenuKind::File,
+            extended: false,
+            items: vec![(path, MenuKind::File)],
+        };
+        let link = Names::new(&query);
+        let archive = |name: &str| Hint {
+            label: format!("\"{name}.zip\"으로 압축하기"),
+            ..Default::default()
+        };
+        let chrome = archive("chrome");
+        assert_eq!(link.describe(&chrome), Default::default());
+        assert_eq!(
+            link.describe(&Hint {
+                label: "Add to \"unknown.7z\"".into(),
+                ..Default::default()
+            }),
+            Default::default()
+        );
+        link.read_shortcut(&query);
+        assert_eq!(
+            link.describe(&chrome),
+            names("chrome.exe", MenuKind::File).describe(&chrome)
+        );
+        assert_eq!(link.describe(&chrome).1, "\"{filename}.zip\"으로 압축하기");
+        let fixed = archive("새 압축");
+        assert_eq!(link.describe(&fixed).1, fixed.label);
+        for (path, name) in [
+            (r"\\server\amsys", "amsys"),
+            (r"\\?\UNC\server\amsys\", "amsys"),
+            (
+                "agent-plugin.designcenter-runtime",
+                "agent-plugin.designcenter-run...",
+            ),
+            ("한글 폴더 이름이 길 때", "한글 폴더…"),
+        ] {
+            let folder = names(path, MenuKind::Folder);
+            assert_eq!(
+                folder.describe(&archive(name)).1,
+                "\"{folder}.zip\"으로 압축하기"
+            );
+            assert_eq!(folder.describe(&archive("unknown...")), Default::default());
+        }
+        let unidentified = Hint {
+            identity: Some(Identity::Classic("archive".into())),
+            ..archive("unknown")
+        };
+        assert_eq!(
+            link.describe(&unidentified),
+            ("classic:archive".into(), String::new())
         );
     }
 

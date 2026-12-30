@@ -304,13 +304,37 @@ impl Reader {
             .access_mode(FILE_READ_ATTRIBUTES.0 | FILE_LIST_DIRECTORY.0)
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0)
             .open(path)?;
-        let meta = file.metadata()?;
-        if !meta.is_dir() || unsafe_to_enter(meta.file_attributes()) {
+        let format = *self.format.get_or_insert_with(|| format(path));
+        let (parent, attributes, created, written) = match format {
+            // The 64-bit ID query already returns all three metadata fields.
+            // Avoid a separate metadata request for every folder on a share.
+            Format::Both => {
+                let (key, info) = super::basic_info(&file)?;
+                let ticks = |t: windows::Win32::Foundation::FILETIME| {
+                    (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime)
+                };
+                (
+                    key,
+                    info.dwFileAttributes,
+                    ticks(info.ftCreationTime),
+                    ticks(info.ftLastWriteTime),
+                )
+            }
+            Format::Extended => {
+                let meta = file.metadata()?;
+                let key = id(&file, format).ok_or(io::ErrorKind::Unsupported)?;
+                (
+                    key,
+                    meta.file_attributes(),
+                    meta.creation_time(),
+                    meta.last_write_time(),
+                )
+            }
+        };
+        if !platform::entry_attributes(attributes).directory || unsafe_to_enter(attributes) {
             return Err(io::ErrorKind::Unsupported.into());
         }
-        let format = *self.format.get_or_insert_with(|| format(path));
-        let parent = id(&file, format).ok_or(io::ErrorKind::Unsupported)?;
-        let found = token(parent.volume, &parent.value, meta.creation_time());
+        let found = token(parent.volume, &parent.value, created);
         if let Some(expected) = expected.or(self.root.as_deref()) {
             if found != expected {
                 return Err(io::ErrorKind::InvalidData.into());
@@ -320,9 +344,29 @@ impl Reader {
         }
         self.buffer.resize(64 * 1024, 0);
         let first = read(&file, parent.format, &mut self.buffer)?;
-        let modified = (meta.last_write_time() / 10_000) as i64 - 11_644_473_600_000;
+        let modified = (written / 10_000) as i64 - 11_644_473_600_000;
         Ok((file, parent, first, modified))
     }
+}
+
+#[test]
+fn share_format_preserves_directory_identity_and_timestamps() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path();
+    fs::write(path.join("entry"), b"data").unwrap();
+    let expected = read_root_token(path, Format::Both).unwrap();
+    let modified = fs::metadata(path).unwrap().last_write_time();
+    let mut reader = Reader {
+        format: Some(Format::Both),
+        ..Default::default()
+    };
+    let (stamp, rows) = reader.directory(path, Some(&expected)).unwrap();
+    assert_eq!(stamp, (modified / 10_000) as i64 - 11_644_473_600_000);
+    assert_eq!(rows.collect::<io::Result<Vec<_>>>().unwrap().len(), 1);
+    assert!(matches!(
+        reader.directory(path, Some(&[0; 32])),
+        Err(error) if error.kind() == io::ErrorKind::InvalidData
+    ));
 }
 
 // Keep only affected parents. No timer, metadata reads or index mutations on

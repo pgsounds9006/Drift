@@ -1,7 +1,7 @@
 //! The catalog remembers what the shell offered. Only the user's explicit
 //! visibility choices belong in config.toml.
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{HashMap, HashSet},
     sync::Arc,
 };
@@ -20,9 +20,9 @@ use drift_core::{
         menu_item::Icon as MenuIcon,
     },
 };
-use gpui_kit::{Context, Task};
+use gpui_kit::{Context, Pixels, Task};
 
-type EntryKey = (String, Option<String>);
+pub(crate) type EntryKey = (String, Option<String>);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum MenuTab {
@@ -39,6 +39,12 @@ pub(crate) struct Extension<'a> {
     entry: &'a Entry,
 }
 
+impl Extension<'_> {
+    pub(crate) fn record_key(&self) -> EntryKey {
+        entry_key(self.entry)
+    }
+}
+
 struct CachedIcon {
     bitmap: Option<MenuBitmap>,
     submenu: bool,
@@ -52,6 +58,7 @@ pub(crate) struct ContextMenu {
     sync: Option<Task<()>>,
     pending_icons: HashSet<EntryKey>,
     icons: RefCell<HashMap<EntryKey, CachedIcon>>,
+    pub(crate) column_width: Cell<Option<(Locale, f32, Pixels)>>,
     pub(crate) failed: bool,
     pub(crate) tab: MenuTab,
 }
@@ -82,6 +89,11 @@ fn valid(catalog: &MenuCatalog) -> bool {
 // it cannot enter the hidden list, even when the user clicks its label.
 fn merge(catalog: &mut MenuCatalog, additions: &[Entry]) {
     for entry in additions {
+        if !entry.parent_key.is_empty()
+            && !catalog.entries.iter().any(|e| e.key == entry.parent_key)
+        {
+            continue;
+        }
         if let Some(previous) = catalog
             .entries
             .iter_mut()
@@ -99,6 +111,33 @@ fn merge(catalog: &mut MenuCatalog, additions: &[Entry]) {
             catalog.entries.push(entry.clone());
         }
     }
+}
+
+fn forget(catalog: &mut MenuCatalog, key: Option<&EntryKey>) {
+    let Some(key) = key else {
+        catalog.entries.clear();
+        return;
+    };
+    if key.0.is_empty() {
+        catalog.entries.retain(|e| !matches_key(e, key));
+        return;
+    }
+    // Descendants may precede their parent in a catalog merged from other windows.
+    let mut removed = HashSet::from([key.0.clone()]);
+    loop {
+        let before = removed.len();
+        for entry in &catalog.entries {
+            if !entry.key.is_empty() && removed.contains(&entry.parent_key) {
+                removed.insert(entry.key.clone());
+            }
+        }
+        if removed.len() == before {
+            break;
+        }
+    }
+    catalog
+        .entries
+        .retain(|e| !removed.contains(&e.key) && !removed.contains(&e.parent_key));
 }
 
 fn confirmed_bitmap(row: &MenuItem) -> Option<MenuBitmap> {
@@ -143,7 +182,21 @@ fn resolve_icons(jobs: Vec<(EntryKey, MenuChoice, Arc<dyn MenuActions>)>, cx: &C
                 }
             }
             if !additions.is_empty() {
-                menu.sync(additions, cx);
+                // A late icon from another window must not recreate a forgotten row.
+                menu.edit(
+                    move |latest| {
+                        for entry in additions {
+                            let key = entry_key(&entry);
+                            if let Some(old) =
+                                latest.entries.iter_mut().find(|e| matches_key(e, &key))
+                                && is_submenu(old) == is_submenu(&entry)
+                            {
+                                old.icon = entry.icon;
+                            }
+                        }
+                    },
+                    cx,
+                );
                 if view.page == Some(InternalPage::ContextMenu) {
                     cx.notify();
                 }
@@ -160,6 +213,10 @@ fn is_submenu(entry: &Entry) -> bool {
 }
 
 impl ContextMenu {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.known.entries.is_empty()
+    }
+
     // A disk preview may predate the background resource lookup. Reuse
     // only previously confirmed artwork, never a choice or an action.
     pub(crate) fn restore_icons(&self, rows: &mut [MenuItem]) {
@@ -284,7 +341,7 @@ impl ContextMenu {
             }
         }
         if !additions.is_empty() {
-            self.sync(additions, cx);
+            self.edit(move |latest| merge(latest, &additions), cx);
         }
         if !pending.is_empty() {
             resolve_icons(pending, cx);
@@ -293,13 +350,17 @@ impl ContextMenu {
 
     // Queue only new observations. An empty edit on page entry also picks up
     // other windows' commands, without doing any disk I/O while painting.
-    fn sync(&mut self, additions: Vec<Entry>, cx: &Context<Explorer>) {
+    fn edit(
+        &mut self,
+        change: impl FnOnce(&mut MenuCatalog) + Send + 'static,
+        cx: &Context<Explorer>,
+    ) {
         let Some(file) = &mut self.file else { return };
         let reply = file.edit(move |latest| {
             if !valid(latest) {
                 return Err(ActionError::InvalidData);
             }
-            merge(latest, &additions);
+            change(latest);
             Ok(())
         });
         #[cfg(test)]
@@ -313,6 +374,9 @@ impl ContextMenu {
                 let menu = &mut view.settings.context_menu;
                 menu.failed = result.is_err();
                 if let Ok(known) = result {
+                    if known.entries.len() > menu.known.entries.len() {
+                        menu.column_width.set(None);
+                    }
                     menu.known = known;
                 }
                 if view.page == Some(InternalPage::ContextMenu) {
@@ -387,7 +451,15 @@ impl ContextMenu {
     }
 
     pub(super) fn refresh(&mut self, cx: &Context<Explorer>) {
-        self.sync(Vec::new(), cx);
+        self.column_width.set(None);
+        self.edit(|_| {}, cx);
+    }
+
+    pub(crate) fn forget(&mut self, key: Option<EntryKey>, cx: &mut Context<Explorer>) {
+        forget(&mut self.known, key.as_ref());
+        self.icons.get_mut().clear();
+        self.edit(move |latest| forget(latest, key.as_ref()), cx);
+        cx.notify();
     }
 }
 

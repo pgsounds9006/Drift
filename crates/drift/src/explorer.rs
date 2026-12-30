@@ -298,11 +298,15 @@ impl Explorer {
         }
     }
 
+    pub(crate) fn retire_row_interactions(&mut self) {
+        self.gesture.cancel();
+        self.rename.retire_rows(|_| true);
+    }
+
     // A new snapshot can reuse every ordinal. Tree commands and a file
     // drag already carrying its own targets survive a listing replacement.
     pub(crate) fn retire_listing_inputs(&mut self) {
-        self.gesture.cancel();
-        self.rename.retire_rows(|_| true);
+        self.retire_row_interactions();
         if self
             .menu_session
             .as_ref()

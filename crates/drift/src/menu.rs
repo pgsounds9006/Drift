@@ -166,6 +166,12 @@ pub struct MenuSession {
 }
 
 impl MenuSession {
+    pub(crate) fn rows_matching_selection(&mut self, selection: &[u64]) -> Option<&mut [u64]> {
+        self.row_targets
+            .as_deref_mut()
+            .filter(|rows| !rows.is_empty() && *rows == selection)
+    }
+
     pub(crate) fn targets_row(&self, matches: impl Fn(u64) -> bool) -> bool {
         self.row_targets
             .as_ref()

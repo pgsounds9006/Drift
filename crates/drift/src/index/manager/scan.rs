@@ -1,6 +1,19 @@
 //! One collection owns its database connection and observed tree. Only
 //! the manager can change registrations or publish what was observed.
 use super::*;
+use drift_core::v1::index_root_result::root::Kind;
+
+fn folder_readers(kind: Kind, parallel_disk: bool) -> usize {
+    match kind {
+        // Overlap round trips only once the worker has confirmed the share,
+        // including for mapped drives. Single chains still use one reader.
+        Kind::Network => 4,
+        Kind::Fixed if parallel_disk => std::thread::available_parallelism()
+            .map_or(2, usize::from)
+            .min(6),
+        _ => 1,
+    }
+}
 
 pub(super) struct Scan {
     db: Checkpoint,
@@ -10,7 +23,7 @@ pub(super) struct Scan {
     live: Option<Arc<Mutex<LocalIndex>>>,
     progress: Arc<Progress>,
     success: Option<i64>,
-    readers: usize,
+    parallel_disk: bool,
 }
 
 pub(super) struct Completed {
@@ -74,13 +87,10 @@ impl Manager {
             live,
             progress,
             success: self.observations.get(&key).and_then(|o| o.success),
-            readers: if self.reading[&key].drive.parallel {
-                std::thread::available_parallelism()
-                    .map_or(2, usize::from)
-                    .min(6)
-            } else {
-                1
-            },
+            parallel_disk: matches!(
+                self.reading[&key].drive,
+                platform::IndexDrive::Disk { parallel: true, .. }
+            ),
         })
     }
 }
@@ -98,13 +108,14 @@ impl Scan {
             live,
             progress,
             mut success,
-            readers,
+            parallel_disk,
         } = self;
         progress.check()?;
         let folder = absolute(policy.scope.as_ref().unwrap().root.as_ref().unwrap())
             .ok_or(Problem::Invalid)?;
         let probe = platform::index::probe(&folder)?;
-        let detachable = probe.kind() != drift_core::v1::index_root_result::root::Kind::Fixed;
+        let kind = probe.kind();
+        let detachable = kind != Kind::Fixed;
         let identity = probe.identity;
         if identity != policy.root_identity {
             return Err(Problem::Changed);
@@ -129,7 +140,7 @@ impl Scan {
                     Err(error) => return Err(error.into()),
                 }
             }
-            index.scan_registered(32_768, readers, |scope| {
+            index.scan_registered(32_768, folder_readers(kind, parallel_disk), |scope| {
                 progress.check()?;
                 if platform::index::root_token(&folder)? != identity {
                     return Err(DirectoryError::AccessDenied);
@@ -142,15 +153,11 @@ impl Scan {
                 {
                     return Err(DirectoryError::Io);
                 }
-                let snapshot = current.snapshot();
-                let omissions = snapshot.coverage.as_ref().unwrap().omissions().collect();
                 let observation = Observation {
                     count: Some(current.engine.entries().len()),
                     success,
-                    pending: true,
-                    omissions,
                     problem: None,
-                    snapshot: Some(snapshot),
+                    snapshot: Some(current.snapshot()),
                     watching: current.changes.is_some(),
                     detachable,
                     index: Arc::downgrade(scope),
@@ -173,9 +180,8 @@ impl Scan {
         if coverage.freshness() == Freshness::Recheck {
             return Err(DirectoryError::Io.into());
         }
-        let pending = coverage.freshness() != Freshness::Current;
-        let omissions: Vec<_> = coverage.omissions().collect();
-        let complete = !pending && omissions.iter().all(|&o| o == IndexOmission::Excluded);
+        let complete = coverage.freshness() == Freshness::Current
+            && coverage.omissions().all(|o| o == IndexOmission::Excluded);
         let last = if complete {
             Some(chrono::Utc::now().timestamp_millis())
         } else {
@@ -192,8 +198,6 @@ impl Scan {
         let observation = Observation {
             count: Some(count),
             success: last,
-            pending,
-            omissions,
             problem: None,
             snapshot: Some(snapshot),
             watching,
@@ -202,4 +206,11 @@ impl Scan {
         };
         Ok(Completed { index, observation })
     }
+}
+
+#[test]
+fn share_reads_overlap_without_enabling_parallel_reads_on_slow_disks() {
+    assert_eq!(folder_readers(Kind::Network, false), 4);
+    assert_eq!(folder_readers(Kind::Fixed, false), 1);
+    assert_eq!(folder_readers(Kind::Removable, false), 1);
 }

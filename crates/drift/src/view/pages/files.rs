@@ -15,7 +15,7 @@ impl Explorer {
         let locale = self.locale;
         let values = &self.settings.values;
         let columns = horizontal()
-            .gap(scaled(SECTION_TOP))
+            .gap(scaled(GROUP_GAP * 2.))
             .flex_wrap()
             .children(COLUMNS.map(|(setting, label)| {
                 horizontal()

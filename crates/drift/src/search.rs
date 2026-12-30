@@ -923,9 +923,15 @@ impl Explorer {
                 {
                     return;
                 }
+                let replacing_active = replace && id == this.tabs.active_id();
                 let Some(view) = this.tabs.at_mut(origin) else {
                     return;
                 };
+                let menu_rows = this
+                    .menu_session
+                    .as_mut()
+                    .filter(|_| replacing_active)
+                    .and_then(|menu| menu.rows_matching_selection(&view.selection.ordinals));
                 if replace {
                     view.begin_search(SnapshotId::Query(query_id), SearchStart::Observation);
                     if reset_scroll {
@@ -948,8 +954,16 @@ impl Explorer {
                         let _ = listener.sender.try_send(FirstPage { query_id, result });
                     }
                 }
-                if replace && id == this.tabs.active_id() {
-                    this.retire_listing_inputs();
+                if replacing_active {
+                    // An observation restores only a complete, identity-checked
+                    // selection. Keep the open menu and its original commands.
+                    let restored = &this.tabs.active().selection.ordinals;
+                    if let Some(rows) = menu_rows.filter(|rows| rows.len() == restored.len()) {
+                        rows.copy_from_slice(restored);
+                        this.retire_row_interactions();
+                    } else {
+                        this.retire_listing_inputs();
+                    }
                 }
                 cx.notify();
             });

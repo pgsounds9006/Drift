@@ -42,22 +42,25 @@ impl Dispatch {
     }
 
     fn device(&mut self, loc: &Location) -> Option<IndexDrive> {
-        let Some(letter) = IndexDrive::letter(&root(loc)) else {
-            return Some(IndexDrive::default());
+        let path = root(loc);
+        let Some(letter) = IndexDrive::letter(&path) else {
+            return Some(IndexDrive::unc(&path));
         };
-        *self.drives.entry(letter).or_insert_with(|| {
-            let send = self.send.clone();
-            let worker = thread::Builder::new()
-                .name("drift-index-drive".into())
-                .spawn(move || {
-                    let _ = send.try_send(Report::Drive(letter, IndexDrive::probe(letter)));
-                });
-            worker.is_err().then(IndexDrive::default)
-        })
+        self.drives
+            .entry(letter)
+            .or_insert_with(|| {
+                let send = self.send.clone();
+                let worker = thread::Builder::new()
+                    .name("drift-index-drive".into())
+                    .spawn(move || {
+                        let _ = send.try_send(Report::Drive(letter, IndexDrive::probe(letter)));
+                    });
+                worker.is_err().then(IndexDrive::default)
+            })
+            .clone()
     }
 
-    // Scan past busy partitions. A second location on the same disk must
-    // not prevent an unrelated disk further down the queue from starting.
+    // Skip busy disks and servers without blocking unrelated locations.
     fn next(&mut self, manager: &Manager) -> Option<(usize, IndexDrive)> {
         if manager.reading.len() >= MAX_SCANS {
             return None;
@@ -76,7 +79,7 @@ impl Dispatch {
             (!manager
                 .reading
                 .values()
-                .any(|job| job.drive.disk == drive.disk))
+                .any(|job| job.drive.conflicts(&drive)))
             .then_some((at, drive))
         })
     }
@@ -236,8 +239,8 @@ mod tests {
     use std::fs;
 
     fn drive(disk: u32) -> IndexDrive {
-        IndexDrive {
-            disk: Some(disk),
+        IndexDrive::Disk {
+            number: disk,
             parallel: false,
         }
     }
@@ -253,7 +256,7 @@ mod tests {
             let letter = IndexDrive::letter(&path).unwrap();
             let drive = IndexDrive::probe(letter);
             println!("{}: {drive:?}", char::from(letter));
-            assert!(drive.disk.is_some());
+            assert!(matches!(drive, IndexDrive::Disk { .. }));
             dispatch.drives.insert(letter, Some(drive));
             manager.apply(Command::Add(path)).unwrap();
             let key = id(manager.catalog.profile.registrations.last().unwrap());
@@ -279,6 +282,45 @@ mod tests {
         }
         assert_eq!(manager.live.len(), 2);
         assert!(manager.state().locations.iter().all(Status::verified));
+    }
+
+    #[test]
+    fn unc_scans_skip_busy_servers_and_share_the_global_limit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut manager = Manager::open(tmp.path().join("cache")).unwrap();
+        let paths = [
+            r"\\files\one",
+            r"\\?\UNC\FILES\two\folder",
+            r"\\192.0.2.1\three",
+            r"\\archive\four",
+            r"\\other\five",
+            r"\\last\six",
+        ];
+        for i in 0..paths.len() {
+            let path = tmp.path().join(i.to_string());
+            fs::create_dir(&path).unwrap();
+            manager.apply(Command::Add(path)).unwrap();
+        }
+        // Substitute UNC paths only for scheduling. No reader contacts a server.
+        for (loc, path) in manager.catalog.profile.registrations.iter_mut().zip(paths) {
+            loc.root = Some(encode(path.as_ref()));
+        }
+        let mut dispatch = Dispatch::new();
+        let mut held = Vec::new();
+        for expected in [0, 1, 1, 1] {
+            let (at, drive) = dispatch.next(&manager).unwrap();
+            assert_eq!(at, expected);
+            let (key, work) = manager.queue.remove(at).unwrap();
+            held.push((
+                key,
+                manager.begin(key, work, drive, Arc::default()).unwrap(),
+            ));
+        }
+        assert_eq!(dispatch.next(&manager), None);
+        let (first, scan) = held.remove(0);
+        drop(scan);
+        manager.complete(first, Err(Problem::Cancelled));
+        assert_eq!(dispatch.next(&manager).unwrap().0, 0);
     }
 
     #[test]

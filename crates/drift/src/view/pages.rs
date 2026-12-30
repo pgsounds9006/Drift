@@ -6,13 +6,13 @@ mod context_menu;
 mod files;
 mod index;
 use crate::settings::preferences::{self, Preference};
+use crate::view::controls::Switch;
 mod keyboard;
 use gpui_kit::component::{
     Disableable, Selectable,
     button::ButtonGroup,
     menu::{DropdownMenu, PopupMenuItem},
     slider::{Slider, SliderState},
-    switch::Switch,
 };
 
 // Stable URI names and the visible settings navigation evolve independently.
@@ -60,7 +60,7 @@ enum Note<'a> {
     Preview,
 }
 
-const SECTION_TOP: Pixels = px(16.);
+const SECTION_TOP: Pixels = px(20.);
 
 fn heading(title: impl Into<SharedString>) -> Div {
     div()
@@ -118,14 +118,18 @@ fn setting_label(title: SharedString, note: Option<Note<'_>>, p: Palette) -> Div
     }
 }
 
+// A leading rule separates each item from its heading or previous sibling.
+// The last item needs no special case when the list changes.
+fn setting_item(body: Div, p: Palette) -> Div {
+    body.border_t_1().border_color(p.line)
+}
+
 fn setting_row(p: Palette) -> Div {
-    horizontal()
+    setting_item(horizontal(), p)
         .w_full()
         .min_h(TWO_LINE_HEIGHT * p.zoom)
         .py(INSET)
         .gap(GROUP_GAP)
-        .border_b_1()
-        .border_color(p.line)
 }
 
 fn switch_row(
@@ -204,9 +208,8 @@ fn reset_button(id: &'static str, title: &'static str) -> Button {
 
 impl Explorer {
     fn preference_switch(&self, setting: Preference<bool>, cx: &Context<Self>) -> Switch {
-        Switch::new(setting.id)
+        Switch::new(setting.id, (setting.read)(&self.settings.values))
             .accessibility_label(self.locale.text(setting.title))
-            .checked((setting.read)(&self.settings.values))
             .on_change(cx.listener(move |this, &show, _, cx| {
                 this.change_settings(|prefs| (setting.write)(prefs, show), cx);
             }))
@@ -583,11 +586,11 @@ impl Explorer {
             .child(switch_row(
                 self.locale.text(text::SETTINGS_HEADER_RULE),
                 None,
-                Switch::new("settings-header-rule")
-                    .checked(p.design.header_rule)
-                    .on_change(cx.listener(|this, &checked, _, cx| {
+                Switch::new("settings-header-rule", p.design.header_rule).on_change(cx.listener(
+                    |this, &checked, _, cx| {
                         this.set_design(design::HEADER_RULE, u32::from(checked), cx)
-                    })),
+                    },
+                )),
                 p,
             ));
         let content = self
@@ -642,11 +645,13 @@ impl Explorer {
         general.child(switch_row(
             self.locale.text(text::FAVORITES_PIN),
             Some(Ok(self.locale.text(text::FAVORITES_PIN_HINT))),
-            Switch::new("pin-in-explorer")
-                .checked(self.settings.values.pin_in_system_favorites)
-                .on_change(cx.listener(|this, &checked, _, cx| {
-                    this.change_settings(|pref| pref.pin_in_system_favorites = checked, cx);
-                })),
+            Switch::new(
+                "pin-in-explorer",
+                self.settings.values.pin_in_system_favorites,
+            )
+            .on_change(cx.listener(|this, &checked, _, cx| {
+                this.change_settings(|pref| pref.pin_in_system_favorites = checked, cx);
+            })),
             p,
         ))
     }
@@ -673,16 +678,18 @@ impl Explorer {
             } else {
                 Ok(hint)
             }),
-            Switch::new("quick-launch")
-                .checked(matches!(state, State::On | State::RepairRequired))
-                .disabled(
-                    settings.quick_busy
-                        || settings.launch_busy
-                        || matches!(state, State::Unavailable | State::Conflict),
-                )
-                .on_change(
-                    cx.listener(|this, &enabled, _, cx| this.configure_quick(Some(enabled), cx)),
-                ),
+            Switch::new(
+                "quick-launch",
+                matches!(state, State::On | State::RepairRequired),
+            )
+            .disabled(
+                settings.quick_busy
+                    || settings.launch_busy
+                    || matches!(state, State::Unavailable | State::Conflict),
+            )
+            .on_change(
+                cx.listener(|this, &enabled, _, cx| this.configure_quick(Some(enabled), cx)),
+            ),
             p,
         )
     }
@@ -724,8 +731,7 @@ impl Explorer {
             } else {
                 Ok(hint)
             }),
-            Switch::new("launch-shortcut")
-                .checked(state == State::On)
+            Switch::new("launch-shortcut", state == State::On)
                 .disabled(
                     settings.launch_busy
                         || settings.quick_busy

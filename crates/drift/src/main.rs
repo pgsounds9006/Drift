@@ -35,6 +35,9 @@ use gpui_kit::{component::TitleBar, *};
 
 fn init(cx: &mut App) {
     gpui_kit::init(cx);
+    // Typing a query and pressing Enter must leave the pointer available
+    // for native launch feedback, even if the mouse hasn't moved.
+    cx.set_cursor_hide_mode(CursorHideMode::Never);
     // The base tree binds arrows but leaves confirmation to the application.
     cx.bind_keys([KeyBinding::new(
         "enter",

@@ -4,6 +4,7 @@ mod capacity;
 mod caption;
 pub(crate) mod columns;
 pub(crate) mod confirmation;
+pub(crate) mod controls;
 mod details;
 mod drag;
 mod item_list;

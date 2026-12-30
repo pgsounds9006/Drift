@@ -136,8 +136,6 @@ impl Command {
 struct Observation {
     count: Option<usize>,
     success: Option<i64>,
-    pending: bool,
-    omissions: Vec<IndexOmission>,
     problem: Option<Problem>,
     snapshot: Option<drift_core::v1::IndexSnapshot>,
     watching: bool,
@@ -175,7 +173,9 @@ pub(crate) struct Status {
 impl Status {
     #[cfg(test)]
     pub fn set_omissions(&mut self, reasons: Vec<IndexOmission>) {
-        self.observation.omissions = reasons;
+        let snapshot = self.observation.snapshot.get_or_insert_default();
+        snapshot.coverage.get_or_insert_default().omissions =
+            reasons.into_iter().map(i32::from).collect();
     }
     pub fn count(&self) -> usize {
         self.observation.count.unwrap_or_default()
@@ -186,11 +186,17 @@ impl Status {
     pub fn success(&self) -> Option<i64> {
         self.observation.success
     }
-    pub fn pending(&self) -> bool {
-        self.observation.pending
-    }
-    pub fn omissions(&self) -> &[IndexOmission] {
-        &self.observation.omissions
+    #[cfg(test)]
+    pub fn omissions(&self) -> Vec<IndexOmission> {
+        self.observation
+            .snapshot
+            .as_ref()
+            .unwrap()
+            .coverage
+            .as_ref()
+            .unwrap()
+            .omissions()
+            .collect()
     }
     pub fn problem(&self) -> Option<Problem> {
         self.observation.problem

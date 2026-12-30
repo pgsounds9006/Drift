@@ -19,7 +19,7 @@ enum Binding {
 pub(super) struct Commands {
     pub(super) id: u64,
     path: Option<PathBuf>,
-    names: visibility::Names,
+    pub(super) names: visibility::Names,
     plan: Option<execution::Plan>,
     bindings: Mutex<Vec<Option<Binding>>>,
 }

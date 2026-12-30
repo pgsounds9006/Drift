@@ -1,5 +1,29 @@
 # Add one bilingual entry with each user-visible change. At release time
 # rename [unreleased] to ["x.y.z"]. Keep published entries unchanged.
+["0.22.1"]
+fixes = [
+  { ko = "전체 검색에서 색인이 자동 갱신되어도 선택한 항목이 모두 그대로라면 우클릭 메뉴가 열린 채로 유지됩니다.", en = "The context menu in global search stays open across automatic index updates when all selected items are still the same." },
+  { ko = "검색어를 입력한 뒤 Enter로 파일을 열거나 우클릭 메뉴에서 실행할 때 작업 중 커서가 보이지 않던 문제를 수정했습니다.", en = "Fixed missing busy cursor feedback when opening a file with Enter after typing a query or launching it from the context menu." },
+]
+
+["0.22.0"]
+features = [
+  { ko = "설정 → 컨텍스트 메뉴 → 확장 명령에서 행에 마우스를 올리고 ×를 누르면 해당 명령과 하위 명령의 발견 기록을 지웁니다. 가장 긴 제목에 맞춰 × 위치를 정하고 검색하거나 행을 지워도 유지합니다.", en = "In Settings → Context menu → Extensions, hover over a row and click × to forget the command and its children. The × buttons line up after the longest title and stay in place as you search or remove rows." },
+  { ko = "확장 명령의 목록 비우기로 검색 결과 밖의 기록까지 지울 수 있습니다. 개별 제거와 목록 비우기 모두 숨김·고정 설정은 유지하며 우클릭으로 다시 발견한 명령은 목록에 돌아옵니다.", en = "Clear list removes all discovered extensions, including those outside the search results. Removing one or all keeps hidden and pinned preferences. Commands return when you right-click and discover them again." },
+]
+fixes = [
+  { ko = "바로가기 대상 이름, 생략된 긴 이름이나 네트워크 공유 이름으로 표시되는 압축 명령이 확장 명령에 이름별로 쌓이던 문제를 수정했습니다.", en = "Archive commands that use a shortcut target, a shortened name or a network share name no longer accumulate as separate entries in Extensions." },
+]
+improvements = [
+  { ko = "설정의 각 섹션에서 제목 아래와 항목 사이에 구분선을 표시하고 마지막 항목 아래에는 여백을 뒀습니다. 파일 색인에서 펼친 위치의 세부 설정에도 같은 규칙을 적용했습니다.", en = "Settings sections now use dividers below headings and between items, with space after the last item. This also applies to expanded locations in File index." },
+  { ko = "설정과 첫 실행 안내의 체크박스에 옅은 테두리를 남기고 선택한 항목에만 체크 표시를 넣었습니다.", en = "Checkboxes in Settings and first-run setup now keep a subtle outline and show a check mark on selected items." },
+  { ko = "설정에서 켜진 스위치는 회색으로 채우고 오른쪽 손잡이를 키워 꺼짐 및 사용 불가 상태와 구분했습니다.", en = "Switches in Settings now use a gray fill and a larger thumb on the right when on, making them easier to distinguish from off and disabled switches." },
+  { ko = "설정 → 파일 색인에서 전체 합계와 검색 가능 여부를 빼고 색인 위치 제목 옆에 전체 일시 중지와 위치 추가 버튼을 배치했습니다.", en = "Settings → File index now shows Pause all and Add location beside Indexed locations. The overall count and search readiness message have been removed." },
+  { ko = "색인 위치별로 평소에는 확인된 항목 수만 표시합니다. 전체 검사 진행 상황과 변경 감시 실패 등은 계속 표시합니다.", en = "Each indexed location now shows only its verified item count during routine updates. Full scan progress and problems such as monitoring failures remain visible." },
+  { ko = "서버 주소가 다른 공유 폴더를 동시에 색인합니다. 로컬 디스크를 포함해 최대 네 위치가 함께 진행됩니다.", en = "Shared folders with different server addresses can now be indexed at the same time, with up to four locations active across local disks and network shares." },
+  { ko = "공유 폴더를 처음 색인하거나 전체를 다시 검사할 때 하위 폴더를 최대 네 개씩 함께 읽고 폴더별 속성 조회를 줄였습니다.", en = "Initial indexing and full rescans of network shares now read up to four subfolders at a time and make fewer metadata requests per folder." },
+]
+
 ["0.21.0"]
 features = [
   { ko = "AI 클라이언트에 연결하려면 Drift 플러그인도 0.7.0 이상으로 업데이트한 뒤 새 세션을 여세요.", en = "To connect your AI client, also update the Drift plugin to 0.7.0 or later and open a new session." },

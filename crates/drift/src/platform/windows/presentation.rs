@@ -40,9 +40,57 @@ pub fn set_busy(window: &Window, busy: bool) {
         let _ = SetWindowSubclass(hwnd, Some(presentation), 0, state);
         // A stationary pointer won't necessarily receive WM_SETCURSOR.
         let mut point = POINT::default();
-        if GetCursorPos(&mut point).is_ok() && WindowFromPoint(point) == hwnd {
+        if GetCursorPos(&mut point).is_ok() && owns_pointer(hwnd, WindowFromPoint(point)) {
             progress_cursor(busy);
         }
+    }
+}
+
+fn owns_pointer(hwnd: HWND, target: HWND) -> bool {
+    // A floating menu can still own the click when its command starts.
+    // GPUI uses a non-activating input window owned by its visual popup.
+    // SAFETY: the handles are only queried and a missing window fails closed.
+    unsafe {
+        target == hwnd
+            || (!target.0.is_null()
+                && GetWindowLongW(target, GWL_EXSTYLE) as u32 & WS_EX_NOACTIVATE.0 != 0
+                && GetWindowThreadProcessId(target, None) == GetWindowThreadProcessId(hwnd, None)
+                && GetAncestor(target, GA_ROOTOWNER) == hwnd)
+    }
+}
+
+#[test]
+fn launch_cursor_includes_the_floating_menu_but_not_another_window() {
+    use windows::core::w;
+    // Only hidden windows, no cursor movement or changes on the user's desktop.
+    let popup = |owner| unsafe {
+        CreateWindowExW(
+            WS_EX_NOACTIVATE,
+            w!("STATIC"),
+            w!(""),
+            WS_POPUP,
+            0,
+            0,
+            1,
+            1,
+            owner,
+            None,
+            None,
+            None,
+        )
+        .unwrap()
+    };
+    let root = popup(None);
+    let input = popup(Some(popup(Some(root))));
+    let other = popup(None);
+    assert!(owns_pointer(root, root));
+    assert!(owns_pointer(root, input));
+    assert!(!owns_pointer(other, input));
+    assert!(!owns_pointer(root, other));
+    // SAFETY: destroying the owner on its creating thread also tears down its popups.
+    unsafe {
+        DestroyWindow(root).unwrap();
+        DestroyWindow(other).unwrap();
     }
 }
 

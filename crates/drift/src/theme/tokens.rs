@@ -17,6 +17,31 @@ pub(crate) const ROW_GAP: Pixels = px(1.);
 pub(crate) const ROW_RADIUS: Pixels = px(4.);
 pub(crate) const ICON_SIZE: Pixels = px(16.);
 
+pub(crate) const SWITCH_WIDTH: Pixels = px(36.);
+pub(crate) const SWITCH_HEIGHT: Pixels = px(20.);
+pub(crate) const SWITCH_KNOB_ON: Pixels = px(14.);
+pub(crate) const SWITCH_KNOB_OFF: Pixels = px(10.);
+pub(crate) const CONTROL_DISABLED_OPACITY: f32 = 0.37;
+
+pub(crate) struct ControlColors {
+    pub check_border: gpui_kit::Hsla,
+    pub on: gpui_kit::Hsla,
+    pub knob: gpui_kit::Hsla,
+    pub off: gpui_kit::Hsla,
+}
+
+impl ControlColors {
+    pub fn new(dark: bool) -> Self {
+        let gray = |light, night| rgb(if dark { night } else { light }).into();
+        Self {
+            check_border: gray(0xe4e4e4, 0x3e3e3e),
+            on: gray(0x737373, 0xbcbcbc),
+            knob: gray(0xffffff, 0x202020),
+            off: gray(0x858585, 0x999999),
+        }
+    }
+}
+
 pub(crate) const TIGHT_GAP: Pixels = px(2.);
 pub(crate) const INSET: Pixels = px(4.);
 pub(crate) const ICON_GAP: Pixels = px(6.);

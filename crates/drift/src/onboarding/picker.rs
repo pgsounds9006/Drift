@@ -3,6 +3,7 @@ use crate::{
     feedback::Notice,
     localization::{Message, text},
     theme::tokens::*,
+    view::controls::Checkbox,
 };
 use drift_core::v1::{ActionError, Empty, Shortcut, ShortcutEdit, shortcut_edit::Operation};
 use futures_util::future::{Either, select};
@@ -10,7 +11,6 @@ use gpui_kit::{
     component::{
         ActiveTheme, Disableable, Sizable,
         button::{Button, ButtonVariants},
-        checkbox::Checkbox,
         scroll::ScrollableElement,
     },
     prelude::*,
@@ -288,10 +288,7 @@ impl Picker {
                     .child(locale.text(self.message)),
             );
         } else {
-            let all = Checkbox::new("favorites-all")
-                .small()
-                .checked(count == self.folders.len())
-                .indeterminate(count > 0 && count < self.folders.len())
+            let all = Checkbox::select_all("favorites-all", count, self.folders.len())
                 .label(format!(
                     "{}  {count} / {}",
                     locale.text(text::SELECT_ALL),
@@ -314,19 +311,20 @@ impl Picker {
                     let path = &item.path;
                     let name = platform::folder_name(path).to_string_lossy().into_owned();
                     let full = path.to_string_lossy().into_owned();
-                    Checkbox::new(("favorite", index))
+                    Checkbox::new(("favorite", index), item.checked)
                         .w_full()
                         .min_h(TWO_LINE_HEIGHT)
                         .py(TIGHT_GAP)
                         .px(PANE_INSET)
-                        .small()
                         .rounded(design.row_radius)
-                        .hover(|style| {
-                            style.bg(crate::theme::StateLayers::new(theme.is_dark()).hover)
-                        })
-                        .checked(item.checked)
                         .accessibility_label(full.clone())
-                        .tooltip(full.clone())
+                        .tooltip({
+                            let path = full.clone();
+                            move |w, cx| {
+                                gpui_kit::component::tooltip::Tooltip::new(path.clone())
+                                    .build(w, cx)
+                            }
+                        })
                         .child(
                             div()
                                 .flex()
@@ -378,9 +376,7 @@ impl Picker {
             .flex_shrink_0()
             .when(!onboarding && !self.folders.is_empty(), |row| {
                 row.child(
-                    Checkbox::new("import-demo")
-                        .small()
-                        .checked(self.demo)
+                    Checkbox::new("import-demo", self.demo)
                         .label(locale.text(text::FAVORITES_DEMO))
                         .on_change(cx.listener(|this, &value, _, cx| {
                             if let Some(picker) = &mut this.picker {

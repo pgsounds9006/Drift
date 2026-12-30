@@ -64,6 +64,7 @@ impl Request {
             && let Some(actions) = self.actions.upgrade()
         {
             let hints = session.hints();
+            actions.names.read_shortcut(&self.query);
             let mut rows = actions.rows(&hints, Some(0), &send);
             if session.failure.is_none() {
                 for (hint, old) in &self.preview {
@@ -361,12 +362,18 @@ impl Provider {
                 .submit(move || request.packaged(catalog, pool, routes))
         } else {
             let route = Route::new();
-            preview.items = actions.rows(cached, None, &route.send);
+            // A shortcut's target is only available on the worker. Wait for
+            // its live key instead of showing a possibly hidden archive row.
+            let rows = actions.rows(cached, None, &route.send);
             request.preview = cached
                 .iter()
                 .cloned()
-                .zip(preview.items.iter().cloned())
+                .zip(rows)
+                .filter(|(_, row)| {
+                    !row.visibility_key.is_empty() || !visibility::uncertain_output(&row.label)
+                })
                 .collect();
+            preview.items = request.preview.iter().map(|(_, row)| row.clone()).collect();
             self.workers.submit(move || request.classic(route))
         };
         if let Err(error) = submitted {

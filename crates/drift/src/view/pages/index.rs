@@ -3,7 +3,7 @@ use super::*;
 use crate::index::manager::{Command, Problem, Schedule, Service, State, Status};
 use crate::platform::region;
 use crate::settings::{IndexPage, IndexSection};
-use drift_core::v1::{IndexOmission, IndexRefreshPolicy};
+use drift_core::v1::IndexRefreshPolicy;
 use uuid::Uuid;
 
 #[derive(Clone, Copy)]
@@ -240,7 +240,6 @@ impl Explorer {
             );
         }
         let revision = state.configuration.revision;
-        let count: usize = state.locations.iter().map(Status::count).sum();
         let paused = state.paused;
         let empty = state.locations.is_empty();
         let pause = if paused {
@@ -252,18 +251,6 @@ impl Explorer {
             locale,
             crate::listing::size_label(state.disk_bytes, locale).to_string(),
         );
-        let scanning = state.collecting();
-        let summary = if paused {
-            locale.text(text::INDEX_PAUSED).to_owned()
-        } else if empty {
-            locale.text(text::INDEX_LOCATIONS).to_owned()
-        } else if scanning && count == 0 {
-            locale.text(text::INDEX_PREPARING).to_owned()
-        } else if scanning {
-            text::index_search_ready(locale, region::number(&count.to_string(), true))
-        } else {
-            items(locale, count)
-        };
         content
             .child(
                 horizontal()
@@ -271,14 +258,7 @@ impl Explorer {
                     .flex_wrap()
                     .gap(GROUP_GAP)
                     .justify_between()
-                    .child(
-                        div()
-                            .id("index-summary")
-                            .aria_label(summary.clone())
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(summary)
-                            .test_support(),
-                    )
+                    .child(first_heading(locale.text(text::INDEX_LOCATIONS)))
                     .child(
                         horizontal()
                             .flex_wrap()
@@ -310,15 +290,12 @@ impl Explorer {
             })
             .when(empty, |body| {
                 body.child(
-                    div()
+                    setting_item(div(), p)
                         .py(SECTION_GAP)
                         .text_color(p.dim)
                         .child(locale.text(text::INDEX_EMPTY))
                         .child(div().secondary_text().child(locale.text(text::INDEX_INTRO))),
                 )
-            })
-            .when(!empty, |body| {
-                body.child(heading(locale.text(text::INDEX_LOCATIONS)))
             })
             .when(paused, |body| {
                 body.child(
@@ -528,19 +505,14 @@ impl Explorer {
                     ),
             )
             .child(
-                Switch::new("index-enabled")
-                    .checked(loc.enabled)
+                Switch::new("index-enabled", loc.enabled)
                     .accessibility_label(loc.root.to_string_lossy().into_owned())
                     .on_change(cx.listener(move |_, &enabled, _, cx| {
                         Service::send(cx, Command::Enable(key, enabled))
                     })),
             );
-        self.settings
-            .index_page
-            .panel(section)
+        setting_item(self.settings.index_page.panel(section), p)
             .id(SharedString::from(key.to_string()))
-            .border_b_1()
-            .border_color(p.line)
             .min_w_0()
             .child(row)
             .when(expanded, |body| {
@@ -645,9 +617,8 @@ impl Explorer {
             .child(switch_row(
                 locale.text(text::INDEX_WATCH),
                 None,
-                Switch::new("index-watch")
-                    .checked(refresh.watch_changes)
-                    .on_change(cx.listener(move |_, &watch_changes, _, cx| {
+                Switch::new("index-watch", refresh.watch_changes).on_change(cx.listener(
+                    move |_, &watch_changes, _, cx| {
                         Service::send(
                             cx,
                             Command::Refresh(
@@ -658,18 +629,17 @@ impl Explorer {
                                 },
                             ),
                         )
-                    })),
+                    },
+                )),
                 p,
             ))
             .child(schedule)
             .child(switch_row(
                 locale.text(text::INDEX_RETAIN),
                 None,
-                Switch::new("index-retain")
-                    .checked(loc.retain)
-                    .on_change(cx.listener(move |_, &keep, _, cx| {
-                        Service::send(cx, Command::Retain(key, keep))
-                    })),
+                Switch::new("index-retain", loc.retain).on_change(cx.listener(
+                    move |_, &keep, _, cx| Service::send(cx, Command::Retain(key, keep)),
+                )),
                 p,
             ))
     }
@@ -718,28 +688,14 @@ fn summary(
     if let Some(error) = loc.problem() {
         return status_only(problem(error));
     }
-    let no_watch = loc.verified() && loc.refresh.watch_changes && !loc.watching;
-    let status = if loc.pending() {
-        text::INDEX_PENDING
-    } else if !loc.verified() {
-        text::INDEX_MANUAL_IDLE
-    } else if no_watch {
-        text::INDEX_NO_WATCH
-    } else if loc
-        .omissions()
-        .iter()
-        .any(|r| *r != IndexOmission::Excluded)
-    {
-        return (items(locale, loc.count()), None);
-    } else if !loc.watching {
-        text::INDEX_SYNCED
-    } else {
-        text::INDEX_CURRENT
-    };
-    (
-        locale.text(status).to_owned(),
-        loc.verified().then(|| items(locale, loc.count())),
-    )
+    if !loc.verified() {
+        return status_only(text::INDEX_MANUAL_IDLE);
+    }
+    let count = items(locale, loc.count());
+    if loc.refresh.watch_changes && !loc.watching {
+        return (locale.text(text::INDEX_NO_WATCH).to_owned(), Some(count));
+    }
+    (count, None)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

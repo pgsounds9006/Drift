@@ -65,21 +65,30 @@ fn id(file: &File, format: Format) -> Option<FileKey> {
             }
             (info.VolumeSerialNumber, info.FileId.Identifier)
         }
-        Format::Both => {
-            let mut info = BY_HANDLE_FILE_INFORMATION::default();
-            // SAFETY: the handle remains live and the output is a full BY_HANDLE_FILE_INFORMATION.
-            unsafe {
-                GetFileInformationByHandle(handle, &mut info).ok()?;
-            }
-            let index = u128::from(info.nFileIndexHigh) << 32 | u128::from(info.nFileIndexLow);
-            (u64::from(info.dwVolumeSerialNumber), index.to_le_bytes())
-        }
+        Format::Both => return basic_info(file).ok().map(|(key, _)| key),
     };
     valid(&value).then_some(FileKey {
         format,
         volume,
         value,
     })
+}
+
+fn basic_info(file: &File) -> io::Result<(FileKey, BY_HANDLE_FILE_INFORMATION)> {
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the handle remains live and the output is a full BY_HANDLE_FILE_INFORMATION.
+    unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info)? };
+    let index = u128::from(info.nFileIndexHigh) << 32 | u128::from(info.nFileIndexLow);
+    let value = index.to_le_bytes();
+    if !valid(&value) {
+        return Err(io::ErrorKind::Unsupported.into());
+    }
+    let key = FileKey {
+        format: Format::Both,
+        volume: u64::from(info.dwVolumeSerialNumber),
+        value,
+    };
+    Ok((key, info))
 }
 
 fn valid(key: &[u8; 16]) -> bool {

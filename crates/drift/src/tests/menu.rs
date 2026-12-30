@@ -616,6 +616,16 @@ fn context_menu_settings_fit_a_narrow_window_at_every_scale(cx: &mut TestAppCont
         w.click("settings", cx);
         const PAGE: &str = "drift://settings/context-menu";
         w.click(PAGE, cx);
+        app.view.update(cx, |view, cx| {
+            let long = MenuItem {
+                visibility_key: "wide".into(),
+                settings_label: "긴 제목의 확장 명령 Long extension command ".repeat(3),
+                ..Default::default()
+            };
+            view.settings
+                .context_menu
+                .observe("", [&long].into_iter(), None, cx);
+        });
         for lang in ["ko-KR", "en-US"] {
             app.view
                 .update(cx, |view, cx| view.change_language(lang, w, cx));
@@ -695,6 +705,18 @@ fn context_menu_settings_fit_a_narrow_window_at_every_scale(cx: &mut TestAppCont
                         "{lang} {scale}%: {bounds:?} outside {left:?}..{right:?}"
                     );
                 }
+                w.click("menu-tab-extensions", cx);
+                w.render_frame(cx);
+                let row = w.find("menu-command:wide").bounds();
+                w.simulate_mouse_move(row.center(), cx);
+                w.render_frame(cx);
+                let remove = w.find("menu-forget:wide:").bounds();
+                assert!(
+                    row.right() <= remove.left() && remove.right() <= right,
+                    "{lang} {scale}%: {row:?} {remove:?}"
+                );
+                assert!(w.find("menu-clear").bounds().right() <= right);
+                w.click("menu-tab-builtins", cx);
             }
         }
         assert!(app.menus.is_empty());
@@ -765,7 +787,7 @@ fn discovery_keeps_only_confirmed_templates_and_merges_window_updates(cx: &mut T
         &second,
         "private.txt",
         "test:extract",
-        "Extract to {folder}",
+        "Extract the selected contents to a new directory named {folder}",
         cx,
     );
     cx.update_window(first.window.into(), |_, w, cx| {
@@ -792,9 +814,15 @@ fn discovery_keeps_only_confirmed_templates_and_merges_window_updates(cx: &mut T
             .collect();
         assert_eq!(ko.len(), 3);
         assert!(ko.contains(&(archive, "{파일명}.zip 만들기".into())));
-        assert!(ko.contains(&("test:extract", "Extract to {폴더명}".into())));
+        assert!(ko.contains(&(
+            "test:extract",
+            "Extract the selected contents to a new directory named {폴더명}".into()
+        )));
         assert!(en.contains(&(archive, "{filename}.zip 만들기".into())));
-        assert!(en.contains(&("test:extract", "Extract to {folder name}".into())));
+        assert!(en.contains(&(
+            "test:extract",
+            "Extract the selected contents to a new directory named {folder name}".into()
+        )));
         w.click("menu-tab-extensions", cx);
         w.render_frame(cx);
         assert_eq!(w.find_all("menu-bitmap").len(), 2);
@@ -831,6 +859,59 @@ fn discovery_keeps_only_confirmed_templates_and_merges_window_updates(cx: &mut T
     }
     let config = std::fs::read_to_string(dir.path().join("config.toml")).unwrap_or_default();
     assert!(!config.contains("context_menu"));
+    cx.update_window(first.window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        w.click("menu-command:test:extract", cx);
+        w.render_frame(cx);
+        let row = w.find("menu-command:test:extract").bounds();
+        w.simulate_mouse_move(row.center(), cx);
+        w.render_frame(cx);
+        let remove = w.find("menu-forget:test:extract:").bounds();
+        assert!(remove.left() >= row.right());
+        w.click("menu-search", cx);
+        w.input("extract", cx);
+        w.render_frame(cx);
+        w.simulate_mouse_move(w.find("menu-command:test:extract").bounds().center(), cx);
+        w.render_frame(cx);
+        assert_eq!(
+            remove.left(),
+            w.find("menu-forget:test:extract:").bounds().left()
+        );
+        w.click("menu-forget:test:extract:", cx);
+        w.render_frame(cx);
+        assert!(w.try_find("menu-command:test:extract").is_none());
+        assert_eq!(
+            first
+                .view
+                .read(cx)
+                .settings
+                .context_menu
+                .extensions(Locale::english())
+                .len(),
+            2
+        );
+        w.click("menu-search", cx);
+        w.press("ctrl-a", cx);
+        w.input("Indistinguishable", cx);
+        w.render_frame(cx);
+        w.simulate_mouse_move(w.find_by_label("Indistinguishable").bounds().center(), cx);
+        w.render_frame(cx);
+        assert_eq!(
+            remove.left(),
+            w.find("menu-forget::Indistinguishable").bounds().left()
+        );
+        w.click("menu-clear", cx);
+        w.render_frame(cx);
+        assert!(first.view.read(cx).settings.context_menu.is_empty());
+        first
+            .view
+            .update(cx, |view, _| view.settings.flush_config());
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let saved = crate::settings::Settings::load(store().as_ref());
+    assert!(saved.context_menu.is_empty());
+    assert_eq!(saved.values.hidden_menu_commands, ["test:extract"]);
 }
 
 #[gpui_kit::test]
@@ -1377,7 +1458,33 @@ fn submenu_settings_show_only_observed_children_and_keep_parent_context(cx: &mut
         .extensions(crate::localization::Locale::english());
     assert!(rows[0].submenu && rows[1].depth == 1);
     assert_eq!(saved.values.hidden_menu_commands, ["child:5:toolsrestore"]);
-    keys(&app, cx, &["escape", "escape"]);
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        w.simulate_mouse_move(
+            w.find("menu-command:child:5:toolsrestore")
+                .bounds()
+                .center(),
+            cx,
+        );
+        w.render_frame(cx);
+        let child_x = w.find("menu-forget:child:5:toolsrestore:").bounds().left();
+        w.simulate_mouse_move(w.find("menu-command:tools").bounds().center(), cx);
+        w.render_frame(cx);
+        assert_eq!(child_x, w.find("menu-forget:tools:").bounds().left());
+        w.click("menu-forget:tools:", cx);
+        w.render_frame(cx);
+        assert!(app.view.read(cx).settings.context_menu.is_empty());
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(
+        crate::settings::Settings::load(Some(&store()))
+            .context_menu
+            .is_empty()
+    );
+    cx.update_window(app.window.into(), |_, w, cx| w.click("back-to-files", cx))
+        .unwrap();
+    cx.run_until_parked();
     expand(cx);
     cx.update_window(app.window.into(), |_, w, cx| {
         w.render_frame(cx);
