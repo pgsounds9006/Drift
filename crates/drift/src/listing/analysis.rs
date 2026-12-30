@@ -302,11 +302,32 @@ impl Analysis {
             .collect()
     }
 
-    // Restoring a tab only materializes its labels. It never starts a scan.
+    // Labels are available even if the index isn't ready yet.
     pub fn restore(&mut self, targets: &[ItemTarget]) {
         if self.waiting() && self.reports.is_empty() {
             self.reports = Self::prepare(targets).unwrap_or_default();
         }
+    }
+
+    pub fn restored_tree(restored: crate::index::analysis::usage::Restored) -> Option<Breakdown> {
+        if !restored.result.valid() {
+            return None;
+        }
+        let mut tree = Breakdown::new(restored.result);
+        tree.accept_files(Ok(restored.files));
+        Some(tree)
+    }
+
+    pub fn accept_restored(&mut self, tree: Breakdown) -> bool {
+        if !self.waiting() || self.reports.len() != tree.result.roots.len() {
+            return false;
+        }
+        self.request_id = tree.result.request_id;
+        for (report, root) in self.reports.iter_mut().zip(&tree.result.roots) {
+            report.result = Some(Ok(root.nodes[0].size.clone().unwrap()));
+        }
+        self.finish(Ok(tree));
+        true
     }
 
     pub fn begin(&mut self, request: &AnalyzeFolders, reports: Vec<Report>, task: Task<()>) {

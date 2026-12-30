@@ -176,27 +176,64 @@ impl FolderSizes {
         if self.0.is_empty() || parent.is_empty() {
             return Sizes::default();
         }
-        Sizes(self.0.get(&parent_key(parent)).cloned())
+        Sizes {
+            manual: self.0.get(&parent_key(parent)).cloned(),
+            indexed: None,
+        }
     }
 }
 
 #[derive(Clone, Default)]
-pub(crate) struct Sizes(Option<Arc<Entries>>);
+pub(crate) struct Sizes {
+    manual: Option<Arc<Entries>>,
+    indexed: Option<Arc<Entries>>,
+}
 
 impl Sizes {
+    pub fn indexed(totals: crate::index::analysis::usage::Totals) -> Self {
+        if totals.entries.is_empty() || totals.observed_ms <= 0 {
+            return Self::default();
+        }
+        let entries = totals
+            .entries
+            .into_iter()
+            .map(|(identity, bytes)| {
+                (
+                    identity_key(&identity),
+                    MeasuredSize {
+                        bytes,
+                        observed_ms: totals.observed_ms,
+                        status: SizeStatus {
+                            freshness: Freshness::Current,
+                            unread: false,
+                            denied: false,
+                        },
+                    },
+                )
+            })
+            .collect();
+        Self {
+            manual: None,
+            indexed: Some(Arc::new(entries)),
+        }
+    }
+
     pub fn get(&self, row: &Row) -> Option<MeasuredSize> {
-        if !row.directory {
+        if !row.directory || self.is_empty() {
             return None;
         }
-        let entries = self.0.as_ref()?;
         let identity = row.identity.as_deref()?;
         let key = row
             .size_identity
             .get_or_init(|| Box::new(identity_key(identity)));
-        entries.get(key.as_ref()).copied()
+        self.indexed
+            .as_ref()
+            .and_then(|entries| entries.get(key.as_ref()))
+            .or_else(|| self.manual.as_ref()?.get(key.as_ref()))
+            .copied()
     }
     pub fn is_empty(&self) -> bool {
-        self.0.is_none()
+        self.manual.is_none() && self.indexed.is_none()
     }
 }
 
@@ -207,6 +244,12 @@ pub(crate) struct DirectoryOrder {
 }
 
 impl super::Listing {
+    pub(crate) fn sizes(&self, manual: &FolderSizes) -> Sizes {
+        let mut sizes = manual.for_parent(&self.folder_key);
+        sizes.indexed = self.indexed_sizes.indexed.clone();
+        sizes
+    }
+
     pub(crate) fn directory_order(&self) -> DirectoryOrder {
         DirectoryOrder {
             sort: self.sort,
@@ -217,7 +260,7 @@ impl super::Listing {
     // Each sort and its incoming directory batches use one immutable size snapshot.
     pub(crate) fn capture_sizes(&mut self, sizes: &FolderSizes) {
         self.size_order = if self.sort.column == Column::Size {
-            sizes.for_parent(&self.folder_key)
+            self.sizes(sizes)
         } else {
             Sizes::default()
         };
@@ -235,12 +278,14 @@ impl From<Sort> for DirectoryOrder {
 
 impl DirectoryOrder {
     pub fn matches(&self, other: &Self) -> bool {
+        let same = |left: &Option<Arc<Entries>>, right: &Option<Arc<Entries>>| match (left, right) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
         self.sort == other.sort
-            && match (&self.sizes.0, &other.sizes.0) {
-                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-                (None, None) => true,
-                _ => false,
-            }
+            && same(&self.sizes.indexed, &other.sizes.indexed)
+            && same(&self.sizes.manual, &other.sizes.manual)
     }
 
     pub(super) fn compare(&self, a: &Row, b: &Row) -> Ordering {

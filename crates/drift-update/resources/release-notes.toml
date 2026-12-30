@@ -1,5 +1,13 @@
 # Add one bilingual entry with each user-visible change. At release time
 # rename [unreleased] to ["x.y.z"]. Keep published entries unchanged.
+["0.23.0"]
+improvements = [
+  { ko = "폴더가 빠짐없이 색인되면 파일 목록의 크기 열에 폴더 용량이 자동으로 표시됩니다. 따로 분석하지 않아도 크기순으로 정렬할 수 있습니다.", en = "The Size column now shows folder sizes automatically when the index has complete, up-to-date totals. You can sort by size without running an analysis first." },
+  { ko = "Drift를 다시 시작한 뒤 공간 사용량 분석 탭을 열면 최신 색인에서 모든 대상의 내역을 복원합니다. 내역이 불완전하면 원본을 자동으로 읽지 않고 다시 분석을 기다립니다.", en = "After restarting Drift, open a space usage tab to restore its breakdown when the current index covers every target. If coverage is incomplete, Drift waits for you to run the analysis again." },
+  { ko = "AI 클라이언트에서 로케이션을 조회하면 드라이브부터 휴지통까지 화면에 배치한 순서로 표시됩니다. 섹션과 그룹의 이름, 접힘 상태, 그 안에 등록한 폴더도 함께 전달합니다.", en = "AI clients now receive Locations in sidebar order, from drives to the Recycle Bin, including section and group names, collapsed state and the folders saved inside them." },
+  { ko = "같은 폴더를 여러 그룹에 등록해도 AI 클라이언트에서 각 등록과 상위 그룹을 구분할 수 있습니다.", en = "AI clients can distinguish each registration and its parent group when you save the same folder in multiple groups." },
+]
+
 ["0.22.1"]
 fixes = [
   { ko = "전체 검색에서 색인이 자동 갱신되어도 선택한 항목이 모두 그대로라면 우클릭 메뉴가 열린 채로 유지됩니다.", en = "The context menu in global search stays open across automatic index updates when all selected items are still the same." },

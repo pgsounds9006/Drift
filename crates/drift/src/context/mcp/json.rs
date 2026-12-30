@@ -1,13 +1,13 @@
 //! Explicit public projection. Internal revisions and future protobuf fields
 //! do not automatically become part of the resource.
-use super::{ABOUT, APPEARANCE, INTERACTION, SETTINGS, SHORTCUTS, TAB_SETTINGS};
+use super::{ABOUT, APPEARANCE, INTERACTION, LOCATIONS, SETTINGS, SHORTCUTS, TAB_SETTINGS};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use drift_core::v1::{
     ContextError, ContextItem, ItemKind, NoContextReason, PathValue,
     SelectionUnavailableReason as Reason, context_result::Outcome, context_selection::State,
     context_target::Kind, path_value::Representation,
 };
-use drift_core::v1::{SettingsContext, TabRef};
+use drift_core::v1::{SettingsContext, SidebarLocation, TabRef};
 use serde_json::{Value, json};
 
 pub(super) fn path(path: Option<PathValue>) -> Option<Value> {
@@ -121,8 +121,37 @@ fn pointer(window: &str, id: u64) -> Result<Value, ContextError> {
     Ok(json!({"tabId": tab.key(), "uri": tab.uri()}))
 }
 
+fn locations(items: Vec<SidebarLocation>) -> Result<Value, ContextError> {
+    use drift_core::v1::sidebar_location::Kind;
+
+    let invalid = ContextError::Unavailable;
+    let mut rows = Vec::with_capacity(items.len());
+    for item in items {
+        let mut row = match item.kind.ok_or(invalid)? {
+            Kind::Drive(d) => {
+                json!({"kind":"drive", "label":d.label, "path":path(d.path).ok_or(invalid)?})
+            }
+            Kind::SyncRoot(p) => json!({"kind":"sync_root", "path":path(Some(p)).ok_or(invalid)?}),
+            Kind::Folder(p) => json!({"kind":"folder", "path":path(Some(p)).ok_or(invalid)?}),
+            Kind::Section(s) => json!({"kind":"section", "collapsed":s.collapsed}),
+            Kind::Group(g) => json!({"kind":"group", "collapsed":g.collapsed}),
+            Kind::Trash(_) => {
+                json!({"kind":"trash", "uri":drift_core::InternalUri::Trash.to_string()})
+            }
+        };
+        row["id"] = json!(item.id);
+        if let Some(parent) = item.parent_id {
+            row["parentId"] = json!(parent);
+        }
+        row["name"] = json!(item.name);
+        rows.push(row);
+    }
+    Ok(Value::Array(rows))
+}
+
 // The resource layout has its own version, independent of the IPC envelope.
 pub(super) const SCHEMA: u32 = 2;
+const LOCATIONS_SCHEMA: u32 = 3;
 
 pub(super) fn project(
     uri: &str,
@@ -130,6 +159,11 @@ pub(super) fn project(
     bridge_version: &str,
 ) -> Result<Value, ContextError> {
     let invalid = ContextError::Unavailable;
+    let schema = if uri == LOCATIONS {
+        LOCATIONS_SCHEMA
+    } else {
+        SCHEMA
+    };
     let mut value = match outcome {
         Outcome::Error(reason) => {
             return Err(ContextError::try_from(reason).unwrap_or(invalid));
@@ -142,7 +176,7 @@ pub(super) fn project(
                 NoContextReason::Unspecified => return Err(invalid),
             };
             return Ok(
-                json!({ "schemaVersion": SCHEMA, "status": "no_context", "reason": reason }),
+                json!({ "schemaVersion": schema, "status": "no_context", "reason": reason }),
             );
         }
         Outcome::Current(view) => {
@@ -195,13 +229,9 @@ pub(super) fn project(
         }
         Outcome::Settings(s) => settings(uri, s).ok_or(invalid)?,
         Outcome::Locations(l) => {
-            let folders = l
-                .folders
-                .into_iter()
-                .map(|p| path(Some(p)))
-                .collect::<Option<Vec<_>>>()
-                .ok_or(invalid)?;
-            json!({"folders": folders})
+            let mut tree = json!({});
+            tree["items"] = locations(l.items)?;
+            tree
         }
         Outcome::History(h) => {
             let mut visits = Vec::with_capacity(h.visits.len());
@@ -214,7 +244,7 @@ pub(super) fn project(
             json!({"version":a.version, "mcpVersion":bridge_version})
         }
     };
-    value["schemaVersion"] = json!(SCHEMA);
+    value["schemaVersion"] = json!(schema);
     value["status"] = json!("ok");
     Ok(value)
 }

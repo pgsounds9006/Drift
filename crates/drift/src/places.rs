@@ -10,7 +10,12 @@ use std::{
 use async_channel::Sender;
 use gpui_kit::{Context, Window};
 
-use crate::{explorer::Explorer, icons::Probe, localization::Message, platform};
+use crate::{
+    explorer::Explorer,
+    icons::Probe,
+    localization::{Locale, Message, text},
+    platform,
+};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SyncRoot {
@@ -138,6 +143,16 @@ impl Places {
 
     pub(crate) fn drive(&self, letter: u8) -> Option<&DriveInfo> {
         self.volumes.get(&letter)
+    }
+
+    pub(crate) fn drive_label(&self, letter: u8, locale: Locale) -> &str {
+        match self.drive(letter) {
+            Some(drive) => drive
+                .label
+                .as_deref()
+                .unwrap_or_else(|| locale.text(drive.kind)),
+            None => locale.text(text::DRIVE_GENERIC),
+        }
     }
 
     fn refresh_volumes(&mut self, cx: &mut Context<Explorer>) {

@@ -88,7 +88,7 @@ impl Explorer {
         cx.notify();
     }
 
-    fn order_analysis(tab: u64, analysis: &mut Analysis, cx: &mut Context<Self>) {
+    pub(super) fn order_analysis(tab: u64, analysis: &mut Analysis, cx: &mut Context<Self>) {
         analysis.reorder(|order| {
             cx.spawn(async move |view, cx| {
                 let rows = cx
@@ -275,6 +275,7 @@ impl Explorer {
             && let (Some(session), Some(analysis)) = (tab.analysis(), listing.analysis_mut())
         {
             analysis.restore(&session.folders);
+            self.sync_usage(self.tabs.active_id(), cx);
         }
     }
 
@@ -312,6 +313,9 @@ impl Explorer {
         let Some(request_id) = self.tabs.start_analysis(tab) else {
             return;
         };
+        let list = self.tabs.listing_mut(tab).unwrap();
+        list.usage_read = None;
+        list.usage_source = None;
         let request = AnalyzeFolders {
             request_id,
             folders,
@@ -362,14 +366,18 @@ impl Explorer {
         }
         self.folder_sizes.merge(sizes);
         for id in sorted {
-            // While a sort is running, only replace its input snapshot. On
-            // completion the latest snapshot gets one follow-up sort.
-            let list = self.tabs.listing_mut(id).unwrap();
-            if list.sorting.is_some() {
-                list.capture_sizes(&self.folder_sizes);
-            } else {
-                self.resort(id, cx);
-            }
+            self.refresh_size_order(id, cx);
+        }
+    }
+
+    pub(super) fn refresh_size_order(&mut self, id: u64, cx: &mut Context<Self>) {
+        // While a sort is running, only replace its input snapshot. On
+        // completion the latest snapshot gets one follow-up sort.
+        let list = self.tabs.listing_mut(id).unwrap();
+        if list.sorting.is_some() {
+            list.capture_sizes(&self.folder_sizes);
+        } else {
+            self.resort(id, cx);
         }
     }
 }

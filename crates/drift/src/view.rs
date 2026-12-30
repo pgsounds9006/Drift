@@ -625,11 +625,8 @@ impl Explorer {
             return body;
         };
         let layout = self.column_layout(width - PANE_INSET - SCROLLBAR_GUTTER, window);
-        let table = item_list::ItemList::folder(
-            folder.clone(),
-            layout,
-            self.folder_sizes.for_parent(&listing.folder_key),
-        );
+        let table =
+            item_list::ItemList::folder(folder.clone(), layout, listing.sizes(&self.folder_sizes));
         let body = body
             .when_some(listing.field.as_ref(), |el, field| {
                 el.child(self.query_bar(field, p, window, cx))

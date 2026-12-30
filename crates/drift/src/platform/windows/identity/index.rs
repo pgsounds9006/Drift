@@ -235,6 +235,30 @@ pub(crate) struct Reader {
 }
 
 impl Reader {
+    // Rebuild the exact identity used by the directory listing from the
+    // recorded volume, file IDs, creation time and lossless entry name.
+    pub(crate) fn entry_identity(
+        &self,
+        parent: &[u8],
+        child: &[u8],
+        name: &std::ffi::OsStr,
+    ) -> Option<EntryIdentity> {
+        if parent.len() != 32 || child.len() != 32 || parent[..8] != child[..8] {
+            return None;
+        }
+        let key = super::FileKey {
+            format: self.format?,
+            volume: u64::from_le_bytes(parent[..8].try_into().ok()?),
+            value: parent[8..24].try_into().ok()?,
+        };
+        super::evidence(
+            &key,
+            child[8..24].try_into().ok()?,
+            u64::from_le_bytes(child[24..].try_into().ok()?),
+            name,
+        )
+    }
+
     pub fn root_object_id(&self) -> Option<&[u8]> {
         self.root.as_deref()
     }

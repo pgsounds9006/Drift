@@ -69,6 +69,116 @@ fn mapped_and_unc_registrations_share_one_identity() {
 }
 
 #[test]
+fn passive_usage_requires_one_readable_generation_and_complete_subtrees() {
+    use crate::{
+        filesystem::item_target,
+        listing::{Row, Sizes},
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().join("cache");
+    let root = tmp.path().join("data");
+    let folder = root.join("자료");
+    let other = root.join("empty");
+    let excluded = root.join("partial/private");
+    fs::create_dir_all(folder.join("nested")).unwrap();
+    fs::create_dir_all(&excluded).unwrap();
+    fs::create_dir(&other).unwrap();
+    fs::write(folder.join("nested/note"), b"one").unwrap();
+    fs::write(folder.join("direct"), b"12").unwrap();
+    let mut manager = Manager::open(base.clone()).unwrap();
+    manager.apply(Command::Add(root.clone())).unwrap();
+    let key = id(&manager.catalog.profile.registrations[0]);
+    manager.apply(Command::Exclude(key, excluded)).unwrap();
+    finish(&mut manager);
+    let previous = manager.state().usage_source(&root).unwrap();
+    drop(manager);
+    assert!(previous.totals(root.clone()).recv_blocking().is_err());
+
+    fs::write(folder.join("nested/note"), b"changed").unwrap();
+    let mut manager = Manager::open(base).unwrap();
+    assert!(manager.state().usage_source(&root).is_none());
+    finish(&mut manager);
+    let source = manager.state().usage_source(&root).unwrap();
+    let read_count = || manager.live[&key].lock().unwrap().reader.reads;
+    let before = read_count();
+    let sizes = Sizes::indexed(source.clone().totals(root.clone()).recv_blocking().unwrap());
+    let mut seen = 0;
+    for entry in platform::entries(&root, || false)
+        .unwrap()
+        .map(Result::unwrap)
+    {
+        let name = platform::decode(entry.name.as_ref().unwrap()).unwrap();
+        let expected = match name.to_str().unwrap() {
+            "자료" => Some(9),
+            "empty" => Some(0),
+            "partial" => None,
+            _ => unreachable!(),
+        };
+        let row = Row::new(name, entry);
+        assert_eq!(sizes.get(&row).map(|s| s.bytes), expected);
+        seen += 1;
+    }
+    assert_eq!(seen, 3);
+    let folder_target = item_target(&folder, true);
+    let restore = |targets| source.clone().restore(42, targets).unwrap().recv_blocking();
+    let tree = restore(vec![folder_target.clone()]).unwrap();
+    assert!(tree.result.valid());
+    assert_eq!(tree.result.roots[0].nodes.len(), 2);
+    assert_eq!(tree.files[0].name, "direct");
+    let compared = restore(vec![item_target(&other, true), folder_target.clone()]).unwrap();
+    assert!(compared.result.valid());
+    assert!(compared.files.is_empty());
+    assert!(
+        compared
+            .result
+            .roots
+            .iter()
+            .all(|r| r.revision.as_ref() == Some(&source.revision))
+    );
+    assert!(
+        restore(vec![
+            folder_target.clone(),
+            item_target(&root.join("partial"), true)
+        ])
+        .is_err()
+    );
+    assert!(
+        source
+            .clone()
+            .restore(42, vec![folder_target, item_target(tmp.path(), true)])
+            .is_none()
+    );
+    assert_eq!(read_count(), before);
+
+    fs::write(folder.join("direct"), b"updated").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !manager.tick() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    finish(&mut manager);
+    assert!(source.totals(root.clone()).recv_blocking().is_err());
+    let old = manager.state().usage_source(&root).unwrap();
+    let updated = old.clone().totals(root.clone()).recv_blocking().unwrap();
+    assert!(updated.entries.iter().any(|(_, bytes)| *bytes == 14));
+    manager.apply(Command::Rebuild(key)).unwrap();
+    assert!(manager.state().usage_source(&root).is_none());
+    finish(&mut manager);
+    assert!(old.totals(root.clone()).recv_blocking().is_err());
+    let source = manager.state().usage_source(&root).unwrap();
+    manager
+        .apply(Command::Revoke(
+            key,
+            source.index.clone(),
+            source.revision.clone(),
+            Problem::Folder(DirectoryError::AccessDenied),
+        ))
+        .unwrap();
+    assert!(manager.state().usage_source(&root).is_none());
+    assert!(source.totals(root).recv_blocking().is_err());
+}
+
+#[test]
 fn restart_reuses_verified_ids_but_observes_offline_moves_and_lost_access() {
     let tmp = tempfile::tempdir().unwrap();
     let base = tmp.path().join("cache");

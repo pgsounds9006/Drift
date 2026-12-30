@@ -48,6 +48,10 @@ pub fn shortcut(path: &Path) -> Shortcut {
 // Stable across refreshes and disjoint from numeric folder occurrence IDs.
 pub(crate) const TRASH: &str = "trash";
 
+pub(crate) fn drive_name(name: &str) -> &str {
+    name.trim_end_matches(['\\', '/'])
+}
+
 pub struct FolderTree {
     pub state: Entity<TreeState>,
     pub layout: TreeLayout,
@@ -351,6 +355,10 @@ impl FolderTree {
 
     pub fn shortcut_state(&self) -> &ShortcutState {
         &self.shortcuts
+    }
+
+    pub(crate) fn fixed_roots(&self) -> &[TreeItem] {
+        &self.roots[..self.shortcut_roots.start]
     }
 
     pub fn pick(&self, source: Shortcut) -> Option<ShortcutDrag> {

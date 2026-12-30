@@ -77,13 +77,7 @@ impl Caption {
     pub(super) fn folder(self, path: &Path, name: String, view: &Explorer, p: Palette) -> Div {
         if let Some(letter) = crate::platform::drive_letter(path) {
             let info = view.host.places.drive(letter);
-            let hint = match info {
-                Some(drive) => drive
-                    .label
-                    .as_deref()
-                    .unwrap_or_else(|| view.locale.text(drive.kind)),
-                None => view.locale.text(text::DRIVE_GENERIC),
-            };
+            let hint = view.host.places.drive_label(letter, view.locale);
             return self.drive(
                 name,
                 hint,
@@ -118,7 +112,7 @@ impl Caption {
         p: Palette,
     ) -> Div {
         let name = match self {
-            Self::TreeRoot => name.trim_end_matches(['\\', '/']).to_owned(),
+            Self::TreeRoot => crate::tree::drive_name(&name).to_owned(),
             Self::Tab(_) | Self::IndexLocation => name,
         };
         self.lines(

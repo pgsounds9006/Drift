@@ -8,8 +8,7 @@ use crate::v1::{
     Shortcuts, shortcut_edit::Operation,
 };
 
-// Bound the depth of trees reconstructed from untrusted local settings.
-const MAX_GROUP_DEPTH: usize = 32;
+use crate::v1::MAX_LOCATION_GROUP_DEPTH as MAX_GROUP_DEPTH;
 
 struct Subtree {
     end: usize,

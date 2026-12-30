@@ -1,6 +1,7 @@
 //! One explicit analysis. Read each directory once, then fold the verified
 //! directory totals back into their parents. Never retain individual files.
 pub(crate) mod files;
+pub(crate) mod usage;
 
 use super::{LocalIndex, absolute};
 use crate::{
@@ -687,39 +688,7 @@ impl LocalIndex {
                 return None;
             }
             index::check_target(&path, target).ok()?;
-            let mut nodes = Vec::new();
-            let mut pending = vec![(id, 0)];
-            while let Some((source, parent_id)) = pending.pop() {
-                if tx.is_closed() {
-                    return None;
-                }
-                let mut size = self.engine.size(source)?;
-                let local_id = nodes.len() as u64;
-                size.folder_id = local_id;
-                if local_id == 0 {
-                    size.name = None;
-                }
-                nodes.push(AnalysisNode {
-                    parent_id,
-                    directory_object_id: if size.direct?.files == 0 {
-                        vec![]
-                    } else {
-                        self.folder_object(source)?.to_vec()
-                    },
-                    size: Some(size),
-                });
-                pending.extend(
-                    self.engine
-                        .child_folders(source)
-                        .map(|child| (child, local_id)),
-                );
-            }
-            let root = AnalysisRoot {
-                target: Some(target.clone()),
-                observed_unix_ms: snapshot.observed_unix_ms,
-                revision: snapshot.revision.clone(),
-                nodes,
-            };
+            let root = self.analysis_root(id, target, &snapshot, || tx.is_closed())?;
             let event = |update| FolderAnalysisEvent {
                 request_id: request.request_id,
                 target_index: i as u32,
@@ -737,13 +706,58 @@ impl LocalIndex {
         self.ready_for_analysis().then_some(events)
     }
 
+    fn analysis_root(
+        &self,
+        id: super::Id,
+        target: &ItemTarget,
+        snapshot: &drift_core::v1::IndexSnapshot,
+        cancelled: impl Fn() -> bool,
+    ) -> Option<AnalysisRoot> {
+        let mut nodes = Vec::new();
+        let mut pending = vec![(id, 0)];
+        while let Some((source, parent_id)) = pending.pop() {
+            if cancelled() {
+                return None;
+            }
+            let mut size = self.engine.size(source)?;
+            let local_id = nodes.len() as u64;
+            size.folder_id = local_id;
+            if local_id == 0 {
+                size.name = None;
+            }
+            nodes.push(AnalysisNode {
+                parent_id,
+                directory_object_id: if size.direct?.files == 0 {
+                    vec![]
+                } else {
+                    self.folder_object(source)?.to_vec()
+                },
+                size: Some(size),
+            });
+            pending.extend(
+                self.engine
+                    .child_folders(source)
+                    .map(|child| (child, local_id)),
+            );
+        }
+        Some(AnalysisRoot {
+            target: Some(target.clone()),
+            observed_unix_ms: snapshot.observed_unix_ms,
+            revision: snapshot.revision.clone(),
+            nodes,
+        })
+    }
+
     fn ready_for_analysis(&self) -> bool {
+        self.current_for_usage() && self.reader.same_root(&self.root)
+    }
+
+    fn current_for_usage(&self) -> bool {
         self.recursive
             && self.filters.is_empty()
             && !self.engine.scanning()
             && self.engine.freshness() == Freshness::Current
             && self.changes.as_ref().and_then(Changes::pending) == Some(false)
-            && self.reader.same_root(&self.root)
     }
 }
 

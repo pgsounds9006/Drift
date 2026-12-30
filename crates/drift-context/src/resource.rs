@@ -44,9 +44,7 @@ impl ContextResult {
                 (Query::Tab(read), Outcome::Context(context)) => {
                     read.tab == context.tab && context.valid()
                 }
-                (Query::Locations(_), Outcome::Locations(locations)) => {
-                    locations.folders.iter().all(PathValue::valid)
-                }
+                (Query::Locations(_), Outcome::Locations(locations)) => locations.valid(),
                 (Query::History(_), Outcome::History(history)) => history
                     .visits
                     .iter()
@@ -56,6 +54,42 @@ impl ContextResult {
                 _ => false,
             };
         matches.then_some(outcome).ok_or(invalid)
+    }
+}
+
+impl crate::v1::LocationsContext {
+    fn valid(&self) -> bool {
+        use crate::v1::sidebar_location::Kind;
+        let mut ids = HashSet::with_capacity(self.items.len());
+        let mut ancestors = Vec::new();
+        for (index, item) in self.items.iter().enumerate() {
+            if item.name.is_empty() || item.id.is_empty() || !ids.insert(item.id.as_str()) {
+                return false;
+            }
+            // Only a still-open branch can be the parent in preorder. A
+            // collapsed branch is still open here until its subtree ends.
+            while ancestors.last().copied() != item.parent_id.as_deref() {
+                if ancestors.pop().is_none() {
+                    return false;
+                }
+            }
+            let root = ancestors.is_empty();
+            match item.kind.as_ref() {
+                Some(Kind::Drive(d)) if root && d.path.as_ref().is_some_and(PathValue::valid) => {}
+                Some(Kind::SyncRoot(p)) if root && p.valid() => {}
+                Some(Kind::Folder(p)) if p.valid() => {}
+                Some(Kind::Section(_)) if !root => return false,
+                Some(Kind::Section(_) | Kind::Group(_)) => {
+                    if ancestors.len() >= crate::v1::MAX_LOCATION_GROUP_DEPTH {
+                        return false;
+                    }
+                    ancestors.push(item.id.as_str());
+                }
+                Some(Kind::Trash(_)) => return root && index + 1 == self.items.len(),
+                _ => return false,
+            }
+        }
+        false
     }
 }
 

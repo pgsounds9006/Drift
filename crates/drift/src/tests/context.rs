@@ -29,7 +29,10 @@ fn the_app_advertises_resources_and_tools_and_scopes_detail_to_the_original_wind
         assert_eq!(content["uri"], uri);
         assert_eq!(content["mimeType"], "application/json");
         let value: Value = serde_json::from_str(content["text"].as_str().unwrap()).unwrap();
-        assert_eq!(value["schemaVersion"], 2);
+        assert_eq!(
+            value["schemaVersion"],
+            if uri == "drift://locations" { 3 } else { 2 }
+        );
         value
     }
     let a = open(cx, &[LOCAL]);
@@ -102,6 +105,123 @@ fn the_app_advertises_resources_and_tools_and_scopes_detail_to_the_original_wind
     for view in [a, b] {
         assert!(view.requests.is_empty() && view.opened.is_empty() && view.commands.is_empty());
     }
+}
+
+fn read_locations(view: &Explorer) -> serde_json::Value {
+    use drift_core::v1::{mcp_reply::Outcome as Reply, mcp_request::Operation};
+    let request = Operation::ReadResource("drift://locations".into());
+    let Reply::Resource(bytes) =
+        crate::context::mcp::prepare(request, "test".into(), Some(view)).finish()
+    else {
+        panic!("locations unavailable");
+    };
+    let reply: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    serde_json::from_str(reply["contents"][0]["text"].as_str().unwrap()).unwrap()
+}
+
+#[gpui_kit::test]
+fn locations_follow_sidebar_order_and_keep_collapsed_descendants(cx: &mut TestAppContext) {
+    use crate::{
+        localization::text,
+        places::{DriveInfo, Drives, SyncRoot},
+    };
+    use serde_json::json;
+
+    let app = open(cx, &[LOCAL]);
+    scan(&app, vec![]);
+    cx.run_until_parked();
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view.update(cx, |v, cx| {
+            v.replace_drives(
+                Drives {
+                    visible: vec![r"C:\".into()],
+                    ..Default::default()
+                },
+                cx,
+            );
+            v.host.places.update_volume(
+                b'C',
+                DriveInfo {
+                    label: Some("Data".into()),
+                    kind: text::DRIVE_LOCAL,
+                    space: None,
+                },
+                cx,
+            );
+            v.put_shortcut(r"D:\도면".as_ref(), 0, cx);
+            v.put_shortcut(r"D:\cloud".as_ref(), 1, cx);
+            v.create_group(0, true, vec![1, 2], w, cx);
+        });
+        w.press("escape", cx);
+        app.view.update(cx, |v, cx| {
+            v.update_group(3, |g| g.name = "프로젝트".into(), cx);
+            v.create_group(3, false, vec![1, 2], w, cx);
+        });
+        w.press("escape", cx);
+        app.view.update(cx, |v, cx| {
+            v.update_group(4, |g| { g.name = "설계".into(); g.collapsed = true; }, cx);
+            v.replace_sync_roots(vec![SyncRoot {
+                path: r"D:\cloud".into(), name: "팀 공유".into(), icon: None,
+            }], cx);
+            let original = v.tree.snapshot();
+            let snapshot = read_locations(v);
+            let roots = v.tree.fixed_roots();
+            assert_eq!(snapshot, json!({
+                "schemaVersion":3, "status":"ok", "items":[
+                    {"id":format!("root:{}",roots[0].id), "kind":"drive", "name":"C:", "label":"Data", "path":{"text":r"C:\"}},
+                    {"id":format!("root:{}",roots[1].id), "kind":"sync_root", "name":"팀 공유", "path":{"text":r"D:\cloud"}},
+                    {"id":"3", "kind":"section", "name":"프로젝트", "collapsed":false},
+                    {"id":"4", "parentId":"3", "kind":"group", "name":"설계", "collapsed":true},
+                    {"id":"1", "parentId":"4", "kind":"folder", "name":"도면", "path":{"text":r"D:\도면"}},
+                    {"id":"trash", "kind":"trash", "name":v.locale.text(text::TRASH_TITLE), "uri":"drift://trash"}
+                ]
+            }));
+            assert_eq!(v.tree.snapshot(), original);
+            v.update_group(3, |g| g.collapsed = true, cx);
+            v.replace_sync_roots(vec![], cx);
+            let again = read_locations(v);
+            let section = &again["items"][1];
+            assert_eq!(section["collapsed"], true);
+            assert_eq!(again["items"][2], snapshot["items"][3]);
+            assert_eq!(again["items"][3], snapshot["items"][4]);
+            assert_eq!(again["items"][4]["name"], "cloud");
+            assert_eq!(again["items"][4]["parentId"], "4");
+        });
+    })
+    .unwrap();
+    assert!(app.requests.is_empty() && app.opened.is_empty() && app.commands.is_empty());
+}
+
+#[gpui_kit::test]
+fn registered_drive_uses_the_same_title_as_a_system_drive(cx: &mut TestAppContext) {
+    use crate::places::Drives;
+    let app = open(cx, &[LOCAL]);
+    cx.update(|cx| {
+        app.view.update(cx, |v, cx| {
+            let drive = PathBuf::from(r"Q:\");
+            v.put_shortcut(&drive, 0, cx);
+            let saved = read_locations(v);
+            let folder = &saved["items"][1];
+            assert_eq!(folder["kind"], "folder");
+            assert_eq!(folder["name"], "Q:");
+            assert_eq!(folder["path"]["text"], r"Q:\");
+            v.replace_drives(
+                Drives {
+                    visible: vec![drive],
+                    ..Default::default()
+                },
+                cx,
+            );
+            let connected = read_locations(v);
+            let root = &connected["items"][0];
+            assert_eq!(root["kind"], "drive");
+            assert_eq!(root["name"], folder["name"]);
+            assert_eq!(root["path"], folder["path"]);
+            assert_eq!(connected["items"].as_array().unwrap().len(), 2);
+            v.replace_drives(Drives::default(), cx);
+            assert_eq!(read_locations(v)["items"][0], *folder);
+        });
+    });
 }
 
 fn resource(view: &Explorer, query: Query) -> Outcome {
@@ -192,14 +312,15 @@ fn locations_history_and_settings_are_distinct_memory_snapshots(cx: &mut TestApp
             v.settings.launch.state = RegistrationState::Conflict.into();
             v.settings.quick.state = RegistrationState::RepairRequired.into();
             v.settings.values.update_source = Some(r"\\hidden-host\updates".into());
-            let Outcome::Locations(saved) = resource(v, Query::Locations(Default::default()))
-            else {
-                panic!()
-            };
-            assert_eq!(
-                saved.folders,
-                vec![crate::platform::encode(pin.as_os_str()); 2]
-            );
+            let locations = read_locations(v);
+            let items = &locations["items"];
+            assert_eq!(items[1]["kind"], "group");
+            assert_eq!(items[1]["collapsed"], true);
+            assert_eq!(items[2]["parentId"], items[1]["id"]);
+            assert!(items[3].get("parentId").is_none());
+            assert_ne!(items[2]["id"], items[3]["id"]);
+            assert_eq!(items[2]["path"], items[3]["path"]);
+            assert_eq!(items[2]["path"]["text"], pin.to_str().unwrap());
             let Outcome::History(history) = resource(v, Query::History(Default::default())) else {
                 panic!()
             };

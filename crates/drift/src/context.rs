@@ -6,15 +6,17 @@ use crate::{
     explorer::Explorer,
     filesystem,
     listing::{Listing, Rows},
+    localization::text,
     platform, settings,
 };
 use drift_core::v1::{
     AboutContext, ContextBinding, ContextError, ContextResult, ContextSelection, ContextTarget,
     ContextVisit, EntrySelection, FolderContext, HistoryContext, ItemTarget, LocationsContext,
     NoContextReason, OpenTab, OpenTabsContext, ReadCurrentContext, RecentContext,
-    ResolvedSelection, SearchContext, SelectionUnavailableReason as Reason, SettingsContext, Tab,
-    TabRef, WorkContext, context_result::Outcome, context_selection::State, context_target::Kind,
-    navigation_session::Load, read_resource::Query, tab::Content,
+    ResolvedSelection, SearchContext, SelectionUnavailableReason as Reason, SettingsContext,
+    SidebarLocation, Tab, TabRef, WorkContext, context_result::Outcome, context_selection::State,
+    context_target::Kind, navigation_session::Load, read_resource::Query, sidebar_location,
+    tab::Content,
 };
 use gpui_kit::{App, Entity, Window};
 use std::path::PathBuf;
@@ -207,6 +209,82 @@ pub(crate) fn finish(capture: Result<Capture, NoContextReason>) -> ContextResult
 }
 
 impl Explorer {
+    fn locations_context(&self) -> LocationsContext {
+        use sidebar_location::{Branch, Drive, Kind, Trash};
+        let places = &self.host.places;
+        let roots = self.tree.fixed_roots();
+        let registrations = self.tree.shortcut_state();
+        let mut items = Vec::with_capacity(roots.len() + registrations.entries.len() + 1);
+        // Fixed roots use the tree's live row IDs, separate from registration IDs.
+        for (root, (path, provider)) in roots.iter().zip(places.iter()) {
+            let value = platform::encode(path.as_os_str());
+            let (name, kind) = if provider.is_some() {
+                (root.label.to_string(), Kind::SyncRoot(value))
+            } else {
+                let label = platform::drive_letter(path)
+                    .map(|letter| places.drive_label(letter, self.locale))
+                    .unwrap_or_default()
+                    .to_owned();
+                (
+                    crate::tree::drive_name(&root.label).to_owned(),
+                    Kind::Drive(Drive {
+                        path: Some(value),
+                        label,
+                    }),
+                )
+            };
+            items.push(SidebarLocation {
+                id: format!("root:{}", root.id),
+                parent_id: None,
+                name,
+                kind: Some(kind),
+            });
+        }
+        // A rendered section may lack a heading. The registration stream keeps
+        // its ID and all descendants, including those hidden by a collapsed group.
+        for entry in registrations.visible() {
+            let (name, kind) = if let Some(group) = &entry.group {
+                let branch = Branch {
+                    collapsed: group.collapsed,
+                };
+                let kind = if group.section {
+                    Kind::Section(branch)
+                } else {
+                    Kind::Group(branch)
+                };
+                (group.name.clone(), kind)
+            } else {
+                let Some(folder) = &entry.folder else {
+                    continue;
+                };
+                let Some(path) = platform::decode(folder) else {
+                    continue;
+                };
+                let path = std::path::Path::new(&path);
+                let name = platform::folder_name(path).to_string_lossy();
+                let name = if platform::drive_letter(path).is_some() {
+                    crate::tree::drive_name(&name).to_owned()
+                } else {
+                    name.into_owned()
+                };
+                (name, Kind::Folder(folder.clone()))
+            };
+            items.push(SidebarLocation {
+                id: entry.id.to_string(),
+                parent_id: (entry.parent != 0).then(|| entry.parent.to_string()),
+                name,
+                kind: Some(kind),
+            });
+        }
+        items.push(SidebarLocation {
+            id: crate::tree::TRASH.into(),
+            parent_id: None,
+            name: self.locale.text(text::TRASH_TITLE).to_owned(),
+            kind: Some(Kind::Trash(Trash {})),
+        });
+        LocationsContext { items }
+    }
+
     pub(crate) fn capture(
         &self,
         window_id: &str,
@@ -257,14 +335,7 @@ impl Explorer {
                 };
                 return self.tab_context(window_id, tab).map(Capture::Detail);
             }
-            Some(Query::Locations(_)) => Outcome::Locations(LocationsContext {
-                folders: self
-                    .tree
-                    .shortcut_state()
-                    .visible()
-                    .filter_map(|s| s.folder.clone())
-                    .collect(),
-            }),
+            Some(Query::Locations(_)) => Outcome::Locations(self.locations_context()),
             Some(Query::History(_)) => match self.recent.visits() {
                 None => Outcome::Error(ContextError::Unavailable.into()),
                 Some(visits) => Outcome::History(HistoryContext {

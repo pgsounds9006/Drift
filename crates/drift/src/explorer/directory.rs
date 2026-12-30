@@ -29,6 +29,9 @@ impl Explorer {
         }
         view.waiting_for_folder = false;
         view.folder_key = key;
+        view.usage_read = None;
+        view.usage_source = None;
+        view.indexed_sizes = Default::default();
         view.sort = self.settings.sort_for(&view.folder_key);
         view.capture_sizes(&self.folder_sizes);
         view.visit_started = None;
@@ -187,6 +190,9 @@ impl Explorer {
             }
             if complete && active {
                 self.flush_directory(cx);
+            }
+            if complete {
+                self.sync_usage(id, cx);
             }
             if finished {
                 self.plan_checks(cx);

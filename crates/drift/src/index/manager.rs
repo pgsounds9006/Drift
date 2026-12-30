@@ -222,6 +222,33 @@ pub(crate) struct State {
 }
 
 impl State {
+    pub fn usage_source(&self, path: &std::path::Path) -> Option<super::analysis::usage::Source> {
+        if !self.loaded || self.paused || self.unavailable.is_some() {
+            return None;
+        }
+        let location = self
+            .locations
+            .iter()
+            .find(|loc| path.starts_with(&loc.root))?;
+        if !location.enabled
+            || !location.watching
+            || location.queued
+            || self.reading.contains_key(&location.id)
+            || location.problem().is_some()
+        {
+            return None;
+        }
+        let snapshot = location.observation.snapshot.as_ref()?;
+        if snapshot.coverage.as_ref()?.freshness() != Freshness::Current {
+            return None;
+        }
+        Some(super::analysis::usage::Source {
+            index: location.observation.index.clone(),
+            root: location.root.clone(),
+            revision: snapshot.revision.clone()?,
+        })
+    }
+
     pub fn busy(&self) -> bool {
         !self.reading.is_empty()
     }

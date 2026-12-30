@@ -140,9 +140,35 @@ message ContextBinding {
 }
 
 message LocationsContext {
-  // Available registered folders in preorder, including duplicates and
-  // children of collapsed groups. Excludes group labels and system roots.
-  repeated PathValue folders = 1;
+  reserved 1;
+  reserved "folders";
+  // Flat preorder including collapsed descendants, ending with the Recycle Bin.
+  repeated SidebarLocation items = 2;
+}
+
+message SidebarLocation {
+  string name = 1;
+  string id = 8; // Opaque occurrence ID, distinct even for repeated paths.
+  optional string parent_id = 9; // An enclosing section or group. Absent at the root.
+  oneof kind {
+    Drive drive = 2;
+    PathValue sync_root = 3;
+    PathValue folder = 4;
+    Branch section = 5;
+    Branch group = 6;
+    Trash trash = 7;
+  }
+
+  message Drive {
+    PathValue path = 1;
+    string label = 2;
+  }
+
+  message Branch {
+    bool collapsed = 1;
+  }
+
+  message Trash {}
 }
 
 message HistoryContext {

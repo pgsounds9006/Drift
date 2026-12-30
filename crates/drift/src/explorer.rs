@@ -13,6 +13,7 @@ mod shortcuts;
 mod tabs;
 mod transfer;
 mod trash;
+mod usage;
 pub(crate) use controls::control_name;
 pub(crate) use file_action::FileAction;
 pub(crate) use list_action::{ListInput, LocalAction};
@@ -94,6 +95,7 @@ impl Explorer {
             .try_global::<crate::index::manager::Service>()
             .map_or(0, |s| s.state().search_revision);
         cx.observe_global::<crate::index::manager::Service>(move |this, cx| {
+            this.sync_usage_sources(cx);
             let (current, retired_through) = cx
                 .try_global::<crate::index::manager::Service>()
                 .map_or((0, last), |service| {

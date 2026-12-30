@@ -14,6 +14,70 @@ fn reply(outcome: Outcome) -> ContextResult {
 const WINDOW: &str = "0123456789abcdef0123456789abcdef";
 
 #[test]
+fn locations_require_unique_ids_and_group_parents_in_preorder() {
+    use drift_context::v1::{
+        LocationsContext, MAX_LOCATION_GROUP_DEPTH, SidebarLocation,
+        path_value::Representation,
+        sidebar_location::{Branch, Kind},
+    };
+    let node = |id: &str, parent: Option<&str>, kind| SidebarLocation {
+        id: id.into(),
+        parent_id: parent.map(str::to_owned),
+        name: "item".into(),
+        kind: Some(kind),
+    };
+    let trash = node("trash", None, Kind::Trash(Default::default()));
+    let group = |id, parent| node(id, parent, Kind::Group(Branch { collapsed: true }));
+    let valid = |items| {
+        let bytes = reply(Outcome::Locations(LocationsContext { items })).encode_to_vec();
+        ContextResult::decode(bytes.as_slice())
+            .unwrap()
+            .for_query(&Query::Locations(Default::default()))
+            .is_ok()
+    };
+    assert!(valid(vec![trash.clone()]));
+    assert!(!valid(vec![]));
+    assert!(!valid(vec![trash.clone(), trash.clone()]));
+    let a = group("a", None);
+    let b = group("b", Some("a"));
+    let c = group("c", None);
+    assert!(valid(vec![a.clone(), b.clone(), c.clone(), trash.clone()]));
+    assert!(!valid(vec![a.clone(), a.clone(), trash.clone()]));
+    assert!(!valid(vec![a.clone(), c, b.clone(), trash.clone()]));
+    assert!(!valid(vec![b.clone(), a.clone(), trash.clone()]));
+    let folder = node(
+        "a",
+        None,
+        Kind::Folder(Representation::Text("folder".into()).into()),
+    );
+    assert!(!valid(vec![folder, b, trash.clone()]));
+    for invalid in [
+        Kind::Folder(Default::default()),
+        Kind::Section(Default::default()),
+        Kind::Trash(Default::default()),
+    ] {
+        assert!(!valid(vec![
+            a.clone(),
+            node("child", Some("a"), invalid),
+            trash.clone()
+        ]));
+    }
+    let mut items = Vec::new();
+    for depth in 0..=MAX_LOCATION_GROUP_DEPTH {
+        let parent = depth.checked_sub(1).map(|i| i.to_string());
+        items.push(node(
+            &depth.to_string(),
+            parent.as_deref(),
+            Kind::Group(Branch::default()),
+        ));
+    }
+    items.push(trash);
+    assert!(!valid(items.clone()));
+    items.remove(MAX_LOCATION_GROUP_DEPTH);
+    assert!(valid(items));
+}
+
+#[test]
 fn rejects_a_different_resource_tab_or_window() {
     let tab = TabRef::checked(WINDOW, 5).unwrap();
     let query = Query::Tab(ReadTabContext {

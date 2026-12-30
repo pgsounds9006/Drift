@@ -38,7 +38,7 @@ const RESOURCES: &[(&str, &str, &str)] = &[
     (
         LOCATIONS,
         "Locations",
-        "Registered folders in sidebar order, including duplicates and folders inside collapsed sections and groups. Excludes headings and Default Locations.",
+        "Flat sidebar items in display order, including drives, sync roots, sections, groups, registered folders and the Recycle Bin. A child references its section or group by parentId, even when collapsed. No filesystem enumeration.",
     ),
     (
         HISTORY,

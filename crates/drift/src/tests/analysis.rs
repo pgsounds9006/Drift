@@ -1143,6 +1143,132 @@ fn analysis_shows_finished_branches_during_scan_and_keeps_them_after_stop(cx: &m
 }
 
 #[gpui_kit::test]
+fn passive_usage_fills_open_list_and_waiting_tab_when_index_arrives(cx: &mut TestAppContext) {
+    use crate::{
+        index::manager::{Command, Service},
+        platform,
+        shortcuts::Store,
+    };
+    use std::{fs, time::Duration};
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("data");
+    let folder = root.join("reports");
+    fs::create_dir_all(folder.join("child")).unwrap();
+    fs::write(folder.join("direct"), [1; 8]).unwrap();
+    fs::write(folder.join("child/note"), [2; 12]).unwrap();
+    let store = || Store::new(tmp.path().join("shortcuts.pb"));
+    let original = open_with_store(cx, &[&root], Some(store()));
+    let calls = mock_analysis(&original, cx);
+    let entries = || {
+        platform::entries(&root, || false)
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+    scan(&original, entries());
+    cx.run_until_parked();
+    choose(&original, cx, ("entry-name", 0_u64).into(), false);
+    let (_, _reply) = calls.try_recv().unwrap();
+    cx.update(|cx| original.view.update(cx, |v, _| v.flush_tabs()));
+    let restored = open_with_store(cx, &[] as &[&str], Some(store()));
+    fs::create_dir(root.join("zero")).unwrap();
+    let directory = open(cx, &[&root]);
+    let mut rows: Vec<_> = entries();
+    for (ordinal, row) in rows.iter_mut().enumerate() {
+        row.ordinal = ordinal as u64;
+    }
+    let reports = rows
+        .iter()
+        .find(|row| row.name.as_ref().and_then(platform::decode).unwrap() == "reports")
+        .unwrap()
+        .ordinal;
+    scan(&directory, rows);
+    cx.run_until_parked();
+    cx.update(|cx| {
+        directory
+            .view
+            .update(cx, |v, cx| v.sort(crate::listing::Column::Size, cx))
+    });
+    cx.run_until_parked();
+    cx.update(|cx| {
+        assert!(
+            restored
+                .view
+                .read(cx)
+                .active()
+                .analysis()
+                .unwrap()
+                .waiting()
+        )
+    });
+
+    let (updates, worker) = cx.update(|cx| Service::connect(cx, tmp.path().join("index")).unwrap());
+    cx.update(|cx| Service::send(cx, Command::Add(root.clone())));
+    let state = smol::block_on(smol::future::or(
+        async {
+            loop {
+                let state = updates.recv().await.unwrap();
+                if state.usage_source(&root).is_some() {
+                    break state;
+                }
+            }
+        },
+        async {
+            smol::Timer::after(Duration::from_secs(10)).await;
+            panic!("index failed to publish");
+        },
+    ));
+    cx.update(|cx| cx.global_mut::<Service>().publish(state.clone()));
+    cx.run_until_parked();
+    cx.update_window(directory.window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        let v = directory.view.read(cx);
+        assert_eq!(
+            w.find(("entry-size", reports)).label(),
+            Some(crate::listing::size_label(20, v.locale).as_ref())
+        );
+        assert_eq!(v.active().rows[0].name, "zero");
+        assert!(v.folder_sizes.for_parent(&v.active().folder_key).is_empty());
+        let analysis = restored.view.read(cx).active().analysis().unwrap();
+        let tree = analysis.tree().unwrap();
+        assert_eq!(tree.files[0].name, "direct");
+        assert_eq!(tree.rows.len(), 2);
+        assert!(analysis.request_id() > 0);
+        assert_eq!(
+            analysis
+                .single_result()
+                .unwrap()
+                .subtree
+                .unwrap()
+                .logical_bytes,
+            20
+        );
+    })
+    .unwrap();
+    assert!(restored.requests.is_empty());
+    let mut paused = state;
+    paused.paused = true;
+    cx.update(|cx| cx.global_mut::<Service>().publish(paused));
+    cx.run_until_parked();
+    cx.update(|cx| {
+        assert!(directory.view.read(cx).active().indexed_sizes.is_empty());
+        assert_eq!(directory.view.read(cx).active().rows[0].name, "reports");
+        assert!(
+            restored
+                .view
+                .read(cx)
+                .active()
+                .analysis()
+                .unwrap()
+                .tree()
+                .is_some()
+        );
+        cx.remove_global::<Service>();
+    });
+    worker.join().unwrap();
+}
+
+#[gpui_kit::test]
 fn analysis_restores_matching_rows_on_first_listing_without_rescanning(cx: &mut TestAppContext) {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("sizes.pb");

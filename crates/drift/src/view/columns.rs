@@ -159,7 +159,7 @@ impl Explorer {
                 let metrics = ColumnMetrics::measure(
                     listing.unfiltered_rows(),
                     self.locale,
-                    self.folder_sizes.for_parent(&listing.folder_key),
+                    listing.sizes(&self.folder_sizes),
                     window,
                 );
                 if !listing.unfiltered_rows().is_empty() || !listing.is_directory() {

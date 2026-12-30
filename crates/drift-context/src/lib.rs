@@ -3,6 +3,9 @@
 
 pub mod v1 {
     include!(concat!(env!("OUT_DIR"), "/drift.v1.rs"));
+
+    /// Applies to both the stored shortcut layout and the public sidebar tree.
+    pub const MAX_LOCATION_GROUP_DEPTH: usize = 32;
 }
 
 mod resource;

@@ -44,7 +44,11 @@ impl LocalIndex {
 
     // This is a historical read. Polling would advance the very generation
     // the tab asked for. Never keep an index lock across filesystem I/O.
-    fn direct_files(&self, request: &Request, tx: &Sender<Reply>) -> Option<Reply> {
+    pub(super) fn direct_files(
+        &self,
+        request: &Request,
+        cancelled: impl Fn() -> bool,
+    ) -> Option<Reply> {
         if request.revision.as_ref()? != self.engine.revision() {
             return None;
         }
@@ -54,7 +58,7 @@ impl LocalIndex {
         }
         let mut files = Vec::new();
         for row in self.engine.members(id) {
-            if tx.is_closed() {
+            if cancelled() {
                 return Some(Err(Failure::Changed));
             }
             include(&mut files, row);
@@ -121,8 +125,12 @@ pub(crate) fn start(request: Request, source: Option<Arc<Mutex<LocalIndex>>>) ->
         tx,
         None,
         move |_, tx, _slot| {
-            let cached =
-                source.and_then(|source| source.try_lock().ok()?.direct_files(&request, &tx));
+            let cached = source.and_then(|source| {
+                source
+                    .try_lock()
+                    .ok()?
+                    .direct_files(&request, || tx.is_closed())
+            });
             if !tx.is_closed() {
                 let _ = tx.try_send(cached.unwrap_or_else(|| request.read(&tx)));
             }

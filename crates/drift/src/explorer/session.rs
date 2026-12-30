@@ -118,8 +118,8 @@ impl Explorer {
                 self.recent.tick(cx);
                 self.sync_recents(cx);
             }
-            ListingSource::Directory { .. }
-            | ListingSource::Trash(_)
+            ListingSource::Directory { .. } => self.sync_usage(self.tabs.active_id(), cx),
+            ListingSource::Trash(_)
             | ListingSource::Collection { .. }
             | ListingSource::Search(_) => {}
         }
