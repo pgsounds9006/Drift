@@ -563,6 +563,33 @@ fn sidebar_actions_share_pointer_feedback_and_keep_their_hit_area(cx: &mut TestA
 }
 
 #[gpui_kit::test]
+fn opposite_edges_keep_window_controls_and_status_during_resize(cx: &mut TestAppContext) {
+    let app = open(cx, &[LOCAL]);
+    for dpi in [1., 1.25, 1.5] {
+        cx.simulate_window_scale_factor_change(app.window.into(), dpi);
+        for (width, height) in [
+            (1080., 680.),
+            (575., 680.),
+            (575., 325.),
+            (980., 620.),
+            (540., 320.),
+        ] {
+            cx.simulate_window_resize(app.window.into(), size(px(width), px(height)));
+            cx.update_window(app.window.into(), |_, w, cx| {
+                w.render_frame(cx);
+                let controls = w.find("window-controls").bounds();
+                let status = w.find("status-bar").bounds();
+                let viewport = w.viewport_size();
+                assert!(controls.size.width > px(0.) && status.size.height > px(0.));
+                assert!((controls.right() - viewport.width).abs() * dpi <= px(1.001));
+                assert!((status.bottom() - viewport.height).abs() * dpi <= px(1.001));
+            })
+            .unwrap();
+        }
+    }
+}
+
+#[gpui_kit::test]
 fn title_groups_share_the_inset_with_or_without_navigation(cx: &mut TestAppContext) {
     let app = open(cx, &[LOCAL]);
     for (dpi, zoom, inset) in [(1., 100, 10), (1.25, 90, 6), (1.5, 125, 16)] {

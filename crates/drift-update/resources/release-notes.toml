@@ -1,5 +1,11 @@
 # Add one bilingual entry with each user-visible change. At release time
 # rename [unreleased] to ["x.y.z"]. Keep published entries unchanged.
+["0.24.1"]
+fixes = [
+  { ko = "창의 왼쪽 가장자리를 빠르게 끌 때 오른쪽 위의 최소화·최대화·닫기 버튼이 순간적으로 잘리는 현상을 줄였습니다.", en = "Reduced clipping of the minimize, maximize and close buttons when quickly resizing the window from the left edge." },
+  { ko = "창의 위쪽 가장자리를 빠르게 끌 때 아래쪽 상태바가 순간적으로 사라지는 현상을 줄였습니다.", en = "Reduced flicker of the status bar when quickly resizing the window from the top edge." },
+]
+
 ["0.24.0"]
 improvements = [
   { ko = "AI 클라이언트에서 선택 항목이나 목록을 읽으면 화면에 표시된 이름, 수정 시각과 크기를 함께 받습니다. 폴더 용량은 측정 시각과 부분 합계 여부도 함께 전달합니다.", en = "AI clients now receive the displayed name, modification time and size when reading a selection or list. Folder sizes include the measurement time and whether the total is partial." },

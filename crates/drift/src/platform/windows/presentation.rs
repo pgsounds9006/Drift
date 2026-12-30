@@ -2,7 +2,7 @@
 use gpui_kit::Window;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::Win32::{
-    Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM},
+    Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
     Graphics::Gdi::{RDW_INVALIDATE, RDW_NOERASE, RDW_UPDATENOW, RedrawWindow},
     UI::{
         Shell::{DefSubclassProc, GetWindowSubclass, RemoveWindowSubclass, SetWindowSubclass},
@@ -12,6 +12,7 @@ use windows::Win32::{
 
 const BUSY: usize = 1;
 const SIZING: usize = 2;
+const PAINTED: usize = 4;
 
 pub(super) fn handle(window: &Window) -> Option<HWND> {
     let RawWindowHandle::Win32(raw) = HasWindowHandle::window_handle(window).ok()?.as_raw() else {
@@ -113,6 +114,42 @@ fn progress_cursor(busy: bool) {
     }
 }
 
+// A left/top drag changes the window origin. If Windows moves the previous
+// surface first, controls anchored to the opposite edge jump or get clipped.
+fn anchored_resize(previous: RECT, next: RECT) -> Option<LPARAM> {
+    let left = next.left != previous.left && next.right == previous.right;
+    let top = next.top != previous.top && next.bottom == previous.bottom;
+    if !left && !top {
+        return None;
+    }
+    let width = u16::try_from(next.right.checked_sub(next.left)?).ok()?;
+    let height = u16::try_from(next.bottom.checked_sub(next.top)?).ok()?;
+    (width != 0 && height != 0).then_some(LPARAM((width as isize) | ((height as isize) << 16)))
+}
+
+#[test]
+fn only_resizing_from_a_moving_origin_prepares_a_new_drawable() {
+    let rect = |left, top, right, bottom| RECT {
+        left,
+        top,
+        right,
+        bottom,
+    };
+    let old = rect(-1200, -100, -200, 500);
+    let size = |next| anchored_resize(old, next).map(|lp| (lp.0 as u16, (lp.0 >> 16) as u16));
+    assert_eq!(size(rect(-1152, -100, -200, 500)), Some((952, 600)));
+    assert_eq!(size(rect(-1200, -148, -200, 500)), Some((1000, 648)));
+    assert_eq!(size(rect(-1248, -52, -200, 500)), Some((1048, 552)));
+    assert_eq!(size(rect(-1152, -100, -200, 420)), Some((952, 520)));
+    assert_eq!(size(rect(-1200, -52, -152, 500)), Some((1048, 552)));
+    assert_eq!(size(rect(-1200, -100, -152, 420)), None);
+    assert_eq!(size(rect(-1152, -100, -152, 500)), None);
+    assert_eq!(size(rect(-1200, -52, -200, 548)), None);
+    assert_eq!(size(old), None);
+    assert_eq!(size(rect(-200, -100, -200, 500)), None);
+    assert_eq!(size(rect(-1200, -70000, -200, 500)), None);
+}
+
 unsafe extern "system" fn presentation(
     hwnd: HWND,
     msg: u32,
@@ -121,22 +158,45 @@ unsafe extern "system" fn presentation(
     id: usize,
     state: usize,
 ) -> LRESULT {
-    // SAFETY: always forward to GPUI once, and let it update its drawable size
-    // before requesting paint inside the native interactive resize loop.
+    // SAFETY: WM_NCCALCSIZE with a nonzero wParam provides NCCALCSIZE_PARAMS
+    // for this synchronous call. Copy the old client rect before GPUI replaces
+    // it, then use GPUI's new client rect (including the custom frame insets).
     unsafe {
         match msg {
             WM_ENTERSIZEMOVE => {
                 let _ = SetWindowSubclass(hwnd, Some(presentation), id, state | SIZING);
             }
             WM_EXITSIZEMOVE => {
-                let _ = SetWindowSubclass(hwnd, Some(presentation), id, state & !SIZING);
+                let _ =
+                    SetWindowSubclass(hwnd, Some(presentation), id, state & !(SIZING | PAINTED));
+            }
+            WM_SIZE if state & PAINTED != 0 => {
+                let _ = SetWindowSubclass(hwnd, Some(presentation), id, state & !PAINTED);
             }
             WM_NCDESTROY => {
                 let _ = RemoveWindowSubclass(hwnd, Some(presentation), id);
             }
             _ => {}
         }
+        let previous = (state & SIZING != 0 && msg == WM_NCCALCSIZE && wp.0 != 0 && lp.0 != 0)
+            .then(|| (*(lp.0 as *const NCCALCSIZE_PARAMS)).rgrc[2]);
         let result = DefSubclassProc(hwnd, msg, wp, lp);
+        let mut paint = state & SIZING != 0
+            && (msg == WM_EXITSIZEMOVE
+                || (msg == WM_SIZE && state & PAINTED == 0 && wp.0 != SIZE_MINIMIZED as usize));
+        if let Some(previous) = previous
+            && let Some(size) =
+                anchored_resize(previous, (*(lp.0 as *const NCCALCSIZE_PARAMS)).rgrc[0])
+            && !IsZoomed(hwnd).as_bool()
+            && !IsIconic(hwnd).as_bool()
+        {
+            // Let GPUI prepare the new frame before Windows moves the old
+            // one. Still forward the real WM_SIZE, but don't force a second
+            // synchronous paint for the same change.
+            let _ = SetWindowSubclass(hwnd, Some(presentation), id, state | PAINTED);
+            DefSubclassProc(hwnd, WM_SIZE, WPARAM(SIZE_RESTORED as usize), size);
+            paint = true;
+        }
         if matches!(
             msg,
             WM_KEYDOWN | WM_KEYUP | WM_CHAR | WM_SETFOCUS | WM_KILLFOCUS
@@ -146,9 +206,7 @@ unsafe extern "system" fn presentation(
         if msg == WM_SETCURSOR && state & BUSY != 0 && (lp.0 as u32 & 0xffff) == HTCLIENT {
             progress_cursor(true);
         }
-        if state & SIZING != 0
-            && (msg == WM_EXITSIZEMOVE || (msg == WM_SIZE && wp.0 != SIZE_MINIMIZED as usize))
-        {
+        if paint {
             let _ = RedrawWindow(
                 Some(hwnd),
                 None,
