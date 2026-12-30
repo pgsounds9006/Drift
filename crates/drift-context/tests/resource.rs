@@ -24,6 +24,7 @@ fn locations_require_unique_ids_and_group_parents_in_preorder() {
         id: id.into(),
         parent_id: parent.map(str::to_owned),
         name: "item".into(),
+        space: None,
         kind: Some(kind),
     };
     let trash = node("trash", None, Kind::Trash(Default::default()));

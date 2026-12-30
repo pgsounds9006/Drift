@@ -150,6 +150,7 @@ message SidebarLocation {
   string name = 1;
   string id = 8; // Opaque occurrence ID, distinct even for repeated paths.
   optional string parent_id = 9; // An enclosing section or group. Absent at the root.
+  ContextDriveSpace space = 10; // Only for drive roots with a displayed capacity.
   oneof kind {
     Drive drive = 2;
     PathValue sync_root = 3;
@@ -215,6 +216,12 @@ message CollectionContext {
 message FolderContext {
   PathValue path = 1;
   optional string filter = 2;
+  ContextDriveSpace space = 3;
+}
+
+message ContextDriveSpace {
+  uint64 used_bytes = 1;
+  uint64 total_bytes = 2;
 }
 
 message SearchContext {
@@ -233,13 +240,24 @@ message ContextSelection {
   }
 }
 
-// Public projection of the original path and kind. Keep the v1 wire layout
-// but exclude operation evidence, including when reading older messages.
+// Snapshot of displayed columns. Never expose operation evidence or fetch
+// missing attributes. Absence and a measured zero are distinct.
 message ContextItem {
   PathValue path = 1;
   ItemKind kind = 2;
   reserved 3;
   reserved "expected_identity";
+  optional string name = 4;
+  optional int64 modified_at_ms = 5;
+  optional uint64 size_bytes = 6;
+  optional int64 visited_at_ms = 7;
+  FolderObservation measurement = 8;
+
+  message FolderObservation {
+    int64 observed_at_ms = 1;
+    bool partial = 2;
+    bool changed_since_measurement = 3;
+  }
 }
 
 message ResolvedSelection {

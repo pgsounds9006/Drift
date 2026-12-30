@@ -123,11 +123,11 @@ fn read_locations(view: &Explorer) -> serde_json::Value {
 fn locations_follow_sidebar_order_and_keep_collapsed_descendants(cx: &mut TestAppContext) {
     use crate::{
         localization::text,
-        places::{DriveInfo, Drives, SyncRoot},
+        places::{DriveInfo, DriveSpace, Drives, SyncRoot},
     };
     use serde_json::json;
 
-    let app = open(cx, &[LOCAL]);
+    let app = open(cx, &[r"C:\"]);
     scan(&app, vec![]);
     cx.run_until_parked();
     cx.update_window(app.window.into(), |_, w, cx| {
@@ -144,7 +144,7 @@ fn locations_follow_sidebar_order_and_keep_collapsed_descendants(cx: &mut TestAp
                 DriveInfo {
                     label: Some("Data".into()),
                     kind: text::DRIVE_LOCAL,
-                    space: None,
+                    space: Some(DriveSpace { used: 188, total: 200 }),
                 },
                 cx,
             );
@@ -168,7 +168,8 @@ fn locations_follow_sidebar_order_and_keep_collapsed_descendants(cx: &mut TestAp
             let roots = v.tree.fixed_roots();
             assert_eq!(snapshot, json!({
                 "schemaVersion":3, "status":"ok", "items":[
-                    {"id":format!("root:{}",roots[0].id), "kind":"drive", "name":"C:", "label":"Data", "path":{"text":r"C:\"}},
+                    {"id":format!("root:{}",roots[0].id), "kind":"drive", "name":"C:", "label":"Data", "path":{"text":r"C:\"},
+                     "usedBytes":188, "totalBytes":200, "freeBytes":12},
                     {"id":format!("root:{}",roots[1].id), "kind":"sync_root", "name":"팀 공유", "path":{"text":r"D:\cloud"}},
                     {"id":"3", "kind":"section", "name":"프로젝트", "collapsed":false},
                     {"id":"4", "parentId":"3", "kind":"group", "name":"설계", "collapsed":true},
@@ -176,6 +177,10 @@ fn locations_follow_sidebar_order_and_keep_collapsed_descendants(cx: &mut TestAp
                     {"id":"trash", "kind":"trash", "name":v.locale.text(text::TRASH_TITLE), "uri":"drift://trash"}
                 ]
             }));
+            let tab = items(v, &format!("drift://tabs/{}-{}", v.window_id, v.tabs.active_id()));
+            for key in ["usedBytes", "totalBytes", "freeBytes"] {
+                assert_eq!(tab["target"][key], snapshot["items"][0][key]);
+            }
             assert_eq!(v.tree.snapshot(), original);
             v.update_group(3, |g| g.collapsed = true, cx);
             v.replace_sync_roots(vec![], cx);
@@ -205,6 +210,7 @@ fn registered_drive_uses_the_same_title_as_a_system_drive(cx: &mut TestAppContex
             assert_eq!(folder["kind"], "folder");
             assert_eq!(folder["name"], "Q:");
             assert_eq!(folder["path"]["text"], r"Q:\");
+            assert!(folder.get("freeBytes").is_none());
             v.replace_drives(
                 Drives {
                     visible: vec![drive],
@@ -422,8 +428,12 @@ fn capture_is_atomic_and_revision_ignores_sort_and_settings(cx: &mut TestAppCont
     let Some(Outcome::Context(old)) = resolve(snapshot).outcome else {
         panic!()
     };
-    assert!(matches!(selection(old), State::Resolved(s)
-        if s.items == [filesystem::item_target(r"C:\work\b.txt".as_ref(), false).into()]));
+    let mut expected: drift_core::v1::ContextItem =
+        filesystem::item_target(r"C:\work\b.txt".as_ref(), false).into();
+    expected.name = Some("b.txt".into());
+    expected.modified_at_ms = Some(1_700_000_000_000);
+    expected.size_bytes = Some(2048);
+    assert!(matches!(selection(old), State::Resolved(s) if s.items == [expected]));
     assert!(app.requests.is_empty() && app.searches.is_empty() && app.opened.is_empty());
 }
 
@@ -508,7 +518,8 @@ fn a_missing_history_selection_is_unresolved_not_empty(cx: &mut TestAppContext) 
                 .clear();
             assert!(matches!(selection(read(view)), State::Resolved(s) if s.items.is_empty()));
             view.tabs.listing_mut(id).unwrap().selection.ordinals = vec![ordinal];
-            assert!(matches!(selection(read(view)), State::Resolved(s) if s.items.len() == 1));
+            assert!(matches!(selection(read(view)), State::Resolved(s)
+                if s.items.len() == 1 && s.items[0].visited_at_ms.is_some()));
             view.tabs
                 .listing_mut(id)
                 .unwrap()
@@ -567,8 +578,10 @@ fn applied_queries_do_not_inherit_the_origin_or_old_hits(cx: &mut TestAppContext
         .update_window(app.window.into(), |_, window, cx| {
             let result = read(app.view.read(cx));
             let previous = result.revision;
-            assert!(matches!(selection(result), State::Resolved(s)
-            if s.items == [filesystem::item_target(&remote, false).into()]));
+            let mut expected: drift_core::v1::ContextItem =
+                filesystem::item_target(&remote, false).into();
+            expected.name = Some("report.pdf".into());
+            assert!(matches!(selection(result), State::Resolved(s) if s.items == [expected]));
             window.input("2", cx);
             previous
         })
@@ -662,7 +675,10 @@ fn tools_bind_to_one_kind_and_window_without_stealing_focus(cx: &mut TestAppCont
                 let tab = v.tabs.active_id();
                 assert_ne!(original, tab);
                 assert_eq!(v.active().rows.len(), 3);
-                assert_eq!(items(v, uri)["items"][1]["path"]["text"], json!(b));
+                let row = &items(v, uri)["items"][1];
+                assert_eq!(row["path"]["text"], json!(b));
+                assert_eq!(row["sizeBytes"], 8);
+                assert!(row["modifiedAtMs"].is_number());
                 assert_eq!(v.active().result_hit(1).unwrap().path, b);
                 assert!(v.active().result_hit(2).unwrap().directory);
                 v.tabs.active_mut().select(1, false, false);
@@ -675,6 +691,11 @@ fn tools_bind_to_one_kind_and_window_without_stealing_focus(cx: &mut TestAppCont
                     panic!()
                 };
                 assert_eq!(selected.items[0].path, Some(path));
+                assert_eq!(selected.items[0].size_bytes, Some(8));
+                assert_eq!(
+                    selected.items[0].modified_at_ms,
+                    row["modifiedAtMs"].as_i64()
+                );
                 v.tabs.active_mut().begin_filter();
                 v.tabs.active_mut().filter_by("txt".into(), tab, cx);
                 assert_eq!(v.active().rows.len(), 2);
@@ -737,6 +758,77 @@ pub(super) fn items(view: &Explorer, uri: &str) -> serde_json::Value {
 }
 
 #[gpui_kit::test]
+fn selection_and_page_share_visible_folder_measurements_without_new_work(cx: &mut TestAppContext) {
+    use crate::listing::{FolderSizes, Sizes};
+    use drift_core::v1::{
+        EntryIdentity, FolderMeasurement, IndexCoverage, index_coverage::Freshness,
+    };
+    use serde_json::json;
+    let app = open(cx, &[LOCAL]);
+    let identity = EntryIdentity {
+        folder_key: vec![1],
+        entry_key: vec![2],
+    };
+    scan(
+        &app,
+        vec![DirectoryEntry {
+            directory: true,
+            identity: Some(identity.clone()),
+            size_bytes: None,
+            ..entry(0, "drift")
+        }],
+    );
+    cx.run_until_parked();
+    cx.update(|cx| {
+        app.view.update(cx, |v, _| {
+            v.tabs.active_mut().select(0, false, false);
+            let uri = format!("drift://tabs/{}-{}", v.window_id, v.tabs.active_id());
+            let row = |view: &Explorer| {
+                let tab = items(view, &uri);
+                let page = items(view, tab["itemsUri"].as_str().unwrap());
+                assert_eq!(tab["selection"]["items"], page["items"]);
+                page["items"][0].clone()
+            };
+            assert!(row(v).get("sizeBytes").is_none());
+            v.folder_sizes = FolderSizes::from_measurements([FolderMeasurement {
+                parent: Some(crate::platform::encode(LOCAL.as_ref())),
+                identity: Some(identity.clone()),
+                logical_bytes: 0,
+                observed_unix_ms: 1000,
+                coverage: Some(IndexCoverage { freshness: Freshness::Pending.into(), omissions: vec![] }),
+            }]);
+            let partial = row(v);
+            assert_eq!(partial.get("sizeBytes"), Some(&serde_json::Value::Null));
+            assert_eq!(partial["sizePartial"], true);
+            assert_eq!(partial["changedSinceMeasurement"], true);
+            let indexed = |bytes| Sizes::indexed(crate::index::analysis::usage::Totals {
+                entries: vec![(identity.clone(), bytes)],
+                observed_ms: 1_700_000_000_001,
+            });
+            v.tabs.active_mut().indexed_sizes = indexed(0);
+            let empty = row(v);
+            assert_eq!(empty["sizeBytes"], 0);
+            assert_eq!(empty["sizePartial"], false);
+            v.tabs.active_mut().indexed_sizes = indexed(161_920_267_059);
+            assert_eq!(row(v), json!({
+                "path":{"text":r"C:\work\drift"}, "name":"drift", "kind":"folder",
+                "modifiedAtMs":1_700_000_000_000_i64, "sizeBytes":161_920_267_059_u64,
+                "sizeObservedAtMs":1_700_000_000_001_i64, "sizePartial":false, "changedSinceMeasurement":false
+            }));
+            let snapshot = v.current_context(&v.window_id, Default::default());
+            let prefs = v.settings.values.file_columns.get_or_insert_default();
+            prefs.hide_modified = true;
+            prefs.hide_size = true;
+            v.tabs.active_mut().indexed_sizes = Sizes::default();
+            assert_eq!(row(v), json!({"path":{"text":r"C:\work\drift"}, "name":"drift", "kind":"folder"}));
+            let Some(Outcome::Context(old)) = resolve(snapshot).outcome else { panic!() };
+            assert!(matches!(selection(old), State::Resolved(s) if s.items[0].size_bytes == Some(161_920_267_059)));
+        });
+    });
+    assert!(app.requests.is_empty() && app.searches.is_empty() && app.opened.is_empty());
+}
+
+#[gpui_kit::test]
 fn set_search_returns_the_accepted_page_status_and_reuses_the_exact_tab(cx: &mut TestAppContext) {
     use serde_json::json;
     let app = open(cx, &[LOCAL]);
@@ -773,6 +865,8 @@ fn set_search_returns_the_accepted_page_status_and_reuses_the_exact_tab(cx: &mut
     assert_eq!(req.query, "ext:mp3");
     let hit = |i| SearchHit {
         path: Some(crate::platform::encode(format!(r"C:\test{i}.mp3").as_ref())),
+        modified_unix_ms: Some(1234),
+        size_bytes: Some(i as u64),
         ..Default::default()
     };
     let total = req.limit + 1;
@@ -792,6 +886,13 @@ fn set_search_returns_the_accepted_page_status_and_reuses_the_exact_tab(cx: &mut
                 let search = v.tabs.active_id();
                 let page = items(v, uri);
                 assert_eq!(page["items"][0]["path"]["text"], r"C:\test0.mp3");
+                assert_eq!(page["items"][0]["name"], "test0.mp3");
+                assert_eq!(page["items"][0]["modifiedAtMs"], 1234);
+                assert_eq!(page["items"][0]["sizeBytes"], 0);
+                assert_eq!(
+                    items(v, id.as_str().unwrap())["selection"]["items"][0],
+                    page["items"][0]
+                );
                 assert_eq!(page["items"].as_array().unwrap().len(), req.limit as usize);
                 assert!(app.searches.is_empty());
                 let queue = app.searches.clone();
@@ -816,6 +917,8 @@ fn set_search_returns_the_accepted_page_status_and_reuses_the_exact_tab(cx: &mut
                 let last = items(v, page["nextUri"].as_str().unwrap());
                 worker.join().unwrap();
                 assert_eq!(last["items"].as_array().unwrap().len(), 1);
+                assert_eq!(last["items"][0]["sizeBytes"], req.limit);
+                assert_eq!(last["items"][0]["modifiedAtMs"], 1234);
                 assert!(last.get("nextUri").is_none());
                 assert_eq!(v.active().selection.single(), Some(0));
                 v.dispatch(Action::ActivateTab(original), w, cx);

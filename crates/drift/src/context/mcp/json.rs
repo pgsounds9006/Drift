@@ -25,14 +25,47 @@ pub(super) fn item(item: ContextItem) -> Option<Value> {
         ItemKind::Folder => "folder",
         ItemKind::Unspecified => return None,
     };
-    Some(json!({ "kind": kind, "path": path(item.path)? }))
+    let mut value = json!({ "kind": kind, "path": path(item.path)? });
+    if let Some(name) = item.name {
+        value["name"] = json!(name);
+    }
+    if let Some(time) = item.modified_at_ms {
+        value["modifiedAtMs"] = json!(time);
+    }
+    if let Some(time) = item.visited_at_ms {
+        value["visitedAtMs"] = json!(time);
+    }
+    if item.size_bytes.is_some() || item.measurement.is_some() {
+        value["sizeBytes"] = json!(item.size_bytes);
+    }
+    if let Some(measurement) = item.measurement {
+        value["sizeObservedAtMs"] = json!(measurement.observed_at_ms);
+        value["sizePartial"] = json!(measurement.partial);
+        value["changedSinceMeasurement"] = json!(measurement.changed_since_measurement);
+    }
+    Some(value)
+}
+
+fn with_space(mut value: Value, space: Option<drift_core::v1::ContextDriveSpace>) -> Value {
+    if let Some(space) = space
+        && space.total_bytes > 0
+        && let Some(free) = space.total_bytes.checked_sub(space.used_bytes)
+    {
+        value["totalBytes"] = json!(space.total_bytes);
+        value["usedBytes"] = json!(space.used_bytes);
+        value["freeBytes"] = json!(free);
+    }
+    value
 }
 
 fn target(target: Kind) -> Option<Value> {
     Some(match target {
-        Kind::Folder(folder) => json!({
-            "kind": "folder", "path": path(folder.path)?, "filter": folder.filter,
-        }),
+        Kind::Folder(folder) => with_space(
+            json!({
+                "kind": "folder", "path": path(folder.path)?, "filter": folder.filter,
+            }),
+            folder.space,
+        ),
         Kind::Search(search) => json!({
             "kind": "search", "provider": search.provider, "query": search.query,
         }),
@@ -44,7 +77,7 @@ fn target(target: Kind) -> Option<Value> {
     })
 }
 
-fn selection(state: State) -> Option<Value> {
+pub(super) fn selection(state: State) -> Option<Value> {
     match state {
         State::Resolved(resolved) => {
             let items = resolved
@@ -144,7 +177,7 @@ fn locations(items: Vec<SidebarLocation>) -> Result<Value, ContextError> {
             row["parentId"] = json!(parent);
         }
         row["name"] = json!(item.name);
-        rows.push(row);
+        rows.push(with_space(row, item.space));
     }
     Ok(Value::Array(rows))
 }
@@ -379,6 +412,7 @@ mod tests {
         let items = vec![ContextItem {
             kind: ItemKind::File.into(),
             path: Some(Representation::UnitsLe(vec![67, 0, 58, 0, 92, 0, 0, 216]).into()),
+            ..Default::default()
         }];
         let value = project(State::Resolved(ResolvedSelection { items })).unwrap();
         assert_eq!(

@@ -5,29 +5,90 @@ pub(crate) mod mcp;
 use crate::{
     explorer::Explorer,
     filesystem,
-    listing::{Listing, Rows},
+    listing::{Listing, Row, Rows, Sizes},
     localization::text,
     platform, settings,
 };
 use drift_core::v1::{
-    AboutContext, ContextBinding, ContextError, ContextResult, ContextSelection, ContextTarget,
-    ContextVisit, EntrySelection, FolderContext, HistoryContext, ItemTarget, LocationsContext,
-    NoContextReason, OpenTab, OpenTabsContext, ReadCurrentContext, RecentContext,
+    AboutContext, ContextBinding, ContextDriveSpace, ContextError, ContextItem, ContextResult,
+    ContextSelection, ContextTarget, ContextVisit, EntrySelection, FolderContext, HistoryContext,
+    LocationsContext, NoContextReason, OpenTab, OpenTabsContext, ReadCurrentContext, RecentContext,
     ResolvedSelection, SearchContext, SelectionUnavailableReason as Reason, SettingsContext,
     SidebarLocation, Tab, TabRef, WorkContext, context_result::Outcome, context_selection::State,
     context_target::Kind, navigation_session::Load, read_resource::Query, sidebar_location,
     tab::Content,
 };
 use gpui_kit::{App, Entity, Window};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+// Keep row values and the size map from the same view. Resolving a captured
+// selection must not see a later sort, cache refresh or column preference.
+#[derive(Default)]
+struct Columns {
+    hide_modified: bool,
+    hide_size: bool,
+    sizes: Sizes,
+}
+
+impl Columns {
+    fn capture(view: &Explorer, listing: &Listing) -> Self {
+        if !listing.is_directory() {
+            return Self::default();
+        }
+        let prefs = view.settings.columns_for(&listing.folder_key);
+        Self {
+            hide_modified: prefs.hide_modified,
+            hide_size: prefs.hide_size,
+            sizes: if prefs.hide_size {
+                Sizes::default()
+            } else {
+                listing.sizes(&view.folder_sizes)
+            },
+        }
+    }
+
+    fn item(&self, path: &Path, row: &Row) -> ContextItem {
+        let mut item: ContextItem = filesystem::item_target(path, row.directory).into();
+        item.name = Some(row.label.to_string());
+        if !self.hide_modified {
+            item.modified_at_ms = row.modified;
+        }
+        if !self.hide_size {
+            item.size_bytes = row.size;
+            if let Some(size) = self.sizes.get(row) {
+                item.size_bytes = size.amount();
+                item.measurement = Some(drift_core::v1::context_item::FolderObservation {
+                    observed_at_ms: size.observed_ms,
+                    partial: !size.status.confirmed(),
+                    changed_since_measurement: row.modified_since(size.observed_ms),
+                });
+            }
+        }
+        item
+    }
+}
+
+fn detail_item(list: &Listing, row: &Row) -> Option<ContextItem> {
+    let detail = list.details.entries.get(row.ordinal as usize)?;
+    let mut item = Columns::default().item(&detail.path, row);
+    if list.is_history() {
+        item.visited_at_ms = detail.time.map(|ns| ns / 1_000_000);
+    }
+    Some(item)
+}
 
 enum Selection {
-    Items(Vec<ItemTarget>),
-    Folder(PathBuf, Rows, EntrySelection),
+    Items(Vec<ContextItem>),
+    Folder(PathBuf, Rows, EntrySelection, Columns),
 }
 
 impl Selection {
-    fn capture(listing: &Listing, target: &Kind, tab: &Tab) -> Result<Self, Reason> {
+    fn capture(
+        view: &Explorer,
+        listing: &Listing,
+        target: &Kind,
+        tab: &Tab,
+    ) -> Result<Self, Reason> {
         if listing.analysis().is_some() {
             // Analysis rows include synthetic totals. They are not file selections.
             return Err(Reason::Unresolved);
@@ -39,9 +100,15 @@ impl Selection {
             if listing.selection.ordinals.is_empty() {
                 return Ok(Self::Items(Vec::new()));
             }
-            return listing
-                .selected_targets(|| None, false)
-                .map(Self::Items)
+            let items = listing
+                .rows
+                .iter()
+                .filter(|row| listing.selection.contains(row.ordinal))
+                .map(|row| detail_item(listing, row))
+                .collect::<Option<Vec<_>>>()
+                .ok_or(Reason::Unresolved)?;
+            return (items.len() == listing.selection.ordinals.len())
+                .then_some(Self::Items(items))
                 .ok_or(Reason::Unresolved);
         }
         if let Some(search) = listing.search() {
@@ -56,13 +123,23 @@ impl Selection {
             if search.selected.len() > ResolvedSelection::MAX_ITEMS {
                 return Err(Reason::TooLarge);
             }
-            if search.selected.is_empty() {
-                return Ok(Self::Items(Vec::new()));
-            }
-            return search
-                .selected_targets()
-                .map(Self::Items)
-                .ok_or(Reason::Unresolved);
+            let items = search
+                .selected
+                .iter()
+                .map(|(&index, selected)| {
+                    // A selected path can outlive its cached page. Never issue a
+                    // search or borrow metadata from a replacement at that offset.
+                    if let Some(row) = search
+                        .hit(index)
+                        .filter(|row| row.matches_selection(selected))
+                    {
+                        Columns::default().item(&row.item.path, &row.file)
+                    } else {
+                        filesystem::item_target(&selected.item.path, selected.item.directory).into()
+                    }
+                })
+                .collect();
+            return Ok(Self::Items(items));
         }
 
         if listing.selection_pending() {
@@ -90,15 +167,16 @@ impl Selection {
             path.into(),
             listing.rows.clone(),
             selection.clone(),
+            Columns::capture(view, listing),
         ))
     }
 
     fn resolve(self) -> Result<ResolvedSelection, Reason> {
         let items = match self {
-            Self::Items(items) => items.into_iter().map(Into::into).collect(),
-            Self::Folder(path, rows, selection) => {
+            Self::Items(items) => items,
+            Self::Folder(path, rows, selection, columns) => {
                 Listing::map_rows(&rows, &selection, path, |path, row| {
-                    filesystem::item_target(&path, row.directory).into()
+                    columns.item(&path, row)
                 })
                 .ok_or(Reason::Unresolved)?
             }
@@ -117,6 +195,18 @@ pub(crate) struct Snapshot {
 }
 
 impl Explorer {
+    fn context_space(&self, path: &Path) -> Option<ContextDriveSpace> {
+        let space = self
+            .host
+            .places
+            .drive(platform::drive_letter(path)?)?
+            .space?;
+        Some(ContextDriveSpace {
+            used_bytes: space.used,
+            total_bytes: space.total,
+        })
+    }
+
     pub(crate) fn current_context(
         &self,
         window_id: &str,
@@ -170,6 +260,7 @@ impl Explorer {
                     .and_then(|l| l.path_value())
                     .ok_or(unsupported)?;
                 Kind::Folder(FolderContext {
+                    space: platform::decode(&path).and_then(|p| self.context_space(Path::new(&p))),
                     path: Some(path.into_owned()),
                     filter: listing.filter_query().filter(|s| !s.is_empty()),
                 })
@@ -186,7 +277,7 @@ impl Explorer {
                 window_id: window_id.to_owned(),
                 tab_id: tab.id,
             },
-            selection: Selection::capture(listing, &target, tab),
+            selection: Selection::capture(self, listing, &target, tab),
             target,
             revision: listing.context_revision(),
         })
@@ -235,6 +326,7 @@ impl Explorer {
             };
             items.push(SidebarLocation {
                 id: format!("root:{}", root.id),
+                space: self.context_space(path),
                 parent_id: None,
                 name,
                 kind: Some(kind),
@@ -243,7 +335,7 @@ impl Explorer {
         // A rendered section may lack a heading. The registration stream keeps
         // its ID and all descendants, including those hidden by a collapsed group.
         for entry in registrations.visible() {
-            let (name, kind) = if let Some(group) = &entry.group {
+            let (name, kind, space) = if let Some(group) = &entry.group {
                 let branch = Branch {
                     collapsed: group.collapsed,
                 };
@@ -252,7 +344,7 @@ impl Explorer {
                 } else {
                     Kind::Group(branch)
                 };
-                (group.name.clone(), kind)
+                (group.name.clone(), kind, None)
             } else {
                 let Some(folder) = &entry.folder else {
                     continue;
@@ -267,10 +359,11 @@ impl Explorer {
                 } else {
                     name.into_owned()
                 };
-                (name, Kind::Folder(folder.clone()))
+                (name, Kind::Folder(folder.clone()), self.context_space(path))
             };
             items.push(SidebarLocation {
                 id: entry.id.to_string(),
+                space,
                 parent_id: (entry.parent != 0).then(|| entry.parent.to_string()),
                 name,
                 kind: Some(kind),
@@ -278,6 +371,7 @@ impl Explorer {
         }
         items.push(SidebarLocation {
             id: crate::tree::TRASH.into(),
+            space: None,
             parent_id: None,
             name: self.locale.text(text::TRASH_TITLE).to_owned(),
             kind: Some(Kind::Trash(Trash {})),

@@ -29,6 +29,7 @@ impl From<ItemTarget> for ContextItem {
         Self {
             path: target.path,
             kind: target.kind,
+            ..Default::default()
         }
     }
 }

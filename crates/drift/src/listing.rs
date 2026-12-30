@@ -80,8 +80,8 @@ pub struct Row {
     pub hidden: bool,
     pub may_be_placeholder: bool,
     key: String,
-    modified: Option<i64>,
-    size: Option<u64>,
+    pub(crate) modified: Option<i64>,
+    pub(crate) size: Option<u64>,
     size_identity: std::sync::OnceLock<Box<sizes::Key>>,
     display: Mutex<Option<Box<RowDisplay>>>,
 }

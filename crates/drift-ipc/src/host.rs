@@ -71,6 +71,16 @@ pub struct Reply {
     request_id: u64,
 }
 
+/// Check the complete frame payload before committing to a resource response.
+/// Every nonzero fixed64 request ID has the same encoded length.
+pub fn mcp_reply_fits(outcome: &mcp_reply::Outcome) -> bool {
+    let envelope = McpReply {
+        request_id: u64::MAX,
+        outcome: None,
+    };
+    envelope.encoded_len() + outcome.encoded_len() <= MAX_REPLY
+}
+
 impl Reply {
     pub(super) fn read_mcp(&mut self, activation: u64) -> io::Result<Incoming> {
         let mut length = [0; 4];

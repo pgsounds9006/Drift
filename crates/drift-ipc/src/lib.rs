@@ -14,7 +14,7 @@ pub use client::{Catalog, catalog, exchange};
 #[cfg(feature = "host")]
 mod host;
 #[cfg(feature = "host")]
-pub use host::{Incoming, Reply, Request, listen};
+pub use host::{Incoming, Reply, Request, listen, mcp_reply_fits};
 
 use windows::{
     Win32::UI::WindowsAndMessaging::RegisterWindowMessageW,

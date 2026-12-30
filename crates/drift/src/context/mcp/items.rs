@@ -2,11 +2,12 @@
 //! results are read in place. Missing search pages never move the viewport.
 use super::json::{SCHEMA, item};
 use crate::{
+    context::{Columns, detail_item},
     explorer::Explorer,
     filesystem,
     search::{Job, PAGE, Provider},
 };
-use drift_core::v1::{ItemTarget, SearchRequest, TabRef, navigation_session::Load};
+use drift_core::v1::{ContextItem, SearchRequest, TabRef, navigation_session::Load};
 use serde_json::{Value, json};
 use std::time::Duration;
 
@@ -16,7 +17,7 @@ pub(super) fn link(uri: &str, generation: u64, offset: usize) -> String {
 
 pub(crate) struct Page {
     data: Value,
-    items: Vec<ItemTarget>,
+    items: Vec<ContextItem>,
     fetch: Option<(async_channel::Sender<Job>, SearchRequest)>,
 }
 
@@ -105,11 +106,11 @@ pub(super) fn capture(view: &Explorer, uri: &str) -> Option<Page> {
     if end < total {
         page.data["nextUri"] = json!(link(base, generation, end));
     }
+    let columns = Columns::capture(view, list);
     if let Some(search) = list.search() {
         for i in offset..end {
             if let Some(hit) = search.hit(i) {
-                page.items
-                    .push(filesystem::item_target(&hit.item.path, hit.item.directory));
+                page.items.push(columns.item(&hit.item.path, &hit.file));
             } else {
                 let s = tab.search()?;
                 let Ok(queue) = view.host.search.as_ref()?.queue() else {
@@ -133,13 +134,12 @@ pub(super) fn capture(view: &Explorer, uri: &str) -> Option<Page> {
     } else {
         let folder = tab.location().and_then(filesystem::path);
         for row in &list.rows[offset..end] {
-            let path = if let Some(parent) = &folder {
-                row.native_path(parent)
+            let item = if let Some(parent) = &folder {
+                columns.item(&row.native_path(parent), row)
             } else {
-                list.details.entries.get(row.ordinal as usize)?.path.clone()
+                detail_item(list, row)?
             };
-            page.items
-                .push(filesystem::item_target(&path, row.directory));
+            page.items.push(item);
         }
     }
     page.data["status"] = json!("ready");
@@ -176,15 +176,22 @@ impl Page {
                     self.data["status"] = json!("failed");
                     return self.data;
                 };
-                self.items
-                    .push(filesystem::item_target(&path, hit.directory));
+                let mut item: ContextItem = filesystem::item_target(&path, hit.directory).into();
+                item.name = Some(
+                    crate::platform::folder_name(&path)
+                        .to_string_lossy()
+                        .into_owned(),
+                );
+                item.size_bytes = hit.size_bytes;
+                item.modified_at_ms = hit.modified_unix_ms;
+                self.items.push(item);
             }
         }
         if self.data["status"] == "ready" && self.data.get("items").is_none() {
             self.data["items"] = Value::Array(
                 self.items
                     .into_iter()
-                    .map(|it| item(it.into()).expect("validated item"))
+                    .map(|it| item(it).expect("validated item"))
                     .collect(),
             );
         }

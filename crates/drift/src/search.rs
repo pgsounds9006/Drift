@@ -111,6 +111,10 @@ pub struct SearchRow {
 }
 
 impl SearchRow {
+    pub(crate) fn matches_selection(&self, selected: &SelectedHit) -> bool {
+        self.item == selected.item && self.object == selected.object
+    }
+
     fn selected(&self) -> SelectedHit {
         SelectedHit {
             item: self.item.clone(),
@@ -186,7 +190,7 @@ impl SortSelection {
 fn changed_page(selected: &BTreeMap<usize, SelectedHit>, start: usize, rows: &[SearchRow]) -> bool {
     selected.range(start..start + PAGE).any(|(&i, item)| {
         rows.get(i - start)
-            .is_none_or(|row| row.item != item.item || row.object != item.object)
+            .is_none_or(|row| !row.matches_selection(item))
     })
 }
 
