@@ -20,9 +20,27 @@ use std::{collections::HashSet, path::Path};
 
 impl Explorer {
     pub fn copy_text(&mut self, text: ClipboardText<'_>, cx: &mut Context<Self>) {
+        self.copy_with_notice(text, Notice::Copied, cx);
+    }
+
+    pub fn copy_file_log(&mut self, cx: &mut Context<Self>) {
+        let report = self.files.log.report();
+        self.copy_with_notice(
+            ClipboardText::Text(&report),
+            Notice::Message(text::FILE_LOG_COPIED),
+            cx,
+        );
+    }
+
+    fn copy_with_notice(
+        &mut self,
+        text: ClipboardText<'_>,
+        success: Notice,
+        cx: &mut Context<Self>,
+    ) {
         self.files.clipboard.supersede();
         let message = if (self.host.copy)(text) == ActionResult::completed() {
-            Notice::Copied
+            success
         } else {
             Notice::Error(text::CLIPBOARD_UNAVAILABLE)
         };

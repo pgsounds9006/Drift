@@ -65,6 +65,7 @@ impl Incoming {
                 Ok(TransferReply {
                     result: receive,
                     progress: None,
+                    control: Default::default(),
                 })
             }
             other => {

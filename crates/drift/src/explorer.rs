@@ -240,8 +240,10 @@ impl Explorer {
         self.files.transferring()
     }
 
-    pub(crate) fn transfer_percent(&self) -> Option<u8> {
-        self.files.percent()
+    pub(crate) fn transfer_status_data(
+        &self,
+    ) -> (Option<u8>, Option<(u64, filesystem::TransferControl)>) {
+        self.files.status()
     }
 
     pub(crate) fn file_work_pending(&self) -> bool {

@@ -1,5 +1,5 @@
-//! Record completed top-level destinations and recycled identities. The native progress UI owns conflict
-//! choices and cancellation. Never requeue a skipped or failed item here.
+//! Record completed top-level destinations and recycled identities. Windows
+//! owns conflict choices and acknowledges both native and in-window cancellation.
 use super::{path_key, placement, trash};
 use drift_core::v1::{ActionError, ActionResult, FilePlacement, TransferProgress};
 use std::sync::{Arc, Mutex};
@@ -27,7 +27,11 @@ struct Batch {
     outputs: HashMap<Vec<u8>, PathBuf>,
 }
 
-pub(super) type Updates = async_channel::Sender<TransferProgress>;
+#[derive(Clone)]
+pub(super) struct Updates {
+    pub sender: async_channel::Sender<TransferProgress>,
+    pub control: super::TransferControl,
+}
 
 #[derive(Default, Clone)]
 pub(super) struct Report {
@@ -36,11 +40,38 @@ pub(super) struct Report {
 }
 
 impl Report {
+    pub fn for_deletion(updates: Option<Updates>) -> Self {
+        Self {
+            updates,
+            ..Default::default()
+        }
+    }
+
+    pub fn start_shell(&self) {
+        if let Some(updates) = &self.updates {
+            updates.control.shell.get_or_init(std::time::Instant::now);
+        }
+    }
+
+    pub fn check_cancel(&self) -> Result<()> {
+        if self
+            .updates
+            .as_ref()
+            .is_some_and(|u| u.control.observe_cancel())
+        {
+            return COPYENGINE_E_USER_CANCELLED.ok();
+        }
+        Ok(())
+    }
+
     // Do not offer to undo a merge/overwrite by deleting the destination.
     // Record only direct children of the destination, never nested progress.
     pub fn for_placement(sources: &[PathBuf], folder: &Path, updates: Option<Updates>) -> Self {
         let occupied = sources
             .iter()
+            // On a share each metadata call can block. The same sticky flag
+            // also prevents run_operation from using an incomplete snapshot.
+            .take_while(|_| !updates.as_ref().is_some_and(|u| u.control.observe_cancel()))
             .filter_map(|s| s.file_name())
             .map(|name| folder.join(name))
             .filter(|path| {
@@ -151,7 +182,7 @@ struct Listener(Report);
 
 impl IFileOperationProgressSink_Impl for Listener_Impl {
     fn StartOperations(&self) -> Result<()> {
-        Ok(())
+        self.0.check_cancel()
     }
     fn FinishOperations(&self, status: HRESULT) -> Result<()> {
         self.0.record(status, false);
@@ -177,7 +208,7 @@ impl IFileOperationProgressSink_Impl for Listener_Impl {
         _: Ref<IShellItem>,
         _: &PCWSTR,
     ) -> Result<()> {
-        Ok(())
+        self.0.check_cancel()
     }
     fn PostMoveItem(
         &self,
@@ -198,7 +229,7 @@ impl IFileOperationProgressSink_Impl for Listener_Impl {
         _: Ref<IShellItem>,
         _: &PCWSTR,
     ) -> Result<()> {
-        Ok(())
+        self.0.check_cancel()
     }
     fn PostCopyItem(
         &self,
@@ -253,10 +284,17 @@ impl IFileOperationProgressSink_Impl for Listener_Impl {
         Ok(())
     }
     fn UpdateProgress(&self, total: u32, completed: u32) -> Result<()> {
+        self.0.check_cancel()?;
         if let Some(updates) = &self.0.updates {
+            updates
+                .control
+                .progress
+                .get_or_init(std::time::Instant::now);
             // Shell callbacks must never wait for a frame or abort a copy
             // because its originating window is gone.
-            let _ = updates.force_send(TransferProgress { completed, total });
+            let _ = updates
+                .sender
+                .force_send(TransferProgress { completed, total });
         }
         Ok(())
     }
@@ -274,8 +312,12 @@ impl IFileOperationProgressSink_Impl for Listener_Impl {
 #[test]
 fn shell_progress_is_replaceable_and_does_not_own_the_result() {
     let (send, updates) = async_channel::bounded(1);
+    let cancel = super::TransferControl::default();
     let report = Report {
-        updates: Some(send),
+        updates: Some(Updates {
+            sender: send,
+            control: cancel.clone(),
+        }),
         ..Default::default()
     };
     let listener = report.listener();
@@ -294,7 +336,21 @@ fn shell_progress_is_replaceable_and_does_not_own_the_result() {
         assert!(updates.is_empty());
         drop(updates);
         listener.UpdateProgress(500, 500).unwrap();
+        cancel.request();
+        assert_eq!(
+            listener.UpdateProgress(500, 500).unwrap_err().code(),
+            COPYENGINE_E_USER_CANCELLED
+        );
+        assert_eq!(
+            listener.StartOperations().unwrap_err().code(),
+            COPYENGINE_E_USER_CANCELLED
+        );
     }
+    // A late click cannot rewrite the terminal result.
+    assert_eq!(
+        report.finish(ActionResult::completed()),
+        ActionResult::completed()
+    );
     assert_eq!(
         report.finish(ActionResult::cancelled()),
         ActionResult::cancelled()

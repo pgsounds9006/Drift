@@ -1,10 +1,11 @@
 //! Window-scoped file operations. A worker consumes the request. Keep just
 //! enough evidence to interpret its receipt without reading the new selection.
 mod history;
+mod log;
 use super::clipboard::Clipboard;
 use crate::{
     feedback::{Notice, action_message},
-    filesystem::{Transfer, TransferReply},
+    filesystem::{Transfer, TransferControl, TransferReply},
     localization::{Message, text},
     platform,
 };
@@ -14,6 +15,7 @@ use drift_core::v1::{
 };
 pub(super) use history::Direction;
 use history::FileHistory;
+pub(super) use log::DeleteBlock;
 use std::{
     collections::{BTreeMap, HashSet},
     path::Path,
@@ -22,10 +24,17 @@ use std::{
 #[derive(Default)]
 pub(super) struct FileOperations {
     pub(super) clipboard: Clipboard,
+    pub(super) log: log::FileLog,
     history: FileHistory,
     next_id: u64,
-    in_flight: BTreeMap<u64, Option<u8>>,
+    in_flight: BTreeMap<u64, Running>,
     deleting: bool,
+}
+
+struct Running {
+    percent: Option<u8>,
+    cancel: Option<TransferControl>,
+    allows_delete: bool,
 }
 
 pub(super) struct Pending {
@@ -87,8 +96,20 @@ impl FileOperations {
 
     // A queued operation has no estimate yet. Never average unrelated work
     // units or erase a running transfer's progress when another one starts.
-    pub(super) fn percent(&self) -> Option<u8> {
-        self.in_flight.values().copied().flatten().next()
+    pub(super) fn status(&self) -> (Option<u8>, Option<(u64, TransferControl)>) {
+        let active = self
+            .in_flight
+            .iter()
+            .find(|(_, job)| job.percent.is_some())
+            .or_else(|| self.in_flight.iter().find(|(_, job)| job.cancel.is_some()));
+        match active {
+            Some((&id, job)) => (job.percent, job.cancel.clone().map(|cancel| (id, cancel))),
+            None => (None, None),
+        }
+    }
+
+    pub(super) fn allows_delete(&self) -> bool {
+        self.in_flight.values().all(|job| job.allows_delete)
     }
 
     pub(super) fn update_progress(
@@ -101,7 +122,7 @@ impl FileOperations {
         };
         let percent = (snapshot.total != 0 && snapshot.completed <= snapshot.total)
             .then(|| (u64::from(snapshot.completed) * 100 / u64::from(snapshot.total)) as u8);
-        std::mem::replace(value, percent) != percent
+        std::mem::replace(&mut value.percent, percent) != percent
     }
 
     pub(super) fn pending(&self) -> bool {
@@ -154,9 +175,17 @@ impl FileOperations {
                 .filter_map(|path| path.parent().map(platform::path_key))
                 .collect(),
         };
-        let reply = submit(request)?;
+        let allows_delete = replay.is_none() && crate::filesystem::is_file_transfer(&request);
+        let reply = self.log.submit(pending.id, request, submit)?;
         self.deleting |= matches!(pending.change, Change::Delete(..));
-        self.in_flight.insert(pending.id, None);
+        self.in_flight.insert(
+            pending.id,
+            Running {
+                percent: None,
+                cancel: reply.progress.is_some().then(|| reply.control.clone()),
+                allows_delete,
+            },
+        );
         self.next_id += 1;
         Ok((pending, reply))
     }
@@ -169,8 +198,9 @@ impl FileOperations {
             destinations: mut folders,
             sources,
         } = pending;
-        self.in_flight.remove(&id);
+        let cancel = self.in_flight.remove(&id).and_then(|job| job.cancel);
         let result = reply.result.unwrap_or_default();
+        self.log.finish(id, result);
         let completed = result == ActionResult::completed();
         let deletion = matches!(change, Change::Delete(..)).then_some(completed);
         if deletion.is_some() {
@@ -183,6 +213,11 @@ impl FileOperations {
         let moving = !reply.source_folders.is_empty() || (uncertain && !sources.is_empty());
         let notice = match replay {
             Some(direction) if completed => Notice::Message(direction.done()),
+            _ if result.failure() == Some(ActionError::Partial)
+                && cancel.is_some_and(|c| c.requested()) =>
+            {
+                Notice::Error(text::TRANSFER_PARTIAL_AFTER_CANCEL)
+            }
             _ => change.notice(result, reply.receipt.as_ref(), moving),
         };
         let trash_changed = result != ActionResult::cancelled()
@@ -195,6 +230,7 @@ impl FileOperations {
             result.failure(),
             Some(
                 ActionError::Conflict
+                    | ActionError::Busy
                     | ActionError::Disabled
                     | ActionError::InvalidData
                     | ActionError::InvalidInput
@@ -262,6 +298,7 @@ impl Change {
         };
         if let Some(error) = result.failure() {
             return match (error, self) {
+                (Error::Busy, _) => Notice::Message(text::TRANSFER_PATH_BUSY),
                 (Error::TrashUnavailable, _) if self.recycling().is_some() => {
                     Notice::Error(text::TRASH_REFUSED)
                 }

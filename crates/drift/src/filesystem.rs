@@ -4,6 +4,7 @@ pub(crate) use navigation::ChildLocation;
 use std::fs::{self, DirEntry};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
@@ -26,11 +27,52 @@ type Scan = dyn Fn(ListDirectory, Option<Receiver<()>>) -> Result<Receiver<Batch
 pub type OpenReply = Receiver<ActionResult>;
 pub use drift_core::v1::file_transfer::Source as Transfer;
 
+pub fn is_file_transfer(request: &Transfer) -> bool {
+    matches!(
+        request,
+        Transfer::Drop(_) | Transfer::InternalDrop(_) | Transfer::PasteInto(_)
+    )
+}
+
+// Only fixed milestones cross the STA boundary. No path, receipt, channel
+// or clipboard object is kept alive by a diagnostic snapshot.
+pub type TransferControl = Arc<TransferState>;
+
+#[derive(Default)]
+pub struct TransferState {
+    pub worker: OnceLock<Instant>,
+    pub effect: OnceLock<drift_core::v1::drop_items::Effect>,
+    pub shell: OnceLock<Instant>,
+    pub progress: OnceLock<Instant>,
+    pub cancel_requested: OnceLock<Instant>,
+    pub cancel_observed: OnceLock<Instant>,
+}
+
+impl TransferState {
+    pub fn request(&self) {
+        self.cancel_requested.get_or_init(Instant::now);
+    }
+
+    pub fn requested(&self) -> bool {
+        self.cancel_requested.get().is_some()
+    }
+
+    // A UI redraw is not acknowledgement from the worker.
+    pub fn observe_cancel(&self) -> bool {
+        if !self.requested() {
+            return false;
+        }
+        self.cancel_observed.get_or_init(Instant::now);
+        true
+    }
+}
+
 // Progress is replaceable. Keep the terminal reply independent so a full
 // progress channel can never delay or displace the result or its receipt.
 pub struct TransferReply {
     pub result: Receiver<TransferResult>,
     pub progress: Option<Receiver<TransferProgress>>,
+    pub control: TransferControl,
 }
 
 impl TransferReply {

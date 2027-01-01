@@ -1,4 +1,5 @@
-//! A single Windows Shell worker owns each file operation through its final result.
+//! Each Shell operation stays on its own STA. Deletions can run alongside copies.
+mod concurrent;
 mod history;
 mod progress;
 pub(super) use history::placement;
@@ -8,7 +9,6 @@ use drift_core::v1::{
     TrashItems, delete_items::Mode, drop_items::Effect, transfer_result::Receipt,
 };
 use std::{
-    cell::OnceCell,
     collections::HashSet,
     num::NonZeroU32,
     path::{Component, Path, PathBuf, Prefix},
@@ -29,7 +29,8 @@ use super::{
     action_result, clipboard, decode, encode, identity, items, path_key, presentation, server, sta,
     trash,
 };
-use crate::filesystem::{Transfer, TransferReply};
+use crate::filesystem::{Transfer, TransferControl, TransferReply};
+use concurrent::{Work, Workers};
 
 fn native(value: &PathValue) -> Result<PathBuf, ActionError> {
     decode(value)
@@ -87,8 +88,27 @@ fn transfer(
     sequence: Option<NonZeroU32>,
     owner: Option<HWND>,
     flags: FILEOPERATION_FLAGS,
-    updates: Option<progress::Updates>,
+    work: Option<Work>,
 ) -> Result<TransferResult, ActionError> {
+    if let Some(w) = &work {
+        w.updates
+            .control
+            .worker
+            .get_or_init(std::time::Instant::now);
+    }
+    let cancelled = || {
+        work.as_ref()
+            .is_some_and(|w| w.updates.control.observe_cancel())
+    };
+    let stopped = || {
+        Ok(TransferResult {
+            result: Some(ActionResult::cancelled()),
+            ..Default::default()
+        })
+    };
+    if cancelled() {
+        return stopped();
+    }
     let (folder, paths, cut) = match request {
         // The offer is only valid during the window's drop callback.
         Transfer::ImportDrop(_) => return Err(ActionError::Unavailable),
@@ -105,16 +125,22 @@ fn transfer(
                 .and_then(|group| group.default_effect(&folder))
                 .ok_or(ActionError::InvalidInput)?;
             let mut verification = identity::Verification::default();
-            let paths = drop
-                .items
-                .iter()
-                .map(|item| checked_path(item, &mut verification))
-                .collect::<Result<_, _>>()?;
-            return perform(&folder, paths, moving, owner, flags, updates);
+            let mut paths = Vec::with_capacity(drop.items.len());
+            for item in &drop.items {
+                if cancelled() {
+                    return stopped();
+                }
+                paths.push(checked_path(item, &mut verification)?);
+            }
+            return perform(&folder, paths, moving, owner, flags, work);
         }
         Transfer::Delete(request) => {
             let policy = deletion(request.mode())?;
-            return delete(request.items, owner, policy);
+            let _guard = work
+                .as_ref()
+                .map(|w| w.reserve_delete(&request.items))
+                .transpose()?;
+            return delete(request.items, owner, policy, work.map(|w| w.updates));
         }
         Transfer::Restore(request) => return trash::restore(request.ids),
         Transfer::Purge(request) => return purge(request.ids, owner),
@@ -145,7 +171,7 @@ fn transfer(
             (folder, paths, cut)
         }
     };
-    let result = perform(&folder, paths, cut.is_some(), owner, flags, updates)?;
+    let result = perform(&folder, paths, cut.is_some(), owner, flags, work)?;
     if let Some(cut) = cut
         && result.result == Some(ActionResult::completed())
     {
@@ -160,8 +186,15 @@ fn perform(
     moving: bool,
     owner: Option<HWND>,
     mut flags: FILEOPERATION_FLAGS,
-    updates: Option<progress::Updates>,
+    work: Option<Work>,
 ) -> Result<TransferResult, ActionError> {
+    if let Some(w) = &work {
+        let _ = w
+            .updates
+            .control
+            .effect
+            .set(if moving { Effect::Move } else { Effect::Copy });
+    }
     let destination_key = path_key(folder);
     if destination_key.is_empty() || server(folder).is_some() || sources.is_empty() {
         return Err(ActionError::InvalidInput);
@@ -190,13 +223,20 @@ fn perform(
         }
         Vec::new()
     };
-    let report = progress::Report::for_placement(&sources, folder, updates);
+    let _guard = work
+        .as_ref()
+        .map(|w| w.reserve_transfer(&sources, folder))
+        .transpose()?;
+    let report = progress::Report::for_placement(&sources, folder, work.map(|w| w.updates));
     let result = if sources.is_empty() {
         ActionResult::completed()
     } else {
         run_operation(&report, owner, flags, |operation| {
             let destination = items::shell_item(folder)?;
-            let selection = items::item_array(sources.iter().map(PathBuf::as_path))?;
+            let selection =
+                items::checked_item_array(sources.iter().map(PathBuf::as_path), || {
+                    report.check_cancel()
+                })?;
             // SAFETY: selection and destination are live on this worker's STA.
             unsafe {
                 if moving {
@@ -418,6 +458,7 @@ fn delete(
     items: Vec<ItemTarget>,
     owner: Option<HWND>,
     policy: Deletion,
+    updates: Option<progress::Updates>,
 ) -> Result<TransferResult, ActionError> {
     if items.is_empty() {
         return Err(ActionError::InvalidInput);
@@ -441,7 +482,7 @@ fn delete(
     let mut reply = match policy {
         Deletion::Recycle => trash::recycle(&sources)?,
         Deletion::Shell(flags) => {
-            let report = progress::Report::default();
+            let report = progress::Report::for_deletion(updates);
             let result = run_operation(&report, owner, flags, |operation| {
                 let selection = items::item_array(sources.iter().map(PathBuf::as_path))?;
                 // SAFETY: all sources were checked before queuing this single batch.
@@ -527,6 +568,7 @@ fn run_operation(
     enqueue: impl FnOnce(&IFileOperation) -> windows::core::Result<()>,
 ) -> ActionResult {
     let execute = || -> windows::core::Result<bool> {
+        report.check_cancel()?;
         // SAFETY: one STA owns the operation. The owner is borrowed, checked
         // before use, and never destroyed by this worker.
         unsafe {
@@ -540,8 +582,10 @@ fn run_operation(
             }
             operation.SetOperationFlags(flags)?;
             enqueue(&operation)?;
+            report.check_cancel()?;
             let listener = report.listener();
             let cookie = operation.Advise(&listener)?;
+            report.start_shell();
             let result = operation.PerformOperations();
             let aborted = operation.GetAnyOperationsAborted();
             let _ = operation.Unadvise(cookie);
@@ -563,7 +607,7 @@ pub fn transfers(
     let incoming = super::incoming::attach(window, cx);
     let hwnd = presentation::handle(window).map(|h| h.0 as isize);
     // A long transfer or conflict dialog must not occupy a menu or clipboard STA.
-    let worker = OnceCell::new();
+    let workers = Workers::default();
     move |request| {
         let owner = hwnd.ok_or(ActionError::Unavailable)?;
         let sequence = match &request {
@@ -580,31 +624,56 @@ pub fn transfers(
         };
         let (tx, result) = async_channel::bounded(1);
         let (updates, progress) = async_channel::bounded(1);
-        worker
-            .get_or_init(|| sta::Pool::new("drift-transfer", 1))
-            .submit(move || async move {
-                let reply = transfer(
-                    request,
-                    sequence,
-                    Some(HWND(owner as _)),
-                    FOF_ALLOWUNDO | FOF_NO_CONNECTED_ELEMENTS,
-                    Some(updates),
-                )
-                .unwrap_or_else(|error| TransferResult {
-                    result: Some(ActionResult::failed(error)),
-                    ..Default::default()
-                });
-                let _ = tx.try_send(reply);
-            })?;
+        let cancellable = crate::filesystem::is_file_transfer(&request);
+        let control = TransferControl::default();
+        let work = workers.work(updates, control.clone());
+        workers.worker(&request).submit(move || async move {
+            let reply = transfer(
+                request,
+                sequence,
+                Some(HWND(owner as _)),
+                FOF_ALLOWUNDO | FOF_NO_CONNECTED_ELEMENTS,
+                Some(work),
+            )
+            .unwrap_or_else(|error| TransferResult {
+                result: Some(ActionResult::failed(error)),
+                ..Default::default()
+            });
+            let _ = tx.try_send(reply);
+        })?;
         Ok(TransferReply {
             result,
-            progress: Some(progress),
+            progress: cancellable.then_some(progress),
+            control,
         })
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn cancel_while_preparing_shell_selection() {
+        let _sta = sta::Apartment::new().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let missing = root.path().join("missing");
+        let cancel = TransferControl::default();
+        let updates = progress::Updates {
+            sender: async_channel::bounded(1).0,
+            control: cancel.clone(),
+        };
+        let report = progress::Report::for_placement(&[], root.path(), Some(updates));
+        let paths = [root.path(), missing.as_path()].into_iter().inspect(|p| {
+            if *p == missing {
+                cancel.request();
+            }
+        });
+        let error = items::checked_item_array(paths, || report.check_cancel()).unwrap_err();
+        assert_eq!(
+            error.code(),
+            windows::Win32::UI::Shell::COPYENGINE_E_USER_CANCELLED
+        );
+    }
+
     use super::*;
     use std::fs;
     use windows::Win32::UI::Shell::{FOF_NOERRORUI, FOF_SILENT};
@@ -746,7 +815,8 @@ mod tests {
             delete(
                 vec![item_target(&other, false), target],
                 None,
-                Deletion::Recycle
+                Deletion::Recycle,
+                None,
             ),
             Err(ActionError::Conflict)
         );
@@ -785,7 +855,8 @@ mod tests {
             delete(
                 selection(item_target(r"\\server\share\remote.txt".as_ref(), false)),
                 None,
-                Deletion::Recycle
+                Deletion::Recycle,
+                None,
             ),
             Err(ActionError::TrashUnavailable)
         );
@@ -804,7 +875,8 @@ mod tests {
             delete(
                 selection(item_target(&folder, false)),
                 None,
-                Deletion::Recycle
+                Deletion::Recycle,
+                None,
             ),
             Err(ActionError::InvalidInput)
         );
@@ -813,6 +885,7 @@ mod tests {
             selection(item_target(&folder, true)),
             None,
             Deletion::Shell(flags),
+            None,
         )
         .unwrap();
         assert_eq!(reply.result, Some(ActionResult::completed()));
@@ -966,7 +1039,13 @@ mod tests {
             .iter()
             .map(|path| crate::filesystem::item_target(path, false))
             .collect();
-        let reply = delete(items, None, deletion(Mode::ConfirmIfPermanent).unwrap()).unwrap();
+        let reply = delete(
+            items,
+            None,
+            deletion(Mode::ConfirmIfPermanent).unwrap(),
+            None,
+        )
+        .unwrap();
         assert_eq!(reply.result, Some(ActionResult::completed()));
         let Some(Receipt::Recycled(group)) = reply.receipt else {
             panic!()
@@ -999,7 +1078,7 @@ mod tests {
         let copied = perform(&target, vec![source.clone()], false, None, QUIET, None).unwrap();
         let copied = placements(&copied)[0].current.clone().unwrap();
         let recycle = |item| {
-            let result = delete(vec![item], None, Deletion::Recycle).unwrap();
+            let result = delete(vec![item], None, Deletion::Recycle, None).unwrap();
             assert_eq!(result.result, Some(ActionResult::completed()));
             let Some(Receipt::Recycled(group)) = result.receipt else {
                 panic!()
@@ -1044,12 +1123,42 @@ mod tests {
             vec![crate::filesystem::item_target(&path, false)],
             None,
             deletion(Mode::ConfirmIfPermanent).unwrap(),
+            None,
         )
         .unwrap();
         assert!(path.is_file());
         fs::remove_file(&path).unwrap();
         assert_eq!(reply.result, Some(ActionResult::cancelled()));
         assert!(reply.receipt.is_none());
+    }
+
+    #[test]
+    #[ignore = "requires intermediate progress while copying a temporary 64 MiB file"]
+    fn shell_cancel_during_one_large_copy() {
+        let _sta = sta::Apartment::new().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("payload.bin");
+        let target = dir.path().join("target");
+        fs::create_dir(&target).unwrap();
+        fs::write(&file, vec![45u8; 64 * 1024 * 1024]).unwrap();
+        let (sender, updates) = async_channel::unbounded();
+        let cancel = TransferControl::default();
+        let work = Workers::default().work(sender, cancel.clone());
+        let click = std::thread::spawn(move || {
+            while let Ok(progress) = updates.recv_blocking() {
+                if progress.completed > 0 && progress.completed < progress.total {
+                    cancel.request();
+                    return;
+                }
+            }
+            panic!("no intermediate progress");
+        });
+        let reply = perform(&target, vec![file.clone()], false, None, QUIET, Some(work)).unwrap();
+        click.join().unwrap();
+        assert_eq!(reply.result, Some(ActionResult::cancelled()));
+        assert!(reply.receipt.is_none());
+        assert_eq!(fs::metadata(file).unwrap().len(), 64 * 1024 * 1024);
+        assert!(!target.join("payload.bin").exists());
     }
 
     #[test]
@@ -1062,7 +1171,8 @@ mod tests {
         fs::create_dir(&target).unwrap();
         fs::write(&file, vec![45u8; 64 * 1024 * 1024]).unwrap();
         let (report, updates) = async_channel::unbounded();
-        let reply = perform(&target, vec![file], false, None, QUIET, Some(report)).unwrap();
+        let work = Workers::default().work(report, TransferControl::default());
+        let reply = perform(&target, vec![file], false, None, QUIET, Some(work)).unwrap();
         assert_eq!(reply.result, Some(ActionResult::completed()));
         assert!(
             std::iter::from_fn(|| updates.try_recv().ok())

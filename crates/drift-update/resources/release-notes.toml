@@ -1,5 +1,24 @@
 # Add one bilingual entry with each user-visible change. At release time
 # rename [unreleased] to ["x.y.z"]. Keep published entries unchanged.
+["0.26.0"]
+features = [
+  { ko = "설정 → Drift 정보에서 ‘기록 복사’를 누르면 이 창의 최근 파일 작업 진단 기록을 클립보드에 복사합니다. 파일명과 경로는 제외하며 창을 닫으면 앱에서 기록을 지웁니다.", en = "Choose Settings → About Drift → Copy log to copy recent file operation diagnostics for this window. Drift excludes file names and paths and clears its log when the window closes." },
+]
+fixes = [
+  { ko = "창을 좁혀도 상태 표시줄의 ‘전송 취소’ 버튼과 안내 문구가 겹치지 않도록 했습니다.", en = "The Cancel transfer button no longer overlaps notices in a narrow window." },
+  { ko = "여러 파일을 복사하거나 이동할 때 준비 중에도 항목 사이에서 취소 요청을 확인합니다.", en = "When copying or moving multiple files, Drift now checks for cancellation between items during preparation." },
+]
+improvements = [
+  { ko = "전송과 삭제 경로가 겹쳐 작업을 시작할 수 없을 때 그 이유를 표시합니다.", en = "Drift now explains when overlapping transfer and deletion paths prevent an operation from starting." },
+  { ko = "‘전송 취소’를 누른 뒤 일부 항목만 처리된 경우 이미 처리한 항목은 그대로 남는다고 안내합니다.", en = "If a transfer ends partially after you click Cancel transfer, Drift explains that completed changes remain in place." },
+]
+
+["0.25.0"]
+improvements = [
+  { ko = "파일을 복사하거나 이동하는 동안 같은 창에서 다른 파일을 삭제할 수 있습니다. 전송 중인 원본이나 대상 경로와 겹치면 삭제를 시작하지 않습니다.", en = "You can delete other files in the same window while copying or moving files. Deletion is blocked if the selected paths overlap the source or destination items being transferred." },
+  { ko = "Windows 진행 창이 보이지 않아도 하단 상태 표시줄에서 ‘전송 취소’를 눌러 표시 중인 복사나 이동을 중단할 수 있습니다.", en = "Click Cancel transfer in the status bar to stop the displayed copy or move even when the Windows progress dialog is out of sight." },
+]
+
 ["0.24.1"]
 fixes = [
   { ko = "창의 왼쪽 가장자리를 빠르게 끌 때 오른쪽 위의 최소화·최대화·닫기 버튼이 순간적으로 잘리는 현상을 줄였습니다.", en = "Reduced clipping of the minimize, maximize and close buttons when quickly resizing the window from the left edge." },

@@ -24,24 +24,34 @@ pub(super) fn shell_item(path: &Path) -> windows::core::Result<IShellItem> {
 }
 
 pub(super) fn item_array<'a>(
+    paths: impl ExactSizeIterator<Item = &'a Path>,
+) -> windows::core::Result<IShellItemArray> {
+    checked_item_array(paths, || Ok(()))
+}
+
+pub(super) fn checked_item_array<'a>(
     mut paths: impl ExactSizeIterator<Item = &'a Path>,
+    check: impl Fn() -> windows::core::Result<()>,
 ) -> windows::core::Result<IShellItemArray> {
     if paths.len() == 0 {
         return Err(windows::Win32::Foundation::E_INVALIDARG.into());
     }
     if paths.len() == 1 {
+        check()?;
         let item = shell_item(paths.next().unwrap())?;
         // SAFETY: the item is live on this STA through the call.
         return unsafe { SHCreateShellItemArrayFromShellItem(&item) };
     }
     let mut ids = Vec::with_capacity(paths.len());
     for path in paths {
+        check()?;
         let name: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
         let mut id = std::ptr::null_mut();
         // SAFETY: keep all PIDLs until the array is built, including on error.
         unsafe { SHParseDisplayName(PCWSTR(name.as_ptr()), None, &mut id, 0, None)? };
         ids.push(Id(id));
     }
+    check()?;
     selection(ids)
 }
 

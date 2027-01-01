@@ -452,6 +452,17 @@ impl Explorer {
                 env!("CARGO_PKG_VERSION"),
                 p,
             ))
+            .child(annotated_row(
+                self.locale.text(text::SETTINGS_FILE_LOG).into(),
+                Some(Note::Hint(
+                    self.locale.text(text::SETTINGS_FILE_LOG_HINT).into(),
+                )),
+                Button::new("copy-file-log")
+                    .small()
+                    .label(self.locale.text(text::FILE_LOG_COPY))
+                    .on_click(cx.listener(|this, _, _, cx| this.copy_file_log(cx))),
+                p,
+            ))
             .when_some(
                 crate::settings::update::Updates::visible(cx),
                 |body, updates| {

@@ -274,6 +274,7 @@ fn open_with_storage(
             Ok(filesystem::TransferReply {
                 result: receive,
                 progress: None,
+                control: Default::default(),
             })
         }),
         item_command: Box::new(move |command| {

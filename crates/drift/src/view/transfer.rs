@@ -4,6 +4,7 @@ use super::*;
 use crate::{filesystem::Transfer, platform};
 use drift_core::v1::{DropItems, ItemKind, ItemTarget, Tab, drop_items::Effect};
 use gpui_kit::assets::IconName;
+use gpui_kit::component::Disableable;
 use std::{
     cell::{Cell, OnceCell},
     path::PathBuf,
@@ -166,23 +167,38 @@ fn offer(paths: Paths, _cx: &mut App) -> Option<ExternalDragPayload> {
 }
 
 impl Explorer {
-    pub(super) fn transfer_status(&self, p: Palette) -> impl IntoElement + use<> {
-        horizontal()
+    pub(super) fn transfer_status(
+        &self,
+        p: Palette,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let (percent, cancel) = self.transfer_status_data();
+        let stopping = cancel.as_ref().is_some_and(|(_, c)| c.requested());
+        // Keep the intrinsic minimum of the controls. Only the label and
+        // progress bar can give up space to a neighbouring notice.
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
             .id("transfer-status")
             .test_support()
             .gap(GROUP_GAP)
             .child(
                 status_text(
                     "transfer-progress",
-                    self.locale.text(text::TRANSFER_RUNNING),
+                    self.locale.text(if stopping {
+                        text::TRANSFER_CANCELLING
+                    } else {
+                        text::TRANSFER_RUNNING
+                    }),
                 )
                 .test_support(),
             )
-            .when_some(self.transfer_percent(), |row, percent| {
+            .when_some(percent, |row, percent| {
                 row.child(
                     proportion_bar(f64::from(percent) / 100., p)
                         .w(px(72.) * p.zoom)
-                        .flex_shrink_0(),
+                        .min_w_0(),
                 )
                 .child(
                     status_text("transfer-percent", platform::region::percent(percent))
@@ -191,6 +207,20 @@ impl Explorer {
                         .text_right()
                         .text_color(p.ink)
                         .test_support(),
+                )
+            })
+            .when_some(cancel, |row, (id, cancel)| {
+                row.child(
+                    Button::new(("cancel-transfer", id))
+                        .ghost()
+                        .xsmall()
+                        .flex_shrink_0()
+                        .disabled(stopping)
+                        .label(self.locale.text(text::TRANSFER_CANCEL))
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            cancel.request();
+                            cx.notify();
+                        })),
                 )
             })
     }

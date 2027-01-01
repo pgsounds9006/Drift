@@ -26,6 +26,8 @@ enum ActionError {
   // The user skipped items without a confirmed change.
   ACTION_ERROR_SKIPPED = 15;
   ACTION_ERROR_TRASH_UNAVAILABLE = 16;
+  // Another operation is already working on an overlapping path.
+  ACTION_ERROR_BUSY = 17;
 }
 
 // Terminal result of opening, invoking, copying or saving. Missing outcome

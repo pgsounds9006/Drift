@@ -884,12 +884,12 @@ impl Render for Explorer {
                         )
                     })
                     .when(self.transferring(), |bar| {
-                        bar.child(self.transfer_status(p))
+                        bar.child(self.transfer_status(p, cx))
                     })
                     .when_some(self.feedback.notice(), |el, notice| match notice {
-                        Notice::Message(message) => {
-                            el.child(status_text("notice-text", self.locale.text(message)))
-                        }
+                        Notice::Message(message) => el.child(
+                            status_text("notice-text", self.locale.text(message)).test_support(),
+                        ),
                         Notice::Copied => el.child(status_text(
                             "notice-text",
                             if self.internal_address().is_some() {

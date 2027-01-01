@@ -818,13 +818,132 @@ fn dragging_at_the_file_list_edge_scrolls_until_cancelled(cx: &mut TestAppContex
 }
 
 #[gpui_kit::test]
+fn delete_during_paste_keeps_transfer_and_history_separate(cx: &mut TestAppContext) {
+    use drift_core::v1::{TransferResult, delete_items::Mode, transfer_result::Receipt};
+    let app = open(cx, &[LOCAL]);
+    scan(&app, vec![entry(0, "other.txt")]);
+    cx.run_until_parked();
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        w.press("ctrl-v", cx);
+        w.click(("entry-name", 0_u64), cx);
+        w.press("delete", cx);
+        w.press("delete", cx);
+        w.press("ctrl-z", cx);
+    })
+    .unwrap();
+    let (Transfer::PasteInto(_), paste) = app.transfers.try_recv().unwrap() else {
+        panic!("paste")
+    };
+    let (Transfer::Delete(request), delete) = app.transfers.try_recv().unwrap() else {
+        panic!("delete")
+    };
+    assert_eq!(request.mode(), Mode::ConfirmIfPermanent);
+    assert_eq!(request.items.len(), 1);
+    assert!(app.transfers.is_empty());
+    delete
+        .try_send(TransferResult {
+            result: Some(ActionResult::completed()),
+            receipt: Receipt::recycled(vec![vec![7]]),
+            ..Default::default()
+        })
+        .unwrap();
+    cx.run_until_parked();
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        w.find("transfer-progress");
+        w.press("ctrl-z", cx);
+        assert!(app.transfers.is_empty());
+    })
+    .unwrap();
+    paste
+        .try_send(TransferResult {
+            result: Some(ActionResult::cancelled()),
+            ..Default::default()
+        })
+        .unwrap();
+    cx.run_until_parked();
+    cx.update(|cx| assert!(!app.view.read(cx).transferring()));
+    cx.update_window(app.window.into(), |_, w, cx| w.press("ctrl-z", cx))
+        .unwrap();
+    let (Transfer::Restore(restore), _) = app.transfers.try_recv().unwrap() else {
+        panic!("undo the completed deletion after the copy was cancelled")
+    };
+    assert_eq!(restore.ids, [vec![7]]);
+}
+
+#[gpui_kit::test]
+fn file_log_copies_only_diagnostics_for_this_window(cx: &mut TestAppContext) {
+    let app = open(cx, &[LOCAL]);
+    scan(&app, vec![entry(0, "private-file.txt")]);
+    cx.run_until_parked();
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        w.press("ctrl-v", cx);
+        w.click(("entry-name", 0_u64), cx);
+        w.press("delete", cx);
+        w.press("delete", cx);
+    })
+    .unwrap();
+    let (Transfer::PasteInto(_), paste) = app.transfers.try_recv().unwrap() else {
+        panic!("paste")
+    };
+    let (Transfer::Delete(_), delete) = app.transfers.try_recv().unwrap() else {
+        panic!("delete")
+    };
+    delete
+        .try_send(drift_core::v1::TransferResult {
+            result: Some(ActionResult::failed(ActionError::Busy)),
+            ..Default::default()
+        })
+        .unwrap();
+    cx.run_until_parked();
+    cx.update_window(app.window.into(), |_, w, cx| {
+        assert!(matches!(
+            app.view.read(cx).feedback.notice(),
+            Some(crate::feedback::Notice::Message(text::TRANSFER_PATH_BUSY))
+        ));
+        w.press("ctrl-,", cx);
+        w.render_frame(cx);
+        w.scroll(
+            "categories",
+            gpui_kit::ScrollDelta::Pixels(point(px(0.), px(-200.))),
+            cx,
+        );
+        w.render_frame(cx);
+        w.click("drift://about", cx);
+        w.render_frame(cx);
+        assert!(app.text.borrow().is_empty());
+        w.click("copy-file-log", cx);
+        let log = app.text.borrow();
+        assert!(log.contains(env!("CARGO_PKG_VERSION")));
+        assert!(log.contains("paste #0 Pending"));
+        assert!(log.contains("delete #1 end=") && log.contains("Busy"));
+        assert!(log.contains("blocked=AlreadyDeleting"));
+        assert!(!log.contains(LOCAL) && !log.contains("private-file.txt"));
+        assert!(matches!(
+            app.view.read(cx).feedback.notice(),
+            Some(crate::feedback::Notice::Message(text::FILE_LOG_COPIED))
+        ));
+    })
+    .unwrap();
+    paste
+        .try_send(drift_core::v1::TransferResult {
+            result: Some(ActionResult::cancelled()),
+            ..Default::default()
+        })
+        .unwrap();
+    cx.run_until_parked();
+}
+
+#[gpui_kit::test]
 fn transfer_progress_follows_the_operation_across_tabs_and_queued_copies(cx: &mut TestAppContext) {
     use drift_core::v1::{CopyInto, TransferProgress, TransferResult};
     use gpui_kit::WindowAppearance;
 
     let app = open(cx, &[r"D:\other", LOCAL]);
-    scan(&app, vec![]);
-    scan(&app, vec![]);
+    scan(&app, vec![entry(0, "large.bin")]);
+    scan(&app, vec![entry(0, "other.txt")]);
     cx.run_until_parked();
     cx.simulate_window_resize(app.window.into(), size(px(720.), px(360.)));
     cx.simulate_window_scale_factor_change(app.window.into(), 1.);
@@ -845,10 +964,12 @@ fn transfer_progress_follows_the_operation_across_tabs_and_queued_copies(cx: &mu
             view.host.transfer = Box::new(move |_| {
                 let (finish, result) = async_channel::bounded(1);
                 let (updates, progress) = async_channel::bounded(1);
-                send.try_send((updates, finish)).unwrap();
+                let cancel = filesystem::TransferControl::default();
+                send.try_send((updates, finish, cancel.clone())).unwrap();
                 Ok(filesystem::TransferReply {
                     result,
                     progress: Some(progress),
+                    control: cancel,
                 })
             });
             start(view, w, cx);
@@ -859,7 +980,7 @@ fn transfer_progress_follows_the_operation_across_tabs_and_queued_copies(cx: &mu
         out.force_send(TransferProgress { completed, total })
             .unwrap();
     };
-    let (first, finish) = jobs.try_recv().unwrap();
+    let (first, finish, cancel_first) = jobs.try_recv().unwrap();
     report(&first, 0, 0);
     cx.run_until_parked();
     cx.update_window(app.window.into(), |_, w, cx| {
@@ -886,10 +1007,34 @@ fn transfer_progress_follows_the_operation_across_tabs_and_queued_copies(cx: &mu
         }
     })
     .unwrap();
-    let (second, done) = jobs.try_recv().unwrap();
+    let (second, done, cancel_second) = jobs.try_recv().unwrap();
+    cx.simulate_window_resize(app.window.into(), size(px(540.), px(320.)));
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.press("ctrl-a", cx);
+        for zoom in [100, 125] {
+            app.view.update(cx, |view, cx| {
+                view.settings.values.ui_scale = Some(zoom);
+                view.panes.tabs = px(320.);
+                view.notify(
+                    crate::feedback::Notice::Message(text::TRANSFER_PATH_BUSY),
+                    cx,
+                );
+                cx.notify();
+            });
+            w.render_frame(cx);
+            let button = w.find(("cancel-transfer", 0_u64)).bounds();
+            let bar = w.find("status-bar").bounds();
+            assert!(button.right() <= bar.right());
+            assert!(button.right() <= w.find("notice-text").bounds().left());
+        }
+        w.click(("cancel-transfer", 0_u64), cx);
+        assert!(cancel_first.requested());
+        assert!(!cancel_second.requested());
+    })
+    .unwrap();
     report(&second, u32::MAX - 1, u32::MAX);
     cx.run_until_parked();
-    cx.update(|cx| assert_eq!(app.view.read(cx).transfer_percent(), Some(25)));
+    cx.update(|cx| assert_eq!(app.view.read(cx).transfer_status_data().0, Some(25)));
     // An open or late progress sender must not delay a terminal result.
     finish
         .try_send(TransferResult {
@@ -909,12 +1054,23 @@ fn transfer_progress_follows_the_operation_across_tabs_and_queued_copies(cx: &mu
     .unwrap();
     report(&second, 20, 0);
     cx.run_until_parked();
-    cx.update(|cx| assert_eq!(app.view.read(cx).transfer_percent(), None));
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        assert!(w.try_find("transfer-percent").is_none());
+        w.click(("cancel-transfer", 1_u64), cx);
+        w.render_frame(cx);
+        assert!(cancel_second.requested());
+        assert_eq!(
+            w.find("transfer-progress").label(),
+            Some(app.view.read(cx).locale.text(text::TRANSFER_CANCELLING))
+        );
+    })
+    .unwrap();
     report(&second, 10, 10);
     cx.run_until_parked();
     cx.update(|cx| assert!(app.view.read(cx).transferring()));
     done.try_send(TransferResult {
-        result: Some(ActionResult::cancelled()),
+        result: Some(ActionResult::failed(ActionError::Partial)),
         ..Default::default()
     })
     .unwrap();
@@ -923,6 +1079,12 @@ fn transfer_progress_follows_the_operation_across_tabs_and_queued_copies(cx: &mu
         w.render_frame(cx);
         assert!(w.try_find("transfer-progress").is_none());
         assert!(w.try_find("transfer-percent").is_none());
+        assert!(matches!(
+            app.view.read(cx).feedback.notice(),
+            Some(crate::feedback::Notice::Error(
+                text::TRANSFER_PARTIAL_AFTER_CANCEL
+            ))
+        ));
     })
     .unwrap();
 }

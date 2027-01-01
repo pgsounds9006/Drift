@@ -1,5 +1,5 @@
 //! File shortcuts, menu captions and the settings page share the same bindings.
-use super::{Explorer, ListInput};
+use super::{Explorer, ListInput, files::DeleteBlock};
 use crate::{
     feedback::Notice,
     filesystem::{ClipboardText, Transfer},
@@ -133,11 +133,16 @@ impl Explorer {
         if listing.is_directory() && listing.selection.ordinals.is_empty() {
             if matches!(command, FileAction::Copy | FileAction::CopyPath) {
                 self.dispatch(Action::CopyPath(Empty {}), window, cx);
+            } else if matches!(command, FileAction::Delete | FileAction::DeletePermanently) {
+                self.files.log.blocked_delete(DeleteBlock::NoSelection);
             }
             return;
         }
         let Some(items) = listing.selected_targets(|| self.current_path(), command.changes_entry())
         else {
+            if matches!(command, FileAction::Delete | FileAction::DeletePermanently) {
+                self.files.log.blocked_delete(DeleteBlock::InvalidTarget);
+            }
             return;
         };
         self.run_items(command, items, None, window, cx);
@@ -194,17 +199,24 @@ impl Explorer {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        if self.files.deleting()
-            || items.is_empty()
-            || self.gesture.selecting()
-            || cx.has_active_drag()
-        {
-            return;
+        if self.files.deleting() {
+            return self.files.log.blocked_delete(DeleteBlock::AlreadyDeleting);
+        }
+        if items.is_empty() {
+            return self.files.log.blocked_delete(DeleteBlock::NoSelection);
+        }
+        if self.gesture.selecting() || cx.has_active_drag() {
+            return self
+                .files
+                .log
+                .blocked_delete(DeleteBlock::SelectingOrDragging);
         }
         if !platform::mutable_items(&items) {
+            self.files.log.blocked_delete(DeleteBlock::InvalidTarget);
             return self.notify(Notice::Message(text::FILE_DELETE_LOCATION), cx);
         }
-        if self.files.transferring() {
+        if !self.files.allows_delete() {
+            self.files.log.blocked_delete(DeleteBlock::OtherOperation);
             return self.notify(Notice::Message(text::FILE_OPERATION_BUSY), cx);
         }
         if let Some(origin) = origin
