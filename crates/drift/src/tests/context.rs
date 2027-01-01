@@ -622,8 +622,27 @@ pub(super) fn tool(
     })
 }
 
-pub(super) fn tool_result(op: crate::context::mcp::tools::Operation) -> serde_json::Value {
-    let drift_core::v1::mcp_reply::Outcome::Tool(bytes) = smol::block_on(op.finish()) else {
+pub(super) fn apply_tool(
+    app: &Fixture,
+    name: &str,
+    args: serde_json::Value,
+    cx: &mut TestAppContext,
+) -> Result<crate::context::mcp::tools::Operation, drift_core::v1::mcp_reply::Outcome> {
+    let prepared = tool(name, args).unwrap();
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view.update(cx, |view, cx| prepared.apply(view, w, cx))
+    })
+    .unwrap()
+}
+
+pub(super) fn tool_result(
+    op: Result<crate::context::mcp::tools::Operation, drift_core::v1::mcp_reply::Outcome>,
+) -> serde_json::Value {
+    let reply = match op {
+        Ok(op) => smol::block_on(op.finish()),
+        Err(reply) => reply,
+    };
+    let drift_core::v1::mcp_reply::Outcome::Tool(bytes) = reply else {
         panic!()
     };
     serde_json::from_slice(&bytes).unwrap()
@@ -652,13 +671,7 @@ fn tools_bind_to_one_kind_and_window_without_stealing_focus(cx: &mut TestAppCont
     ] {
         assert!(tool("set_collection", args).is_err());
     }
-    let create = |name: &str, args, cx: &mut TestAppContext| {
-        let prepared = tool(name, args).unwrap();
-        cx.update_window(app.window.into(), |_, w, cx| {
-            app.view.update(cx, |v, cx| prepared.apply(v, w, cx))
-        })
-        .unwrap()
-    };
+    let create = |name: &str, args, cx: &mut TestAppContext| apply_tool(&app, name, args, cx);
     let original = cx.update(|cx| app.view.read(cx).tabs.active_id());
     let created = tool_result(create(
         "set_collection",
@@ -706,10 +719,7 @@ fn tools_bind_to_one_kind_and_window_without_stealing_focus(cx: &mut TestAppCont
     let wrong = create("set_search", json!({"id":id,"query":"bad"}), cx);
     assert_eq!(tool_result(wrong)["isError"], true);
     let opened = create("set_search", json!({"query":"ext:mp3"}), cx);
-    let search_id = match &opened {
-        crate::context::mcp::tools::Operation::Search { uri, .. } => json!(uri),
-        _ => panic!(),
-    };
+    let search_id = json!(opened.unwrap().uri);
     let replaced = create(
         "set_collection",
         json!({"id":id,"title":"교체","paths":[folder,a]}),
@@ -801,7 +811,7 @@ fn selection_and_page_share_visible_folder_measurements_without_new_work(cx: &mu
             assert_eq!(partial.get("sizeBytes"), Some(&serde_json::Value::Null));
             assert_eq!(partial["sizePartial"], true);
             assert_eq!(partial["changedSinceMeasurement"], true);
-            let indexed = |bytes| Sizes::indexed(crate::index::analysis::usage::Totals {
+            let indexed = |bytes| Sizes::default().updated_index(crate::index::analysis::usage::Totals {
                 entries: vec![(identity.clone(), bytes)],
                 observed_ms: 1_700_000_000_001,
             });
@@ -816,6 +826,14 @@ fn selection_and_page_share_visible_folder_measurements_without_new_work(cx: &mu
                 "sizeObservedAtMs":1_700_000_000_001_i64, "sizePartial":false, "changedSinceMeasurement":false
             }));
             let snapshot = v.current_context(&v.window_id, Default::default());
+            let previous = &v.active().indexed_sizes;
+            let refreshed = previous.updated_index(crate::index::analysis::usage::Totals {
+                entries: vec![(identity.clone(), 161_920_267_059)],
+                observed_ms: 1_700_000_005_000,
+            });
+            assert!(previous.same_indexed_amounts(&refreshed));
+            v.tabs.active_mut().indexed_sizes = refreshed;
+            assert_eq!(row(v)["sizeObservedAtMs"], 1_700_000_005_000_i64);
             let prefs = v.settings.values.file_columns.get_or_insert_default();
             prefs.hide_modified = true;
             prefs.hide_size = true;
@@ -834,13 +852,7 @@ fn set_search_returns_the_accepted_page_status_and_reuses_the_exact_tab(cx: &mut
     let app = open(cx, &[LOCAL]);
     scan(&app, vec![entry(0, "original.txt")]);
     cx.run_until_parked();
-    let run = |args, cx: &mut TestAppContext| {
-        let prepared = tool("set_search", args).unwrap();
-        cx.update_window(app.window.into(), |_, w, cx| {
-            app.view.update(cx, |v, cx| prepared.apply(v, w, cx))
-        })
-        .unwrap()
-    };
+    let run = |args, cx: &mut TestAppContext| apply_tool(&app, "set_search", args, cx);
     for args in [
         json!({"query":""}),
         json!({"query":"a","open":true}),
@@ -976,24 +988,126 @@ fn set_search_returns_the_accepted_page_status_and_reuses_the_exact_tab(cx: &mut
 }
 
 #[gpui_kit::test]
+fn revealing_a_background_search_does_not_replace_its_first_page(cx: &mut TestAppContext) {
+    use crate::explorer::TabExecution;
+    use drift_core::v1::{SetTab, set_tab};
+    let app = open(cx, &[LOCAL]);
+    scan(&app, vec![]);
+    cx.run_until_parked();
+    keys(&app, cx, &["ctrl-p"]);
+    let id = cx.update(|cx| app.view.read(cx).tabs.active_id());
+    keys(&app, cx, &["ctrl-1"]);
+    let (run, first) = cx
+        .update_window(app.window.into(), |_, w, cx| {
+            app.view.update(cx, |v, cx| {
+                // A restored background tab has not mounted a query field yet.
+                v.tabs.listing_mut(id).unwrap().field = None;
+                let before = v.tabs.active_id();
+                let request = SetTab {
+                    tab_id: Some(id),
+                    content: Some(set_tab::Content::Query("report".into())),
+                };
+                let TabExecution::Search { run, first, .. } = v.set_tab(request, w, cx).unwrap()
+                else {
+                    panic!()
+                };
+                assert_eq!(run.tab_id, id);
+                assert_eq!(v.tabs.active_id(), before);
+                (run, first)
+            })
+        })
+        .unwrap();
+    app.busy_after_ms(cx, 180);
+    let (query, reply) = app.searches.try_recv().unwrap();
+    assert_eq!(query.query_id, run.generation);
+    keys(&app, cx, &["ctrl-2"]);
+    app.busy_after_ms(cx, 180);
+    assert!(
+        app.searches.is_empty(),
+        "focus restarted the pending search"
+    );
+    reply
+        .try_send(query.reply(Ok(SearchPage::default())))
+        .unwrap();
+    cx.run_until_parked();
+    let page = first.try_recv().unwrap();
+    assert_eq!(page.query_id, run.generation);
+    assert_eq!(page.result, Ok(0));
+}
+
+#[gpui_kit::test]
+fn tab_operations_reject_before_changing_the_window(cx: &mut TestAppContext) {
+    use drift_core::v1::{
+        Collection, Outcome, SetTab,
+        set_tab::{Content, Listing},
+    };
+    let app = open(cx, &[LOCAL]);
+    scan(&app, vec![]);
+    cx.run_until_parked();
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view.update(cx, |v, cx| {
+            let before = v.tabs.state().clone();
+            let query = Some(Content::Query("query".to_owned()));
+            let mut check = |id, content, reason| {
+                let rejected = v
+                    .set_tab(
+                        SetTab {
+                            tab_id: id,
+                            content,
+                        },
+                        w,
+                        cx,
+                    )
+                    .err();
+                assert_eq!(rejected, Some(reason));
+                assert_eq!(v.tabs.state(), &before);
+            };
+            check(
+                Some(before.active_tab_id),
+                query.clone(),
+                Outcome::InvalidEvent,
+            );
+            check(Some(u64::MAX), query.clone(), Outcome::TabNotFound);
+            let listing = Listing {
+                collection: Some(Collection {
+                    title: "valid".into(),
+                    items: vec![crate::filesystem::item_target(
+                        std::path::Path::new(LOCAL),
+                        true,
+                    )],
+                }),
+                entries: vec![],
+            };
+            check(None, Some(Content::Listing(listing)), Outcome::InvalidEvent);
+            v.host.search = None;
+            assert_eq!(
+                v.set_tab(
+                    SetTab {
+                        tab_id: None,
+                        content: query
+                    },
+                    w,
+                    cx
+                )
+                .err(),
+                Some(Outcome::SearchUnavailable)
+            );
+            assert_eq!(v.tabs.state(), &before);
+        });
+    })
+    .unwrap();
+    assert!(app.searches.is_empty());
+}
+
+#[gpui_kit::test]
 fn a_pending_tool_search_follows_index_updates_but_never_another_input(cx: &mut TestAppContext) {
-    use crate::context::mcp::tools::Operation;
     use serde_json::json;
     let app = open(cx, &[LOCAL]);
     scan(&app, vec![]);
     cx.run_until_parked();
-    let run = |args, cx: &mut TestAppContext| {
-        let prepared = tool("set_search", args).unwrap();
-        cx.update_window(app.window.into(), |_, w, cx| {
-            app.view.update(cx, |v, cx| prepared.apply(v, w, cx))
-        })
-        .unwrap()
-    };
+    let run = |args, cx: &mut TestAppContext| apply_tool(&app, "set_search", args, cx);
     let search = run(json!({"query":"first"}), cx);
-    let Operation::Search { ref uri, .. } = search else {
-        panic!()
-    };
-    let id = uri.clone();
+    let id = search.as_ref().unwrap().uri.clone();
     app.busy_after_ms(cx, 180);
     let (first, old) = app.searches.try_recv().unwrap();
     cx.update(|cx| app.view.update(cx, |v, cx| v.index_changed(true, cx)));
@@ -1021,9 +1135,9 @@ fn a_pending_tool_search_follows_index_updates_but_never_another_input(cx: &mut 
     });
 
     let replaced = run(json!({"id":id,"query":"replaced"}), cx);
-    let stale = replaced.target().unwrap();
+    let stale = replaced.as_ref().unwrap().target().unwrap();
     let current = run(json!({"id":id,"query":"current"}), cx);
-    let cancel = current.target().unwrap();
+    let cancel = current.as_ref().unwrap().target().unwrap();
     cx.update(|cx| app.view.update(cx, |v, cx| stale.cancel(v, cx)));
     assert_eq!(
         tool_result(replaced)["structuredContent"]["status"],
@@ -1068,27 +1182,36 @@ fn a_pending_tool_search_follows_index_updates_but_never_another_input(cx: &mut 
 #[test]
 fn slow_calls_return_one_terminal_result_without_an_intermediate_read() {
     use crate::{
-        context::mcp::tools::Operation, listing::analysis::Observation, search::FirstPage,
+        context::mcp::tools::Operation, explorer::TabExecution, listing::analysis::Observation,
+        search::FirstPage,
     };
-    use drift_core::v1::mcp_reply::Outcome;
+    use drift_core::v1::{TabRun, mcp_reply::Outcome};
     let (matches, first) = async_channel::bounded(1);
     let (done, completion) = async_channel::bounded(1);
     let (_updates, progress) = async_channel::bounded(1);
-    let search = Operation::Search {
-        tab_id: 1,
-        query_id: 2,
+    let search = Operation {
         uri: "drift://tabs/test-1".into(),
-        query: "ext:mp3".into(),
-        first,
+        execution: TabExecution::Search {
+            run: TabRun {
+                tab_id: 1,
+                generation: 2,
+            },
+            query: "ext:mp3".into(),
+            first,
+        },
     };
-    let scan = Operation::Usage {
-        tab_id: 3,
-        request_id: 4,
+    let scan = Operation {
         uri: "drift://tabs/test-3".into(),
-        count: 2,
-        observation: Observation {
-            completion,
-            progress,
+        execution: TabExecution::Analysis {
+            run: TabRun {
+                tab_id: 3,
+                generation: 4,
+            },
+            count: 2,
+            observation: Observation {
+                completion,
+                progress,
+            },
         },
     };
     let (search, scan, ()) = smol::block_on(async {

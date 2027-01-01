@@ -133,45 +133,29 @@ impl Dispatch {
         }
     }
 
-    // Withdraw a revoked scope before waiting for OS reads. Policy edits that
-    // remove or move data wait for their own writers, never unrelated ones.
-    fn command(manager: &mut Manager, command: Command) -> Option<Command> {
-        if let Command::Revoke(key, ref index, ref revision, reason) = command
-            && manager.published_instance(key, index, revision)
-            && let Some(job) = manager.reading.get_mut(&key)
-        {
-            job.progress.cancelled.store(true, Ordering::Relaxed);
-            job.revoked = Some(reason);
-            let previous = manager.observations.get_mut(&key).unwrap();
-            previous.stop();
-            previous.problem = Some(reason);
-            return None;
-        }
-        let mut waiting = false;
-        for (&key, job) in &manager.reading {
-            if command.interrupts(key, &manager.catalog.profile) {
-                waiting = true;
-                job.progress.cancelled.store(true, Ordering::Relaxed);
-                if let Some(last) = manager.observations.get_mut(&key) {
-                    last.stop();
-                }
+    pub(super) fn command(manager: &mut Manager, request: Request) -> Option<Request> {
+        let (command, reply) = match request {
+            Request::Revoke(key, index, revision, reason) => {
+                manager.revoke(key, &index, &revision, reason);
+                return None;
             }
-        }
-        if waiting {
-            return Some(command);
-        }
-        manager.problem = manager.apply(command).err();
+            Request::Submit(command, reply) => (command, reply),
+        };
+        let Some(result) = manager.try_apply(&command) else {
+            return Some(Request::Submit(command, reply));
+        };
+        command::respond(reply, result);
         None
     }
 
     pub(super) fn run(
         mut self,
         manager: &mut Manager,
-        commands: &async_channel::Receiver<Command>,
-        publish: &dyn Fn(State) -> bool,
+        commands: &async_channel::Receiver<Request>,
+        publish: &dyn Fn(Publication) -> bool,
     ) {
         enum Event {
-            Command(Command),
+            Command(Request),
             Report(Report),
             Tick,
         }
@@ -180,9 +164,6 @@ impl Dispatch {
             let mut wake: Option<Instant> = None;
             let mut changed = true;
             loop {
-                if let Some(command) = pending.take() {
-                    pending = Self::command(manager, command);
-                }
                 if pending.is_none() {
                     self.start(manager, scope);
                 }
@@ -216,7 +197,14 @@ impl Dispatch {
                 ));
                 changed = true;
                 match event {
-                    Some(Event::Command(cmd)) => pending = Some(cmd),
+                    Some(Event::Command(cmd)) => pending = Self::command(manager, cmd),
+                    // Partial reports and ticks cannot release a reader's connection.
+                    Some(Event::Report(done @ Report::Done(..))) => {
+                        self.report(manager, done);
+                        if let Some(cmd) = pending.take() {
+                            pending = Self::command(manager, cmd);
+                        }
+                    }
                     Some(Event::Report(report)) => self.report(manager, report),
                     Some(Event::Tick) => {
                         wake = None;
@@ -246,6 +234,29 @@ mod tests {
     }
 
     #[test]
+    fn edits_from_two_windows_have_independent_replies() {
+        let root = tempfile::tempdir().unwrap();
+        let mut manager = Manager::open(root.path().join("cache")).unwrap();
+        let edit = |value| command::at(0, command::global(Edit::Pause(value)));
+        let (first, ok) = Request::new(edit(true));
+        let (second, stale) = Request::new(edit(false));
+        assert!(Dispatch::command(&mut manager, first).is_none());
+        assert!(Dispatch::command(&mut manager, second).is_none());
+        assert_eq!(
+            smol::block_on(command::receive(stale)),
+            Err(Problem::StaleRevision)
+        );
+        let revision = smol::block_on(command::receive(ok)).unwrap();
+        assert!(manager.catalog.profile.paused);
+        assert_eq!(revision, 1);
+        assert_eq!(revision, manager.catalog.profile.revision);
+        assert_eq!(manager.state().storage_problem, None);
+        let (dropped, closed) = Request::new(edit(false));
+        drop(dropped);
+        assert!(smol::block_on(command::receive(closed)).is_err());
+    }
+
+    #[test]
     #[ignore = "set DRIFT_INDEX_DRIVES to two fixed folders on separate physical disks"]
     fn scan_two_devices_without_descending_into_subfolders() {
         let locations = std::env::var_os("DRIFT_INDEX_DRIVES").unwrap();
@@ -258,11 +269,13 @@ mod tests {
             println!("{}: {drive:?}", char::from(letter));
             assert!(matches!(drive, IndexDrive::Disk { .. }));
             dispatch.drives.insert(letter, Some(drive));
-            manager.apply(Command::Add(path)).unwrap();
+            manager.apply(command::add(&path)).unwrap();
             let key = id(manager.catalog.profile.registrations.last().unwrap());
             let mut policy = configuration::automatic();
             policy.watch_changes = false;
-            manager.apply(Command::Refresh(key, policy)).unwrap();
+            manager
+                .apply(command::location(key, Edit::Refresh(policy)))
+                .unwrap();
             // Bound this physical-device probe to the supplied directories.
             manager
                 .catalog
@@ -281,7 +294,14 @@ mod tests {
             dispatch.report(&mut manager, report);
         }
         assert_eq!(manager.live.len(), 2);
-        assert!(manager.state().locations.iter().all(Status::verified));
+        assert!(
+            manager
+                .state()
+                .status
+                .locations
+                .iter()
+                .all(|loc| loc.verified_count.is_some())
+        );
     }
 
     #[test]
@@ -299,7 +319,7 @@ mod tests {
         for i in 0..paths.len() {
             let path = tmp.path().join(i.to_string());
             fs::create_dir(&path).unwrap();
-            manager.apply(Command::Add(path)).unwrap();
+            manager.apply(command::add(&path)).unwrap();
         }
         // Substitute UNC paths only for scheduling. No reader contacts a server.
         for (loc, path) in manager.catalog.profile.registrations.iter_mut().zip(paths) {
@@ -330,7 +350,7 @@ mod tests {
         for name in ["first", "second", "third"] {
             let path = tmp.path().join(name);
             fs::create_dir(&path).unwrap();
-            manager.apply(Command::Add(path)).unwrap();
+            manager.apply(command::add(&path)).unwrap();
         }
         let (first, work) = manager.queue.pop_front().unwrap();
         let _reading = manager
@@ -358,7 +378,7 @@ mod tests {
             let path = tmp.path().join(name);
             fs::create_dir(&path).unwrap();
             fs::write(path.join("entry"), b"item").unwrap();
-            manager.apply(Command::Add(path)).unwrap();
+            manager.apply(command::add(&path)).unwrap();
         }
         let (first, work) = manager.queue.pop_front().unwrap();
         let second = manager.queue[0].0;
@@ -389,7 +409,7 @@ mod tests {
         for name in ["old", "current"] {
             let path = tmp.path().join(name);
             fs::create_dir(&path).unwrap();
-            manager.apply(Command::Add(path)).unwrap();
+            manager.apply(command::add(&path)).unwrap();
         }
         let first = manager.queue[0].0;
         let second = manager.queue[1].0;
@@ -398,8 +418,8 @@ mod tests {
         }
         let old = Arc::downgrade(&manager.live[&first]);
         let revision = manager.current_revision(second).unwrap().clone();
-        let late = Command::Revoke(second, old, revision, Problem::Changed);
-        manager.apply(late.clone()).unwrap();
+        manager.revoke(second, &old, &revision, Problem::Changed);
+        let late = Request::Revoke(second, old, revision, Problem::Changed);
         assert!(manager.live.contains_key(&second));
         let scan = manager
             .begin(second, Work::Refresh, drive(1), Arc::default())
@@ -416,6 +436,33 @@ mod tests {
     }
 
     #[test]
+    fn rejected_exclusion_leaves_the_current_scan_running() {
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = tmp.path().join("root");
+        let excluded = folder.join("skip");
+        fs::create_dir_all(&excluded).unwrap();
+        let mut manager = Manager::open(tmp.path().join("cache")).unwrap();
+        manager.apply(command::add(&folder)).unwrap();
+        let key = manager.queue[0].0;
+        let exclude = |path: &std::path::Path| command::location(key, Edit::Exclude(encode(path)));
+        manager.apply(exclude(&excluded)).unwrap();
+        let revision = manager.catalog.profile.revision;
+        let (_, work) = manager.queue.pop_front().unwrap();
+        let scan = manager.begin(key, work, drive(0), Arc::default()).unwrap();
+        for (path, error) in [
+            (tmp.path(), Problem::Invalid),
+            (&excluded, Problem::Overlap),
+        ] {
+            let (request, reply) = Request::new(command::at(revision, exclude(path)));
+            assert!(Dispatch::command(&mut manager, request).is_none());
+            assert_eq!(smol::block_on(command::receive(reply)), Err(error));
+            assert_eq!(manager.catalog.profile.revision, revision);
+        }
+        manager.complete(key, scan.run(|_| true));
+        assert!(manager.live.contains_key(&key));
+    }
+
+    #[test]
     fn cancelling_one_reader_discards_late_results_and_preserves_the_other() {
         let tmp = tempfile::tempdir().unwrap();
         let mut manager = Manager::open(tmp.path().join("cache")).unwrap();
@@ -423,7 +470,7 @@ mod tests {
             let path = tmp.path().join(name);
             fs::create_dir(&path).unwrap();
             fs::write(path.join("entry"), b"item").unwrap();
-            manager.apply(Command::Add(path)).unwrap();
+            manager.apply(command::add(&path)).unwrap();
         }
         let (first, work) = manager.queue.pop_front().unwrap();
         let (second, _) = manager.queue.pop_front().unwrap();
@@ -443,14 +490,18 @@ mod tests {
 
         let mut dispatch = Dispatch::new();
         dispatch.report(&mut manager, Report::Partial(first, a.observation.clone()));
-        let pending = Dispatch::command(&mut manager, Command::Enable(first, false)).unwrap();
+        let pending = Dispatch::command(
+            &mut manager,
+            Request::new(command::location(first, Edit::Enable(false))).0,
+        )
+        .unwrap();
         dispatch.report(&mut manager, Report::Partial(first, a.observation.clone()));
         assert!(manager.observations[&first].snapshot.is_none());
         assert_eq!(manager.state().progress(second), Some(1));
         dispatch.report(&mut manager, Report::Done(first, Ok(a)));
         assert!(Dispatch::command(&mut manager, pending).is_none());
         dispatch.report(&mut manager, Report::Done(second, Ok(b)));
-        assert!(!manager.state().busy());
+        assert!(!manager.state().status.busy);
         assert!(!manager.live.contains_key(&first));
         assert!(manager.live.contains_key(&second));
         assert_eq!(manager.observations[&second].count, Some(1));

@@ -190,6 +190,45 @@ fn tree_expansion_is_independent_of_navigation_and_cancels_hidden_work(cx: &mut 
 }
 
 #[gpui_kit::test]
+fn server_hints_follow_place_and_visibility_changes_without_painting(cx: &mut TestAppContext) {
+    let app = open(cx, &[LOCAL]);
+    scan(&app, vec![]);
+    cx.run_until_parked();
+    app.view.update(cx, |view, cx| {
+        view.settings.values.hide_tree_paths = true;
+        view.host.places = crate::places::Places::new(vec![
+            PathBuf::from(r"\\office\"),
+            PathBuf::from(r"\\other\share"),
+        ]);
+        view.host.server_hints = |_| panic!("no lookup while paths are hidden");
+        view.tree.replace_places(&view.host.places, cx);
+    });
+    cx.run_until_parked();
+    app.view.update(cx, |view, cx| {
+        assert!(view.tree.server_hint("office").is_none());
+        view.host.server_hints = |hosts| {
+            assert_eq!(hosts, ["office"]);
+            let (tx, rx) = async_channel::bounded(1);
+            tx.try_send(drift_core::v1::ServerAddresses {
+                host: hosts[0].clone(),
+                addresses: vec!["192.0.2.1".into()],
+            })
+            .unwrap();
+            Some(rx)
+        };
+        view.settings.values.hide_tree_paths = false;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    cx.update(|cx| {
+        assert_eq!(
+            app.view.read(cx).tree.server_hint("office"),
+            Some("192.0.2.1")
+        );
+    });
+}
+
+#[gpui_kit::test]
 fn tree_probes_follow_hover_then_viewport_and_never_replace_the_listing(cx: &mut TestAppContext) {
     let app = open(cx, &[LOCAL]);
     let (queue, probes) = async_channel::unbounded();

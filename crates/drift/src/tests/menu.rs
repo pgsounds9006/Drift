@@ -948,7 +948,7 @@ fn cached_rows_keep_position_and_choice_across_delayed_replacement(cx: &mut Test
                 w.render_frame(cx);
                 w.right_click(("entry-name", 1_u64), cx);
                 w.render_frame(cx);
-                let session = app.view.read(cx).menu_session.as_ref().unwrap();
+                let session = app.view.read(cx).menu.active().unwrap();
                 assert!(session.is_loading() && !session.waiting_for_first_command());
                 assert!(w.try_find("menu-progress").is_none());
                 (
@@ -1145,7 +1145,7 @@ fn keyboard_and_context_menu_share_the_selection_in_display_order(cx: &mut TestA
             .find_by_label(app.view.read(cx).locale.text(text::FILE_RENAME))
             .bounds();
         w.click_at("popup-menu", rename_button.center() - popup.origin, cx);
-        assert!(app.view.read(cx).menu_session.is_some());
+        assert!(app.view.read(cx).menu.is_open());
         assert!(app.view.read(cx).rename.edit().is_none());
         let cut_row = w
             .find_by_label(app.view.read(cx).locale.text(text::FILE_CUT))
@@ -1643,7 +1643,7 @@ fn popup_keeps_partial_results_and_wraps_text_beyond_the_display(cx: &mut TestAp
         window.render_frame(cx);
         window.right_click(("contents", request.request_id), cx);
         window.render_frame(cx);
-        let session = app.view.read(cx).menu_session.as_ref().unwrap();
+        let session = app.view.read(cx).menu.active().unwrap();
         assert!(session.waiting_for_first_command());
         assert!(!app.view.read(cx).feedback.busy());
         assert!(window.try_find("menu-progress").is_none());
@@ -1665,7 +1665,7 @@ fn popup_keeps_partial_results_and_wraps_text_beyond_the_display(cx: &mut TestAp
         window.render_frame(cx);
         window.find_by_label("먼저 준비된 명령");
         assert!(window.try_find("menu-progress").is_none());
-        let session = app.view.read(cx).menu_session.as_ref().unwrap();
+        let session = app.view.read(cx).menu.active().unwrap();
         assert!(session.is_loading());
         assert!(!session.waiting_for_first_command());
         assert!(!app.view.read(cx).feedback.busy());
@@ -1684,14 +1684,7 @@ fn popup_keeps_partial_results_and_wraps_text_beyond_the_display(cx: &mut TestAp
     cx.run_until_parked();
     cx.update_window(app.window.into(), |_, window, cx| {
         window.render_frame(cx);
-        assert!(
-            !app.view
-                .read(cx)
-                .menu_session
-                .as_ref()
-                .unwrap()
-                .is_loading()
-        );
+        assert!(!app.view.read(cx).menu.active().unwrap().is_loading());
         assert!(send.is_closed());
         let short = window.find_by_label("먼저 준비된 명령").bounds();
         let long = window.find_by_label(&title).bounds();
@@ -1821,16 +1814,7 @@ fn status_stays_at_bottom_and_popup_uses_the_monitor(cx: &mut TestAppContext) {
         window.render_frame(cx);
         let child = window.find_by_label(CHILD_LABEL).bounds();
         assert_eq!(child, before);
-        assert_eq!(
-            app.view
-                .read(cx)
-                .menu_session
-                .as_ref()
-                .unwrap()
-                .measurement()
-                .0,
-            46
-        );
+        assert_eq!(app.view.read(cx).menu.active().unwrap().measurement().0, 46);
         assert!(
             child.size.width > px(240.),
             "submenu must fit its own label: {child:?}"

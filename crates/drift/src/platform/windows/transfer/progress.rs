@@ -49,7 +49,11 @@ impl Report {
 
     pub fn start_shell(&self) {
         if let Some(updates) = &self.updates {
-            updates.control.shell.get_or_init(std::time::Instant::now);
+            updates
+                .control
+                .trace
+                .shell
+                .get_or_init(std::time::Instant::now);
         }
     }
 
@@ -288,6 +292,7 @@ impl IFileOperationProgressSink_Impl for Listener_Impl {
         if let Some(updates) = &self.0.updates {
             updates
                 .control
+                .trace
                 .progress
                 .get_or_init(std::time::Instant::now);
             // Shell callbacks must never wait for a frame or abort a copy

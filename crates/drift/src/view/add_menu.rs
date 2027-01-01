@@ -26,7 +26,7 @@ impl Explorer {
         }
         menu.timer = None;
         let show = menu.trigger || menu.popup;
-        if menu.pinned || show == menu.open || cx.has_active_drag() || self.menu_session.is_some() {
+        if menu.pinned || show == menu.open || cx.has_active_drag() || self.menu.is_open() {
             return;
         }
         menu.timer = Some(cx.spawn(async move |view, cx| {
@@ -34,10 +34,8 @@ impl Explorer {
                 .timer(Duration::from_millis(if show { 150 } else { 200 }))
                 .await;
             let _ = view.update(cx, |view, cx| {
-                view.add_menu.open = show
-                    && !cx.has_active_drag()
-                    && view.menu_session.is_none()
-                    && view.page.is_none();
+                view.add_menu.open =
+                    show && !cx.has_active_drag() && !view.menu.is_open() && view.page.is_none();
                 cx.notify();
             });
         }));

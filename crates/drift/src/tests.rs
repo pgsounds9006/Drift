@@ -12,6 +12,7 @@ mod listing;
 mod localization;
 mod menu;
 mod performance;
+pub(crate) use performance::memory_mib;
 mod restore;
 mod search;
 mod selection;

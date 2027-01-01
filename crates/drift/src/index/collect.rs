@@ -285,7 +285,12 @@ impl DirectoryRead<'_> {
             self.excluded.iter().any(|key| key.starts_with(&parent))
         };
         let mut rows = Vec::new();
-        let mut omissions = Vec::new();
+        // Coverage keeps one reason per folder. Count individual observations
+        // before coalescing, without locking shared progress per entry.
+        let mut skipped = 0;
+        let mut unverified = 0;
+        let mut placeholders = 0;
+        let mut unknown_size = 0;
         let mut modified = None;
         let read = (|| -> io::Result<()> {
             let (stamp, entries) = self.reader.directory(path, expected)?;
@@ -304,29 +309,51 @@ impl DirectoryRead<'_> {
                 let allowed = self.filters.iter().try_fold(!excluded, |keep, rule| {
                     if keep { rule.allows(&row) } else { Ok(false) }
                 });
-                let reason = match allowed {
-                    Ok(true) => None,
-                    Ok(false) => Some(IndexOmission::Excluded),
+                match allowed {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        skipped += 1;
+                        continue;
+                    }
                     // A name we cannot compare is an unverified omission,
                     // not an intentional exclusion by the user.
-                    Err(_) => Some(IndexOmission::Unavailable),
-                };
-                if let Some(reason) = reason {
-                    if !omissions.contains(&(reason as i32)) {
-                        omissions.push(reason.into());
+                    Err(_) => {
+                        unverified += 1;
+                        continue;
                     }
-                    continue;
+                }
+                if row.may_be_placeholder {
+                    placeholders += 1;
+                } else if !row.link && row.logical_bytes.is_none() && !traversable(&row) {
+                    unknown_size += 1;
                 }
                 row.parent_id = id;
                 rows.push(row);
             }
             Ok(())
         })();
-        if let Some(progress) = &self.progress {
+        if let Some(progress) = self.progress {
             progress.check()?;
+            progress.diagnostics.observe(
+                id,
+                [
+                    (IndexOmission::Excluded, skipped),
+                    (IndexOmission::Unavailable, unverified + placeholders),
+                    (IndexOmission::SizeUnknown, unknown_size),
+                ],
+                path,
+                read.as_ref().err(),
+            );
             progress
                 .seen
                 .fetch_add(rows.len(), std::sync::atomic::Ordering::Relaxed);
+        }
+        let mut omissions = Vec::new();
+        if skipped != 0 {
+            omissions.push(IndexOmission::Excluded.into());
+        }
+        if unverified != 0 {
+            omissions.push(IndexOmission::Unavailable.into());
         }
         if let Err(error) = read {
             if id == 0 {

@@ -17,6 +17,7 @@ mod usage;
 pub(crate) use controls::control_name;
 pub(crate) use file_action::FileAction;
 pub(crate) use list_action::{ListInput, LocalAction};
+pub(crate) use session::TabExecution;
 #[cfg(feature = "onboarding")]
 pub(crate) use tabs::TabMemory;
 
@@ -65,8 +66,17 @@ pub struct Explorer {
     /// A second pointing device can indicate a row without moving the OS pointer.
     pub pointer: Option<Point<Pixels>>,
     pub(crate) drag: crate::view::DragSession,
-    pub menu_session: Option<crate::menu::MenuSession>,
+    pub(crate) menu: crate::menu::WindowMenu,
 }
+
+// Window-bound consequences of completed model changes. A tab may have
+// been hidden or closed by the time GPUI delivers its event.
+pub(crate) enum ListingEvent {
+    DirectoryPublished(u64),
+    AnalysisLocation(u64),
+}
+
+impl gpui_kit::EventEmitter<ListingEvent> for Explorer {}
 
 impl Explorer {
     pub fn new(
@@ -127,7 +137,19 @@ impl Explorer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        Self::observe_window(window, cx);
         let address = address::AddressBar::new(window, cx);
+        let tree = crate::tree::FolderTree::new(&host.places, shortcuts, cx);
+        cx.on_blur(
+            &tree.state.read(cx).focus_handle(cx),
+            window,
+            |view, _, cx| {
+                if !view.menu.is_open() && view.tree.clear_marks() {
+                    cx.notify();
+                }
+            },
+        )
+        .detach();
         Self {
             tabs: Default::default(),
             window_id: uuid::Uuid::new_v4().simple().to_string(),
@@ -145,7 +167,7 @@ impl Explorer {
             folder_sizes: Default::default(),
             settings: Settings::default(),
             locale: Locale::english(),
-            tree: crate::tree::FolderTree::new(&host.places, shortcuts, cx),
+            tree,
             host,
             address,
             rename: Default::default(),
@@ -155,8 +177,42 @@ impl Explorer {
             feedback: Default::default(),
             pointer: None,
             drag: Default::default(),
-            menu_session: None,
+            menu: Default::default(),
         }
+    }
+
+    fn observe_window(window: &mut Window, cx: &mut Context<Self>) {
+        let entity = cx.entity();
+        cx.subscribe_in(
+            &entity,
+            window,
+            |view, _, event: &ListingEvent, window, cx| match *event {
+                ListingEvent::DirectoryPublished(tab) if view.tabs.active_id() == tab => {
+                    view.edit_created(window, cx);
+                }
+                ListingEvent::AnalysisLocation(tab) if view.tabs.active_id() == tab => {
+                    view.sync_analysis_address(window, cx);
+                }
+                _ => {}
+            },
+        )
+        .detach();
+
+        // Busy feedback aggregates unrelated, overlapping jobs. Tree hints
+        // run only when their roots are dirty and the tree is visible.
+        cx.observe_in(&entity, window, |view, _, window, cx| {
+            let Some(tab) = view.tabs.active_tab() else {
+                return;
+            };
+            if view.page.is_none()
+                && tab.navigation().is_some()
+                && !view.settings.values.hide_tree_paths
+            {
+                view.tree.request_hints(&view.host, cx);
+            }
+            view.feedback.update(view.pending(), window, cx);
+        })
+        .detach();
     }
 
     pub(crate) fn current_path(&self) -> Option<PathBuf> {
@@ -194,7 +250,7 @@ impl Explorer {
         self.tree.number_parent = 0;
         self.tree.hide_location_hints = false;
         self.type_ahead = Default::default();
-        self.menu_session = None;
+        self.menu.retire();
         self.gesture.cancel();
         self.clear_drag();
         self.feedback.dismiss();
@@ -220,9 +276,13 @@ impl Explorer {
             );
         }
         self.page = page;
-        if page == Some(InternalPage::Settings) {
-            self.configure_launch(None, cx);
-            self.configure_quick(None, cx);
+        match page {
+            None => self.request_selected_page(cx),
+            Some(InternalPage::Settings) => {
+                self.configure_launch(None, cx);
+                self.configure_quick(None, cx);
+            }
+            _ => {}
         }
         self.settings_controls(page, window, cx);
         self.reset_address(window, cx);
@@ -238,12 +298,6 @@ impl Explorer {
 
     pub(crate) fn transferring(&self) -> bool {
         self.files.transferring()
-    }
-
-    pub(crate) fn transfer_status_data(
-        &self,
-    ) -> (Option<u8>, Option<(u64, filesystem::TransferControl)>) {
-        self.files.status()
     }
 
     pub(crate) fn file_work_pending(&self) -> bool {
@@ -264,8 +318,8 @@ impl Explorer {
                 Some(drift_core::v1::navigation_session::Load::Pending(_))
             )
             || self
-                .menu_session
-                .as_ref()
+                .menu
+                .active()
                 .is_some_and(|m| m.waiting_for_first_command())
     }
 
@@ -311,13 +365,7 @@ impl Explorer {
     // drag already carrying its own targets survive a listing replacement.
     pub(crate) fn retire_listing_inputs(&mut self) {
         self.retire_row_interactions();
-        if self
-            .menu_session
-            .as_ref()
-            .is_some_and(|menu| menu.targets_row(|_| true))
-        {
-            self.menu_session = None;
-        }
+        self.menu.retire_rows(|_| true);
     }
 
     fn focus_listing(
@@ -335,7 +383,7 @@ impl Explorer {
         self.settings_controls(None, window, cx);
         self.type_ahead = Default::default();
         self.feedback.reset();
-        self.menu_session = None;
+        self.menu.retire();
         self.gesture.cancel();
         self.reset_address(window, cx);
         self.focus.focus(window, cx);
@@ -345,6 +393,16 @@ impl Explorer {
     }
 
     pub fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // A virtual editor can leave the focus path while scrolled out.
+        // It must not intercept the next key sent to another control.
+        if self
+            .tree
+            .group_edit
+            .as_ref()
+            .is_some_and(|edit| !edit.input.read(cx).focus_handle(cx).is_focused(window))
+        {
+            self.finish_group_name(true, false, window, cx);
+        }
         if let Some(edit) = &self.tree.group_edit {
             if event.keystroke.key == "escape" && !edit.input.read(cx).is_composing() {
                 self.finish_group_name(false, true, window, cx);
@@ -353,7 +411,7 @@ impl Explorer {
             return;
         }
         if event.keystroke.key == "escape"
-            && self.menu_session.is_none()
+            && !self.menu.is_open()
             && !cx.has_active_drag()
             && (self.tree.number_parent != 0 || self.location_numbers_visible(window))
         {
@@ -364,7 +422,7 @@ impl Explorer {
             return;
         }
         if event.keystroke.key == "escape"
-            && self.menu_session.is_none()
+            && !self.menu.is_open()
             && !cx.has_active_drag()
             && self.tree.state.read(cx).focus_handle(cx).is_focused(window)
             && self.tree.clear_marks()
@@ -446,7 +504,7 @@ impl Explorer {
             },
             has_query: field.is_some(),
             page: self.page.is_some(),
-            menu: self.menu_session.is_some(),
+            menu: self.menu.is_open(),
         };
         if keys.focus == keyboard::Focus::Address && self.address.completion_key(event, cx) {
             cx.stop_propagation();
@@ -470,7 +528,7 @@ impl Explorer {
                 }
             }
             Route::ListKey => {
-                if !self.analysis_cursor(&stroke.key, cx)
+                if !self.analysis_cursor(&stroke.key, window, cx)
                     && !self
                         .tabs
                         .active_mut()
@@ -482,6 +540,7 @@ impl Explorer {
                 if self.is_recent() {
                     self.focus.focus(window, cx);
                 }
+                self.request_selected_page(cx);
                 cx.notify();
             }
             Route::RevertAddress => {

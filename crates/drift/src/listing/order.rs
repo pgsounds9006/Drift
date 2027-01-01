@@ -17,7 +17,7 @@ impl Listing {
             | ListingSource::History
             | ListingSource::Trash(_)
             | ListingSource::Analysis(_) => RowOrder::Local(&self.rows),
-            ListingSource::Search(search) => RowOrder::Indexed(search.total.unwrap_or(0)),
+            ListingSource::Search(search) => RowOrder::Indexed(search.total().unwrap_or(0)),
         }
     }
 }

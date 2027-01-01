@@ -77,7 +77,7 @@ impl Explorer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.menu_session.is_some() || self.gesture.selecting() || cx.has_active_drag() {
+        if self.menu.is_open() || self.gesture.selecting() || cx.has_active_drag() {
             return false;
         }
         let global = self.active().is_query_tab();
@@ -86,12 +86,14 @@ impl Explorer {
             Key::Back if self.page.is_some() => self.show_page(None, window, cx),
             Key::Recent => self.dispatch(Action::OpenRecent(Empty {}), window, cx),
             Key::Settings => self.show_page(Some(InternalPage::Settings), window, cx),
-            Key::Address if self.page.is_some() || !global => self.address.edit(window, cx),
+            Key::Address if self.page.is_some() || !global => self.edit_address(window, cx),
             Key::CompletePath => return self.complete_path(window, cx),
             _ if self.page.is_some() => return false,
             Key::Undo => self.replay(Direction::Undo, window, cx),
             Key::Redo => self.replay(Direction::Redo, window, cx),
-            Key::Back | Key::Parent if self.active().analysis().is_some() => self.analysis_up(cx),
+            Key::Back | Key::Parent if self.active().analysis().is_some() => {
+                self.analysis_up(window, cx)
+            }
             Key::RevealResult
                 if self.active().analysis().is_some() && self.focus.is_focused(window) =>
             {
@@ -175,6 +177,7 @@ impl Explorer {
                 if let Some(next) = view.selection.preview(input) {
                     view.cancel_restore();
                     view.commit_selection(next);
+                    self.request_selected_page(cx);
                 }
                 cx.notify();
             }

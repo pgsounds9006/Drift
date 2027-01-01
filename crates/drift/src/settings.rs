@@ -416,7 +416,7 @@ impl Explorer {
         if self.page != Some(InternalPage::Index)
             || !cx
                 .try_global::<crate::index::manager::Service>()
-                .is_some_and(|s| s.state().busy())
+                .is_some_and(|s| s.state().status.busy)
         {
             self.settings.index_progress = None;
         } else if self.settings.index_progress.is_none() {

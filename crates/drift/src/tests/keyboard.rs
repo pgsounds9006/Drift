@@ -282,7 +282,11 @@ copy = ["Ctrl+Shift+J"]"#,
                 .unwrap()
                 .contains("Ctrl+Shift+J")
         );
-        std::fs::write(&config, "[keybindings]\nnew_tab = [\"Ctrl+J\"]").unwrap();
+        std::fs::write(
+            &config,
+            "[keybindings]\nnew_tab = [\"Ctrl+J\"]\naddress = [\"Ctrl+U\"]",
+        )
+        .unwrap();
         w.click("reload-keybindings", cx);
         w.press("escape", cx);
         w.render_frame(cx);
@@ -294,6 +298,7 @@ copy = ["Ctrl+Shift+J"]"#,
             cx,
         );
         assert_eq!(w.find("new-key").label(), Some("J"));
+        assert_eq!(w.find("address-key").label(), Some("U"));
         w.key_down("k", false, cx);
         w.key_up("k", cx);
         assert_eq!(app.view.read(cx).tabs.ordered().len(), 3);

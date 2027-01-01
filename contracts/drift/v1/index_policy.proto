@@ -91,9 +91,41 @@ message IndexConfiguration {
   }
 }
 
-// A successful write acknowledges durable settings, not a completed scan.
-// A rejected replacement leaves the previous revision intact.
+// A submitted edit is bound to the revision the user saw. An omitted
+// registration selects common rules. All other location actions require
+// exactly one registration. Global actions reject a registration.
+message IndexCommand {
+  optional uint64 expected_revision = 1;
+  optional bytes registration_id = 2;
+  message Introduction { repeated PathValue folders = 1; }
+  message Storage { PathValue parent = 1; } // Absent restores default storage.
+  oneof action {
+    PathValue add = 3;
+    Introduction introduce = 4;
+    bool pause = 5;
+    bool enable = 6;
+    IndexRefreshPolicy refresh = 7;
+    bool retain = 8;
+    IndexRules rules = 9;
+    PathValue hide = 10;
+    PathValue show = 11;
+    PathValue exclude = 12;
+    PathValue include = 13;
+    Empty remove = 14;
+    Empty sync = 15;
+    Empty rebuild = 16;
+    Storage move_storage = 17;
+    Empty retry = 18;
+    Empty clear = 19;
+  }
+}
+
+// One reply per command. A successful write acknowledges the durable revision,
+// and sync/rebuild acknowledge scheduling, never completion of a scan.
+// A stale replacement leaves the previous revision intact.
 message IndexConfigurationResult {
+  reserved 1;
+  reserved "configuration";
   enum Error {
     ERROR_UNSPECIFIED = 0;
     ERROR_INVALID = 1;
@@ -105,10 +137,12 @@ message IndexConfigurationResult {
     ERROR_ACCESS_DENIED = 7;
     ERROR_STORAGE = 8;
     ERROR_BUSY = 9;
+    ERROR_CANCELLED = 10;
   }
   oneof outcome {
-    IndexConfiguration configuration = 1;
+    uint64 revision = 4;
     Error error = 2;
+    DirectoryError folder_error = 3;
   }
 }
 
@@ -133,6 +167,7 @@ message CollectRegisteredIndex {
 message IndexStatus {
   uint64 configuration_revision = 1;
   repeated Location locations = 2;
+  bool busy = 3; // Includes retiring workers after a registration is removed.
 
   message Location {
     enum Blocked {
@@ -154,5 +189,10 @@ message IndexStatus {
     bool watching = 4; // Effective state, independent of requested policy.
     optional int64 last_success_unix_ms = 5;
     optional int64 next_scan_unix_ms = 6;
+    optional uint64 verified_count = 7;
+    bool queued = 8;
+    bool reading = 9;
+    bool refreshing = 10; // Incremental watch replay, not a full verification.
+    bool detachable = 11;
   }
 }

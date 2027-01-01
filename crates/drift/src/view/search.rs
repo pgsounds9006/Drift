@@ -126,11 +126,16 @@ impl Explorer {
                 Some(text::INDEX_ERROR)
             } else if !state.loaded {
                 Some(text::SEARCH_LOADING_INDEX)
-            } else if state.paused {
+            } else if state.configuration.paused {
                 Some(text::INDEX_PAUSED)
-            } else if state.locations.is_empty() {
+            } else if state.configuration.registrations.is_empty() {
                 Some(text::SEARCH_ADD_LOCATIONS)
-            } else if !state.locations.iter().any(|loc| loc.verified()) {
+            } else if state
+                .status
+                .locations
+                .iter()
+                .all(|loc| loc.verified_count.is_none())
+            {
                 Some(if state.collecting() {
                     text::SEARCH_INDEXING
                 } else {
@@ -150,11 +155,11 @@ impl Explorer {
             Some(SearchError::TimedOut) => self.locale.text(text::SEARCH_TIMEOUT),
             Some(_) => self.locale.text(text::SEARCH_INVALID),
             None if session.query.is_empty() => self.locale.text(text::SEARCH_PROMPT),
-            None if search.total.is_none() => self.locale.text(text::SEARCH_IN_PROGRESS),
-            None if search.total == Some(0) && state.as_ref().is_some_and(|s| s.collecting()) => {
+            None if search.total().is_none() => self.locale.text(text::SEARCH_IN_PROGRESS),
+            None if search.total() == Some(0) && state.as_ref().is_some_and(|s| s.collecting()) => {
                 self.locale.text(text::SEARCH_NO_RESULTS_YET)
             }
-            None if search.total == Some(0) => self.locale.text(text::SEARCH_NO_RESULTS),
+            None if search.total() == Some(0) => self.locale.text(text::SEARCH_NO_RESULTS),
             None => unreachable!("populated searches render in the shared list"),
         };
         body.mr(PANE_INSET).child(
@@ -177,7 +182,9 @@ impl Explorer {
                 .child(message)
                 .when(
                     state.is_some()
-                        && (setup.is_some() || session.query.is_empty() || search.total == Some(0)),
+                        && (setup.is_some()
+                            || session.query.is_empty()
+                            || search.total() == Some(0)),
                     |el| {
                         el.child(
                             Button::new("search-index-settings")

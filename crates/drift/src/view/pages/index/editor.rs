@@ -2,9 +2,13 @@
 //! revision that was displayed, even if another window changes the settings.
 use super::*;
 use crate::view::controls::Checkbox;
-use drift_core::v1::{IndexNameRules, IndexRules};
-use gpui_kit::component::WindowExt;
-use std::{cell::Cell, path::PathBuf, rc::Rc};
+use drift_core::v1::{IndexConfiguration, IndexNameRules, IndexRules};
+use gpui_kit::component::{WindowExt, dialog::DialogId};
+use std::{
+    cell::{Cell, RefCell},
+    path::PathBuf,
+    rc::Rc,
+};
 
 fn field(initial: String, window: &mut Window, cx: &mut App) -> Entity<InputState> {
     cx.new(|cx| {
@@ -22,11 +26,11 @@ pub(super) struct Target {
     root: PathBuf,
 }
 
-impl From<&Status> for Target {
-    fn from(loc: &Status) -> Self {
+impl From<Status<'_>> for Target {
+    fn from(loc: Status<'_>) -> Self {
         Self {
             key: loc.id,
-            root: loc.root.clone(),
+            root: loc.root.to_owned(),
         }
     }
 }
@@ -48,26 +52,111 @@ fn target(location: Option<&Target>, locale: Locale) -> impl IntoElement + use<>
         .test_support()
 }
 
-/// The dialog routes Enter through on_ok, even when its footer is custom.
-/// Use the same validation and command path for the Apply button.
-fn actions(
+#[derive(Clone, Copy, PartialEq)]
+enum Phase {
+    Editing,
+    Invalid,
+    Saving,
+    Failed(Problem),
+}
+
+struct Save<T> {
+    id: Cell<Option<DialogId>>,
+    phase: Cell<Phase>,
+    // A stale reply requires checking the edited field on the next Apply.
+    revision: Cell<Option<u64>>,
+    base: RefCell<T>,
+}
+
+impl<T: Clone> Save<T> {
+    fn new(revision: u64, base: T) -> Rc<Self> {
+        Rc::new(Self {
+            id: Cell::new(None),
+            phase: Cell::new(Phase::Editing),
+            revision: Cell::new(Some(revision)),
+            base: RefCell::new(base),
+        })
+    }
+
+    fn baseline(
+        &self,
+        cx: &App,
+        rebase: impl FnOnce(&IndexConfiguration, &T) -> Option<T>,
+    ) -> Option<(u64, T)> {
+        let base = self.base.borrow();
+        if let Some(revision) = self.revision.get() {
+            return Some((revision, base.clone()));
+        }
+        let config = &cx.try_global::<Service>()?.state().configuration;
+        Some((config.revision, rebase(config, &base)?))
+    }
+
+    fn message(&self, locale: Locale, invalid: impl FnOnce() -> Option<String>) -> Option<String> {
+        match self.phase.get() {
+            Phase::Failed(error) => Some(locale.text(problem(error)).to_owned()),
+            Phase::Invalid => invalid(),
+            _ => None,
+        }
+    }
+}
+
+/// Enter and Apply read the same input. Only retry against a newer revision
+/// when the field being edited still matches the last acknowledged value.
+fn actions<T: Clone + 'static, Value: PartialEq + 'static>(
     locale: Locale,
-    submit: impl Fn(&App) -> Option<Command> + 'static,
-    error: Rc<Cell<bool>>,
+    save: &Rc<Save<T>>,
+    read: impl Fn(&App) -> Option<Value> + Clone + 'static,
+    rebase: impl Fn(&IndexConfiguration, &T) -> Option<T> + Clone + 'static,
+    edit: impl Fn(&mut T, &Value) -> Command + Clone + 'static,
 ) -> (
     Div,
     impl Fn(&ClickEvent, &mut Window, &mut App) -> bool + 'static,
 ) {
-    let submit = Rc::new(submit);
+    let state = save.clone();
     let confirm = move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
-        if let Some(command) = submit(cx) {
-            Service::send(cx, command);
-            true
-        } else {
-            error.set(true);
-            window.refresh();
-            false
+        if state.phase.get() == Phase::Saving {
+            return false;
         }
+        window.refresh();
+        let Some(input) = read(cx) else {
+            state.phase.set(Phase::Invalid);
+            return false;
+        };
+        let Some((revision, mut value)) = state.baseline(cx, &rebase) else {
+            state.phase.set(Phase::Failed(Problem::StaleRevision));
+            return false;
+        };
+        state.phase.set(Phase::Saving);
+        let reply = Service::submit(cx, command::at(revision, edit(&mut value, &input)));
+        let read = read.clone();
+        let state = state.clone();
+        let handle = window.window_handle();
+        cx.spawn(async move |cx| {
+            let result = reply.await;
+            let _ = handle.update(cx, |_, window, cx| {
+                match result {
+                    Ok(revision) => {
+                        state.phase.set(Phase::Editing);
+                        state.revision.set(Some(revision));
+                        state.base.replace(value);
+                        if read(cx).as_ref() == Some(&input)
+                            && let Some(id) = state.id.get()
+                        {
+                            window.close_dialog_by_id(id, cx);
+                        }
+                    }
+                    Err(error) => {
+                        if error == Problem::StaleRevision {
+                            state.revision.set(None);
+                        }
+                        state.phase.set(Phase::Failed(error));
+                    }
+                }
+                window.refresh();
+            });
+        })
+        .detach();
+        false
     };
     let apply = confirm.clone();
     let buttons = horizontal()
@@ -85,10 +174,9 @@ fn actions(
                 .small()
                 .primary()
                 .label(locale.text(text::INDEX_APPLY))
+                .disabled(save.phase.get() == Phase::Saving)
                 .on_click(move |event, window, cx| {
-                    if apply(event, window, cx) {
-                        window.close_dialog(cx);
-                    }
+                    apply(event, window, cx);
                 }),
         );
     (buttons, confirm)
@@ -157,18 +245,14 @@ impl Range {
 pub(super) fn rules(
     locale: Locale,
     state: &State,
-    location: Option<&Status>,
+    location: Option<Status<'_>>,
     p: Palette,
     cx: &Context<Explorer>,
 ) -> Div {
     let config = &state.configuration;
     let revision = config.revision;
     let rules = match location {
-        Some(loc) => config
-            .registrations
-            .iter()
-            .find(|item| item.id == loc.id.as_bytes())
-            .and_then(|l| l.rules.as_ref()),
+        Some(loc) => loc.config.rules.as_ref(),
         None => config.common.as_ref(),
     };
     div()
@@ -263,37 +347,44 @@ pub(super) fn rules(
             let key = loc.id;
             let (folders, group, id, label) = match range {
                 Range::Collection => (
-                    &loc.excluded,
+                    &loc.config.excluded,
                     "index-exclusion",
                     "index-include",
                     text::INDEX_INCLUDED,
                 ),
                 Range::Search => (
-                    &loc.hidden,
+                    &loc.config.hidden,
                     "index-hidden",
                     "index-unhide",
                     text::INDEX_UNHIDE,
                 ),
             };
-            row.children(folders.iter().enumerate().map(|(i, path)| {
-                let folder = path.clone();
-                horizontal()
-                    .id((group, i))
-                    .gap(INSET)
-                    .child(path_label(path))
-                    .child(
-                        Button::new(id)
-                            .small()
-                            .ghost()
-                            .label(locale.text(label))
-                            .on_click(cx.listener(move |_, _, _, cx| {
-                                let command = match range {
-                                    Range::Collection => Command::Include(key, folder.clone()),
-                                    Range::Search => Command::Hide(key, folder.clone(), false),
-                                };
-                                Service::send(cx, command)
-                            })),
-                    )
+            row.children(folders.iter().enumerate().filter_map(|(i, value)| {
+                let path = PathBuf::from(platform::decode(value)?);
+                let folder = value.clone();
+                Some(
+                    horizontal()
+                        .id((group, i))
+                        .gap(INSET)
+                        .child(path_label(&path))
+                        .child(
+                            Button::new(id)
+                                .small()
+                                .ghost()
+                                .label(locale.text(label))
+                                .on_click(cx.listener(move |_, _, _, cx| {
+                                    let command = match range {
+                                        Range::Collection => {
+                                            command::location(key, Edit::Include(folder.clone()))
+                                        }
+                                        Range::Search => {
+                                            command::location(key, Edit::Show(folder.clone()))
+                                        }
+                                    };
+                                    submit_index(cx, command)
+                                })),
+                        ),
+                )
             }))
         }))
 }
@@ -337,29 +428,38 @@ impl RuleEditor {
         } = self;
         let key = location.as_ref().map(|loc| loc.key);
         let draft = Draft::new(range.field(&previous), window, cx);
-        let error = Rc::new(Cell::new(false));
-        window.open_dialog(cx, move |dialog, _, cx| {
+        let state = Save::new(revision, previous);
+        let save = state.clone();
+        let id = window.open_dialog(cx, move |dialog, _, cx| {
             let inputs = draft.clone();
-            let snapshot = previous.clone();
             let (submit, confirm) = actions(
                 locale,
-                move |cx| {
-                    let result = inputs.read(cx).ok()?;
-                    let new = (result != Default::default()).then_some(result);
-                    let mut changed = snapshot.clone();
-                    match range {
-                        Range::Collection => changed.collection = new,
-                        Range::Search => changed.search = new,
+                &save,
+                move |cx| inputs.read(cx).ok(),
+                move |config, base| {
+                    let rules = match key {
+                        Some(key) => config
+                            .registrations
+                            .iter()
+                            .find(|loc| loc.id == key.as_bytes())?
+                            .rules
+                            .clone(),
+                        None => config.common.clone(),
                     }
-                    Some(Command::At(
-                        revision,
-                        Box::new(Command::Rules(key, Box::new(changed))),
-                    ))
+                    .unwrap_or_default();
+                    (range.field(&rules) == range.field(base)).then_some(rules)
                 },
-                error.clone(),
+                move |rules, input| {
+                    let new = (*input != IndexNameRules::default()).then(|| input.clone());
+                    match range {
+                        Range::Collection => rules.collection = new,
+                        Range::Search => rules.search = new,
+                    }
+                    command::rules(key, rules.clone())
+                },
             );
             let reset = draft.clone();
-            let reset_error = error.clone();
+            let reset_error = save.clone();
             let buttons = horizontal()
                 .w_full()
                 .justify_between()
@@ -370,22 +470,21 @@ impl RuleEditor {
                         .label(locale.text(text::INDEX_RULE_CLEAR))
                         .on_click(move |_, window, cx| {
                             reset.clear(window, cx);
-                            reset_error.set(false);
+                            if reset_error.phase.get() != Phase::Saving {
+                                reset_error.phase.set(Phase::Editing);
+                            }
                             window.refresh();
                         }),
                 )
                 .child(submit);
-            let invalid = if error.get() {
-                draft.read(cx).err()
-            } else {
-                None
-            };
-            let message = invalid.map(|i| {
-                format!(
-                    "{}  ·  {}",
-                    locale.text(RULE_FIELDS[i].1),
-                    locale.text(text::INDEX_PATTERN_INVALID)
-                )
+            let message = save.message(locale, || {
+                draft.read(cx).err().map(|i| {
+                    format!(
+                        "{}  ·  {}",
+                        locale.text(RULE_FIELDS[i].1),
+                        locale.text(text::INDEX_PATTERN_INVALID)
+                    )
+                })
             });
             let hint = if key.is_some() {
                 text::INDEX_LOCAL_HINT
@@ -420,6 +519,7 @@ impl RuleEditor {
                 )
                 .footer(footer(buttons, message, cx))
         });
+        state.id.set(Some(id));
     }
 }
 
@@ -558,32 +658,35 @@ pub(super) fn custom(
         Some(Schedule::IntervalMinutes(n)) if n != 60 && n != 1440 => n.to_string(),
         _ => "03:00".into(),
     };
-    let watch_changes = refresh.watch_changes;
     let key = location.key;
     let editor = field(initial, window, cx);
     editor.update(cx, |input, cx| input.select_all(window, cx));
-    let error = Rc::new(Cell::new(false));
-    window.open_dialog(cx, move |dialog, _, cx| {
+    let state = Save::new(revision, *refresh);
+    let save = state.clone();
+    let id = window.open_dialog(cx, move |dialog, _, cx| {
         let value = editor.clone();
         let (buttons, confirm) = actions(
             locale,
-            move |cx| {
-                let schedule = parse(&value.read(cx).value())?;
-                Some(Command::At(
-                    revision,
-                    Box::new(Command::Refresh(
-                        key,
-                        IndexRefreshPolicy {
-                            watch_changes,
-                            schedule: Some(schedule),
-                        },
-                    )),
-                ))
+            &save,
+            move |cx| parse(&value.read(cx).value()),
+            move |config, base| {
+                let current = config
+                    .registrations
+                    .iter()
+                    .find(|loc| loc.id == key.as_bytes())?
+                    .refresh?;
+                (current.schedule == base.schedule).then_some(current)
             },
-            error.clone(),
+            move |policy, &schedule| {
+                policy.schedule = Some(schedule);
+                command::location(key, Edit::Refresh(*policy))
+            },
         );
-        let message = (error.get() && parse(&editor.read(cx).value()).is_none())
-            .then(|| locale.text(text::INDEX_TIME_INVALID).to_owned());
+        let message = save.message(locale, || {
+            parse(&editor.read(cx).value())
+                .is_none()
+                .then(|| locale.text(text::INDEX_TIME_INVALID).to_owned())
+        });
         let title = locale.text(text::INDEX_SCHEDULE);
         dialog
             .title(title)
@@ -607,6 +710,7 @@ pub(super) fn custom(
             )
             .footer(footer(buttons, message, cx))
     });
+    state.id.set(Some(id));
 }
 
 #[cfg(test)]

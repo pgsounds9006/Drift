@@ -286,7 +286,7 @@ fn dismissing_a_location_menu_keeps_file_commands_off_the_listing(cx: &mut TestA
     cx.update_window(app.window.into(), |_, w, cx| {
         w.render_frame(cx);
         let view = app.view.read(cx);
-        assert!(view.menu_session.is_none());
+        assert!(!view.menu.is_open());
         assert_eq!(view.tree.members_for(1), [1, 2]);
         assert_eq!(view.active().selection.single(), Some(1));
         assert!(view.tree.state.read(cx).focus_handle(cx).is_focused(w));
@@ -556,7 +556,7 @@ fn location_menus_share_visibility_without_hiding_section_colors(cx: &mut TestAp
             view.set_menu_visible(text::WRAP_SECTION.id(), true, cx)
         });
         w.render_frame(cx);
-        assert!(app.view.read(cx).menu_session.is_none());
+        assert!(app.view.read(cx).menu.active().is_none());
         assert_eq!(app.view.read(cx).tree.members_for(1), [1, 2]);
         w.right_click("place-2", cx);
         w.render_frame(cx);

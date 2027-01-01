@@ -433,18 +433,16 @@ impl Breakdown {
             return None;
         }
         Some(files::Request {
-            path: self.path(id),
-            object: object.clone(),
+            scope: Some(files::Scope {
+                request_id: self.result.request_id,
+                target_index: id.0.try_into().ok()?,
+                folder_id: id.1 as u64,
+            }),
+            path: Some(platform::encode(self.path(id).as_os_str())),
+            directory_object_id: object.clone(),
             revision: root.revision.clone(),
-            totals,
+            direct: Some(totals),
         })
-    }
-
-    pub(super) fn accept_files(&mut self, reply: files::Reply) {
-        match reply {
-            Ok(files) => self.files = Arc::new(files),
-            Err(error) => self.failure = Some(error),
-        }
     }
 
     pub(super) fn order(&self) -> Order {
@@ -517,7 +515,7 @@ fn amount(
 ) -> Option<u64> {
     match item {
         Entry::Folder(id) => bytes(size(result, id)),
-        Entry::File(i) => files[i].bytes,
+        Entry::File(i) => files[i].logical_bytes,
         Entry::Direct => {
             let folder = size(result, scope?);
             let bytes = folder.direct?.logical_bytes;
@@ -573,9 +571,7 @@ impl Order {
                 .map(|&item| {
                     let name = match item {
                         Entry::Folder(id) => std::borrow::Cow::Owned(name(&self.result, id)),
-                        Entry::File(i) => {
-                            std::borrow::Cow::Borrowed(self.files[i].name.as_os_str())
-                        }
+                        Entry::File(i) => files::name(&self.files[i]),
                         Entry::Direct => std::borrow::Cow::Borrowed(std::ffi::OsStr::new("")),
                     };
                     (name.to_string_lossy().to_lowercase(), name, item)

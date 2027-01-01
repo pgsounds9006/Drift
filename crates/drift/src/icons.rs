@@ -235,6 +235,18 @@ impl SystemIcons {
     }
 
     #[cfg(test)]
+    pub(crate) fn cache_usage(&self) -> (usize, usize) {
+        let images = self.images.borrow();
+        let pixels = images
+            .iter()
+            .filter_map(|(_, artwork)| artwork.image.as_ref())
+            .filter_map(|image| image.as_bytes(0))
+            .map(<[u8]>::len)
+            .sum();
+        (images.len(), pixels)
+    }
+
+    #[cfg(test)]
     pub fn cached(path: PathBuf, scale: f32, probe: Probe, state: Availability) -> Self {
         Self::with_artwork(
             path,

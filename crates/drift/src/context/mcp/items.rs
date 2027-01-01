@@ -72,7 +72,7 @@ pub(super) fn capture(view: &Explorer, uri: &str) -> Option<Page> {
         } else {
             let Some(total) = list
                 .search()?
-                .total
+                .total()
                 .filter(|_| list.displayed.sequence() == generation)
             else {
                 return Some(page);

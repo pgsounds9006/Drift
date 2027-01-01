@@ -14,14 +14,12 @@ impl Source for DetailRows {
         let Some(search) = list.search() else {
             return true;
         };
-        search.hit(item.row.ordinal as usize).is_some_and(|hit| {
-            hit.item.path == item.path && hit.item.directory == item.row.directory
-        })
+        search.displays(&item.row)
     }
 
     fn prepare(v: &mut Explorer, range: std::ops::Range<usize>, cx: &mut Context<Explorer>) {
         if v.active().search().is_some() {
-            v.fetch_pages(range, cx);
+            v.fetch_pages(crate::search::PageDemand::Viewport(range), cx);
         }
     }
 
@@ -85,11 +83,7 @@ impl Source for DetailRows {
 
     fn sort(v: &mut Explorer, field: Field, cx: &mut Context<Explorer>) {
         match &v.active().source {
-            ListingSource::Search(_) => v.start_search_in(
-                v.tabs.active_id(),
-                crate::search::SearchStart::Sort(field.search_order()),
-                cx,
-            ),
+            ListingSource::Search(_) => v.sort_search(field.search_order(), cx),
             ListingSource::Collection { .. } | ListingSource::History | ListingSource::Trash(_) => {
                 let id = v.tabs.active_id();
                 let list = v.tabs.active_mut();
@@ -188,7 +182,7 @@ impl Explorer {
             .min_w_0()
             .overflow_hidden();
         if let Some(search) = list.search()
-            && search.total.unwrap_or(0) == 0
+            && search.total().unwrap_or(0) == 0
         {
             return self.results(search, p, cx);
         }

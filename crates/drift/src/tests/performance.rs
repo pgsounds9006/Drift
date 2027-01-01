@@ -1,7 +1,218 @@
 //! Opt-in measurements. Real local files and Shell queries, test
 //! window, isolated preview cache, no system clipboard or external launches.
+mod idle;
+
 use super::*;
 use std::time::{Duration, Instant};
+
+pub(crate) fn memory_mib() -> (f64, f64, f64) {
+    use windows::Win32::System::{
+        ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX},
+        Threading::GetCurrentProcess,
+    };
+    let mut counters = PROCESS_MEMORY_COUNTERS_EX::default();
+    let len = size_of_val(&counters) as u32;
+    // SAFETY: the process pseudo-handle stays valid and the extended
+    // counters struct is writable through the full requested length.
+    unsafe {
+        GetProcessMemoryInfo(GetCurrentProcess(), (&raw mut counters).cast(), len).unwrap();
+    }
+    let mib = |bytes: usize| bytes as f64 / (1024.0 * 1024.0);
+    (
+        mib(counters.PrivateUsage),
+        mib(counters.WorkingSetSize),
+        mib(counters.PeakWorkingSetSize),
+    )
+}
+
+fn process_cpu() -> Duration {
+    use windows::Win32::{
+        Foundation::FILETIME,
+        System::Threading::{GetCurrentProcess, GetProcessTimes},
+    };
+    let [mut start, mut end, mut kernel, mut user] = [FILETIME::default(); 4];
+    // SAFETY: the current-process pseudo-handle stays valid and each output
+    // points to a separate, writable FILETIME for the duration of this call.
+    unsafe {
+        GetProcessTimes(
+            GetCurrentProcess(),
+            &mut start,
+            &mut end,
+            &mut kernel,
+            &mut user,
+        )
+        .unwrap();
+    }
+    let ticks = |t: FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
+    Duration::from_nanos((ticks(kernel) + ticks(user)) * 100)
+}
+
+fn measure_sort(cumulative: bool) {
+    use crate::listing::{Rows, append_sorted};
+    const COUNT: usize = 100_000;
+    let before = memory_mib();
+    // A fixed permutation so that every batch interleaves with previous rows.
+    // Exclude input generation and the filesystem from the timed interval.
+    let mut source = (0..COUNT).map(|i| entry(i as u64, &format!("file-{}.txt", i * 7919 % COUNT)));
+    let mut batches = Vec::new();
+    let mut limit = if cumulative { 64 } else { COUNT };
+    while source.len() != 0 {
+        batches.push(source.by_ref().take(limit).collect::<Vec<_>>());
+        limit = (limit * 2).min(16384);
+    }
+    let mut rows = Rows::default();
+    let mut processed = 0;
+    let n = batches.len();
+    let cpu = process_cpu();
+    let start = Instant::now();
+    for entries in batches {
+        // The foreground retains the last published snapshot during the sort.
+        let published = rows.clone();
+        rows = append_sorted(rows, entries, Default::default()).unwrap();
+        processed += rows.len();
+        drop(published);
+    }
+    let wall = start.elapsed();
+    let cpu = process_cpu() - cpu;
+    let loaded = memory_mib();
+    assert_eq!(rows.len(), COUNT);
+    for (i, row) in rows.iter().enumerate() {
+        assert_eq!(row.label.as_ref(), format!("file-{i}.txt"));
+    }
+    println!(
+        "sort batches={n} processed={processed} wall_ms={:.3} cpu_ms={:.3} private_delta_mib={:.2} peak_ws_delta_mib={:.2}",
+        wall.as_secs_f64() * 1e3,
+        cpu.as_secs_f64() * 1e3,
+        loaded.0 - before.0,
+        loaded.2 - before.2
+    );
+}
+
+#[test]
+#[ignore = "release baseline with 100,000 synthetic directory entries"]
+fn single_batch_sort() {
+    measure_sort(false);
+}
+
+#[test]
+#[ignore = "release baseline retaining each previous snapshot while the next is sorted"]
+fn cumulative_batch_sort() {
+    measure_sort(true);
+}
+
+#[gpui_kit::test]
+#[ignore = "measure private bytes and row lifetime while replacing a large listing"]
+fn navigation_reclamation(cx: &mut TestAppContext) {
+    use std::sync::Arc;
+    let app = open(cx, &[LOCAL]);
+    scan(&app, vec![entry(0, "small")]);
+    frame(&app, cx);
+    let navigate = |cx: &mut TestAppContext, path: &str, entries| {
+        cx.update_window(app.window.into(), |_, w, cx| {
+            app.view.update(cx, |v, cx| v.submit_address(path, w, cx));
+        })
+        .unwrap();
+        cx.run_until_parked();
+        scan(&app, entries);
+        frame(&app, cx);
+    };
+    let before = memory_mib().0;
+    for pass in 1..=50 {
+        navigate(
+            cx,
+            r"C:\work\large",
+            (0..10_000)
+                .map(|i| entry(i, &format!("item-{i}.txt")))
+                .collect(),
+        );
+        let samples = cx.update(|cx| {
+            let rows = &app.view.read(cx).active().rows;
+            assert_eq!(rows.len(), 10_000);
+            [0, 5000, 9999].map(|i| Arc::downgrade(&rows[i]))
+        });
+        let large = memory_mib().0;
+        navigate(cx, LOCAL, vec![entry(0, "small")]);
+        assert!(samples.iter().all(|weak| weak.upgrade().is_none()));
+        if matches!(pass, 1 | 5 | 10 | 25 | 50) {
+            println!(
+                "navigation pass={pass} before={before:.2} large={large:.2} returned={:.2}",
+                memory_mib().0
+            );
+        }
+    }
+}
+
+#[gpui_kit::test]
+#[ignore = "measure the Windows Shell worker and its LRU with 640 temporary text files"]
+fn shell_icon_latency(cx: &mut TestAppContext) {
+    use crate::icons::{Scan, SystemIcons};
+    // The real Shell worker wakes the test executor from a native thread.
+    cx.executor().allow_parking();
+    let dir = tempfile::tempdir().unwrap();
+    let paths: Vec<_> = (0..640)
+        .map(|i| {
+            let path = dir.path().join(format!("item-{i}.txt"));
+            std::fs::File::create_new(&path).unwrap();
+            path
+        })
+        .collect();
+    let app = open(cx, &[dir.path()]);
+    let icons = cx.update(|cx| {
+        app.view.update(cx, |view, cx| {
+            let icons = Rc::new(SystemIcons::start(cx).unwrap());
+            view.host.icons = Some(icons.clone());
+            icons
+        })
+    });
+    let get = |path: &PathBuf| {
+        icons
+            .get(path, 1., Scan::Directory(1).probe(false, false))
+            .image
+    };
+    let mut waits = Vec::new();
+    let mut hits = Duration::ZERO;
+    for page in paths.chunks(40) {
+        let mut pending: Vec<_> = page.iter().collect();
+        let start = Instant::now();
+        for path in page {
+            assert!(get(path).is_none());
+        }
+        while !pending.is_empty() {
+            cx.run_until_parked();
+            pending.retain(|path| {
+                if get(path).is_some() {
+                    waits.push(start.elapsed());
+                    false
+                } else {
+                    true
+                }
+            });
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "missing Shell image"
+            );
+            std::thread::yield_now();
+        }
+        let start = Instant::now();
+        for path in page {
+            assert!(get(path).is_some());
+        }
+        hits += start.elapsed();
+    }
+    waits.sort_unstable();
+    let (entries, bytes) = icons.cache_usage();
+    assert_eq!(waits.len(), paths.len());
+    assert_eq!(entries, 512);
+    assert!(bytes > 0);
+    println!(
+        "icons n={} median_us={} p95_us={} max_us={} hit_ns={} cached={entries} pixels_bytes={bytes}",
+        waits.len(),
+        waits[(waits.len() - 1) / 2].as_micros(),
+        waits[waits.len() * 95 / 100 - 1].as_micros(),
+        waits.last().unwrap().as_micros(),
+        hits.as_nanos() / paths.len() as u128
+    );
+}
 
 fn frame(app: &Fixture, cx: &mut TestAppContext) {
     cx.run_until_parked();
@@ -253,14 +464,8 @@ fn measure_menu(app: &Fixture, cx: &mut TestAppContext) {
         .unwrap();
         let basic = start.elapsed();
 
-        let (preview, _, _) = cx.update(|cx| {
-            app.view
-                .read(cx)
-                .menu_session
-                .as_ref()
-                .unwrap()
-                .measurement()
-        });
+        let (preview, _, _) =
+            cx.update(|cx| app.view.read(cx).menu.active().unwrap().measurement());
         if pass == "stalled" {
             app.busy_after_ms(cx, 3100);
         }
@@ -277,14 +482,8 @@ fn measure_menu(app: &Fixture, cx: &mut TestAppContext) {
                 !rx.is_closed()
             });
             frame(app, cx);
-            let (rows, pending, failed) = cx.update(|cx| {
-                app.view
-                    .read(cx)
-                    .menu_session
-                    .as_ref()
-                    .unwrap()
-                    .measurement()
-            });
+            let (rows, pending, failed) =
+                cx.update(|cx| app.view.read(cx).menu.active().unwrap().measurement());
             if rows > 0 {
                 visible.get_or_insert(start.elapsed());
             }

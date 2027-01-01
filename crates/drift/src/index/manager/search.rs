@@ -1,6 +1,6 @@
 //! A search borrows published scopes for one page. Revoking a registration
 //! releases the queue and cancels obsolete reads without stopping collection.
-use super::{Availability, Command, LocalIndex, Problem, State};
+use super::{Availability, LocalIndex, Problem, Publication, Request};
 use crate::{platform, search::Job};
 use drift_core::v1::{
     DirectoryError, IndexNameRules, IndexRevision, IndexSearchRequest, IndexSearchResult,
@@ -33,7 +33,7 @@ pub(super) struct Catalog {
     common: Option<IndexNameRules>,
 }
 
-impl State {
+impl Publication {
     pub(super) fn published(&self) -> Catalog {
         let common = self
             .configuration
@@ -41,32 +41,26 @@ impl State {
             .as_ref()
             .and_then(|r| r.search.clone());
         let scopes = self
-            .locations
-            .iter()
+            .locations()
             .filter_map(|loc| {
-                let status = self
-                    .status
-                    .locations
-                    .iter()
-                    .find(|item| item.registration_id == loc.id.as_bytes())?;
-                let Availability::Readable(snapshot) = status.availability.as_ref()? else {
+                let Availability::Readable(snapshot) = loc.report.availability.as_ref()? else {
                     return None;
                 };
-                let config = self
-                    .configuration
-                    .registrations
-                    .iter()
-                    .find(|item| item.id == loc.id.as_bytes())?;
                 Some(Published {
-                    access: (!loc.watching || loc.observation.detachable).then(|| Access {
+                    access: (!loc.report.watching || loc.report.detachable).then(|| Access {
                         key: loc.id,
-                        path: loc.root.clone(),
-                        identity: config.root_identity.clone(),
+                        path: loc.root.to_owned(),
+                        identity: loc.config.root_identity.clone(),
                     }),
-                    index: loc.observation.index.clone(),
+                    index: self.indexes.get(&loc.id)?.clone(),
                     revision: snapshot.revision.clone()?,
-                    rules: config.rules.as_ref().and_then(|r| r.search.clone()),
-                    hidden: loc.hidden.clone(),
+                    rules: loc.config.rules.as_ref().and_then(|r| r.search.clone()),
+                    hidden: loc
+                        .config
+                        .hidden
+                        .iter()
+                        .filter_map(|p| super::path(p).ok())
+                        .collect(),
                 })
             })
             .collect();
@@ -105,7 +99,8 @@ impl State {
                 })
     }
 
-    pub(super) fn same_search(&self, other: &State) -> bool {
+    pub(super) fn same_search(&self, other: &Self) -> bool {
+        let mut rows = other.locations();
         self.loaded == other.loaded
             && self.unavailable == other.unavailable
             && self
@@ -118,37 +113,28 @@ impl State {
                     .common
                     .as_ref()
                     .and_then(|r| r.search.as_ref())
-            && self.status.locations.len() == other.status.locations.len()
-            && self
-                .status
-                .locations
-                .iter()
-                .zip(&other.status.locations)
-                .all(|(a, b)| {
-                    // A coverage report or a new observation time alone cannot
-                    // change the rows of an already published generation.
-                    a.registration_id == b.registration_id
-                        && match (&a.availability, &b.availability) {
-                            (
-                                Some(Availability::Readable(old)),
-                                Some(Availability::Readable(new)),
-                            ) => old.revision == new.revision,
-                            _ => a.availability == b.availability,
-                        }
-                })
-            && self
-                .configuration
-                .registrations
-                .iter()
-                .zip(&other.configuration.registrations)
-                .all(|(a, b)| {
-                    a.hidden == b.hidden
-                        && a.rules.as_ref().and_then(|r| r.search.as_ref())
-                            == b.rules.as_ref().and_then(|r| r.search.as_ref())
-                })
-            && self.locations.iter().zip(&other.locations).all(|(a, b)| {
-                a.watching == b.watching && a.observation.index.ptr_eq(&b.observation.index)
+            && self.locations().all(|a| {
+                let Some(b) = rows.next() else { return false };
+                // Time and coverage alone don't change an existing generation's rows.
+                let same_generation = match (&a.report.availability, &b.report.availability) {
+                    (Some(Availability::Readable(old)), Some(Availability::Readable(new))) => {
+                        old.revision == new.revision
+                    }
+                    (old, new) => old == new,
+                };
+                a.id == b.id
+                    && same_generation
+                    && a.report.watching == b.report.watching
+                    && a.config.hidden == b.config.hidden
+                    && a.config.rules.as_ref().and_then(|r| r.search.as_ref())
+                        == b.config.rules.as_ref().and_then(|r| r.search.as_ref())
+                    && match (self.indexes.get(&a.id), other.indexes.get(&b.id)) {
+                        (Some(x), Some(y)) => x.ptr_eq(y),
+                        (None, None) => true,
+                        _ => false,
+                    }
             })
+            && rows.next().is_none()
     }
 }
 
@@ -183,7 +169,7 @@ impl Catalog {
     // share is responding, and a cancelled page releases queued probes.
     fn check_access(
         &self,
-        commands: &async_channel::Sender<Command>,
+        commands: &async_channel::Sender<Request>,
         reply: &async_channel::Sender<SearchResult>,
     ) -> Result<(), SearchError> {
         let mut checks = Vec::new();
@@ -231,7 +217,7 @@ impl Catalog {
             ))?;
             if let Err(reason) = result {
                 lost = true;
-                let _ = commands.try_send(Command::Revoke(
+                let _ = commands.try_send(Request::Revoke(
                     key,
                     scope.index.clone(),
                     scope.revision.clone(),
@@ -248,7 +234,7 @@ impl Catalog {
 
     pub(super) fn worker(
         self,
-        commands: async_channel::Sender<Command>,
+        commands: async_channel::Sender<Request>,
     ) -> Option<async_channel::Sender<Job>> {
         let (tx, rx) = async_channel::bounded::<Job>(8);
         thread::Builder::new()

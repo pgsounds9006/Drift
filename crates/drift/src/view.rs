@@ -481,7 +481,7 @@ impl Explorer {
         let mut status = if view.is_history() {
             text::history_count(self.locale, view.rows.len())
         } else if let Some(search) = view.search() {
-            search.total.map_or_else(
+            search.total().map_or_else(
                 || self.locale.text(text::SEARCH_GLOBAL).into(),
                 |total| text::search_result_count(self.locale, total),
             )
@@ -554,7 +554,7 @@ impl Explorer {
             return;
         }
         if self.active().analysis().is_some() && direction == NavigationDirection::Back {
-            self.analysis_up(cx);
+            self.analysis_up(window, cx);
             cx.stop_propagation();
             return;
         }
@@ -705,21 +705,14 @@ impl Explorer {
 
 impl Render for Explorer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.sync_location_focus(window, cx);
-        self.sync_analysis_address(window, cx);
-        self.edit_created(window, cx);
-        self.sync_area_scroll();
         let p = Palette::new(window.scale_factor(), &self.settings, cx);
         window.set_rem_size(px(16.) * p.zoom);
         self.tree
             .set_metrics(p.zoom, self.settings.values.hide_tree_paths);
         let show_tree = self.tab_has_tree();
         if self.page.is_none() && show_tree {
-            self.tree.request_hints(&self.host, cx);
             self.tree.measure(window);
         }
-        let pending = self.pending();
-        self.feedback.update(pending, window, cx);
         let status_height = px(31.) * p.zoom;
 
         let viewport = window.viewport_size();
@@ -871,14 +864,7 @@ impl Render for Explorer {
                                 .icon(IconName::RefreshCw)
                                 .label(self.locale.text(text::RETRY_SEARCH_PAGES))
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    if let Some(search) = this
-                                        .tabs
-                                        .listing_mut(this.tabs.active_id())
-                                        .and_then(|listing| listing.source.search_mut())
-                                    {
-                                        search.retry_pages();
-                                        cx.notify();
-                                    }
+                                    this.retry_search_pages(cx);
                                 })),
                         )
                     })
@@ -913,13 +899,13 @@ impl Render for Explorer {
             // Let the resize handle take precedence over title-bar dragging and the status bar.
             .child(self.divider(Divider::Tabs, tab_edge, p.design, cx))
             .when(
-                self.add_menu.visible() && self.page.is_none() && self.menu_session.is_none(),
+                self.add_menu.visible() && self.page.is_none() && !self.menu.is_open(),
                 |root| root.child(self.add_popup(p, cx)),
             )
             .when(self.address.completion().is_some(), |root| {
                 root.child(self.completion_popup(p, cx))
             })
-            .when_some(self.menu_session.as_ref(), |root, session| {
+            .when_some(self.menu.active(), |root, session| {
                 root.child(
                     deferred(
                         anchored()

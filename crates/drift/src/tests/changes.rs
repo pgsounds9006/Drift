@@ -127,6 +127,7 @@ fn created_folder_stays_editable_when_its_watch_event_arrives_late(cx: &mut Test
         cx.run_until_parked();
         assert!(app.requests.is_empty(), "no enumeration before editing");
         cx.update_window(app.window.into(), |_, w, cx| {
+            assert!(app.view.read(cx).rename.edit().is_some());
             w.render_frame(cx);
             let edit = app.view.read(cx).rename.edit().unwrap();
             assert_eq!(edit.input.read(cx).selected_range(), 0..name.len());

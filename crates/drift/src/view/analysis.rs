@@ -3,7 +3,7 @@
 mod table;
 use super::*;
 use crate::{
-    index::analysis::files::Failure,
+    index::analysis::files::{self, Failure},
     listing::{
         SizeStatus,
         analysis::{Analysis, Breakdown, Entry, Metric, Report},
@@ -104,10 +104,7 @@ impl Analysis {
 
 impl Explorer {
     pub(super) fn analysis_target(&self, session: &AnalysisSession) -> (String, Option<PathBuf>) {
-        if let [folder] = session.folders.as_slice()
-            && let Some(path) = folder.path.as_ref().and_then(platform::decode)
-        {
-            let path = PathBuf::from(path);
+        if let Some(path) = Analysis::single_target(&session.folders) {
             return (label(&path), Some(path));
         }
         (
@@ -279,10 +276,16 @@ impl Explorer {
         if let Some(t) = tree {
             if let Some(error) = t.failure {
                 let message = match error {
-                    Failure::Changed => locale.text(text::ANALYSIS_DETAIL_CHANGED).to_owned(),
+                    Failure::Changed(_) => locale.text(text::ANALYSIS_DETAIL_CHANGED).to_owned(),
+                    Failure::InvalidRequest(_) => {
+                        locale.text(text::ANALYSIS_DETAIL_ERROR).to_owned()
+                    }
                     Failure::Read(reason) => format!(
                         "{} {}",
-                        locale.text(folder_error(reason)),
+                        locale.text(folder_error(
+                            drift_core::v1::DirectoryError::try_from(reason)
+                                .unwrap_or(drift_core::v1::DirectoryError::Io)
+                        )),
                         locale.text(text::ANALYSIS_DETAIL_ERROR)
                     ),
                 };
@@ -463,7 +466,7 @@ impl Explorer {
                                 .tooltip(move |w, cx| path_tooltip(full.clone(), w, cx))
                                 .on_click(cx.listener(move |this, _, w, cx| {
                                     this.focus.focus(w, cx);
-                                    this.analysis_scope(Some(node), true, cx);
+                                    this.analysis_scope(Some(node), true, w, cx);
                                 }))
                                 .test_support(),
                         )

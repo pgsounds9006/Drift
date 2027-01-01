@@ -19,7 +19,7 @@ impl FolderTree {
     }
 
     pub(crate) fn request_hints(&mut self, host: &Host, cx: &mut Context<Explorer>) {
-        if self.hide_paths || !self.hints.dirty || self.hints.worker.is_some() {
+        if !self.hints.dirty || self.hints.worker.is_some() {
             return;
         }
         self.hints.dirty = false;

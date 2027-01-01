@@ -1,6 +1,7 @@
 //! A history visit and a recycled item have a location, not a common parent.
 //! Only the presentation order changes. Ordinals still address the input snapshot.
 use super::*;
+use drift_core::v1::{Collection, ItemKind, TabRun, set_tab};
 use std::{collections::HashSet, path::PathBuf};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -74,6 +75,44 @@ impl Details {
             };
             order.then_with(|| a.ordinal.cmp(&b.ordinal))
         });
+    }
+}
+
+// Bind each record to its native target before changing the session. The
+// row order, filtering and scroll position belong to the destination list.
+pub(crate) struct CollectionRows(Vec<(PathBuf, DirectoryEntry)>);
+
+impl CollectionRows {
+    pub(crate) fn prepare(input: set_tab::Listing) -> Option<(Collection, Self)> {
+        let collection = input.collection?;
+        if input.entries.len() != collection.items.len() {
+            return None;
+        }
+        let rows = collection
+            .items
+            .iter()
+            .zip(input.entries)
+            .map(|(item, entry)| {
+                if entry.directory != (item.kind() == ItemKind::Folder) {
+                    return None;
+                }
+                let path = PathBuf::from(platform::decode(item.path.as_ref()?)?);
+                Some((path, entry))
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some((collection, Self(rows)))
+    }
+
+    pub(crate) fn apply(self, listing: &mut Listing, run: TabRun, cx: &mut Context<Explorer>) {
+        listing.scroll = Default::default();
+        listing.set_details(
+            SnapshotId::Query(run.generation),
+            self.0.into_iter().map(|(path, row)| (path, None, row)),
+        );
+        if listing.filter().is_some() {
+            let rows = std::mem::take(&mut listing.rows);
+            listing.set_rows(rows, run.tab_id, cx);
+        }
     }
 }
 

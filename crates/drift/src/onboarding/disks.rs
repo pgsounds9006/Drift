@@ -3,7 +3,7 @@
 use super::{Workspace, picker};
 use crate::{
     explorer::Explorer,
-    index::manager::{Command, Service},
+    index::manager::{Service, command},
     localization::text,
     platform,
     theme::tokens::*,
@@ -48,27 +48,7 @@ impl Workspace {
             return;
         };
         let state = service.state();
-        let failure = state.problem.is_some() || state.unavailable.is_some();
-        if state.configuration.introduction_seen
-            || (failure
-                && self
-                    .disks
-                    .as_ref()
-                    .is_some_and(|d| d.step == Step::Deferring))
-        {
-            drop(state);
-            if self.disks.take().is_some() {
-                self.live.read(cx).focus.clone().focus(window, cx);
-                cx.notify();
-            }
-            return;
-        }
-        if let Some(dialog) = &mut self.disks {
-            if dialog.step == Step::Registering && failure {
-                drop(state);
-                dialog.step = Step::Failed;
-                cx.notify();
-            }
+        if self.disks.is_some() || state.configuration.introduction_seen {
             return;
         }
         if !state.loaded
@@ -84,9 +64,9 @@ impl Workspace {
             .map(|path| Disk {
                 path: path.clone(),
                 selected: false,
-                covered: state.locations.iter().any(|loc| {
-                    platform::path_key(&loc.root).starts_with(&platform::path_key(path))
-                }),
+                covered: state
+                    .locations()
+                    .any(|loc| platform::path_key(loc.root).starts_with(&platform::path_key(path))),
             })
             .collect();
         drop(state);
@@ -129,7 +109,20 @@ impl Workspace {
         } else {
             Step::Deferring
         };
-        Service::send(cx, Command::Introduce(selected));
+        let result = Service::submit(cx, command::introduce(selected));
+        cx.spawn_in(window, async move |shell, cx| {
+            let saved = result.await.is_ok();
+            let _ = shell.update_in(cx, |shell, window, cx| {
+                if saved || !accept {
+                    shell.disks = None;
+                    shell.live.read(cx).focus.clone().focus(window, cx);
+                } else if let Some(choice) = &mut shell.disks {
+                    choice.step = Step::Failed;
+                }
+                cx.notify();
+            });
+        })
+        .detach();
         cx.notify();
     }
 }

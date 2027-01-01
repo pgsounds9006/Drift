@@ -167,7 +167,7 @@ impl Explorer {
     }
 
     fn find_name(&mut self, text: &str, composing: bool, window: &Window, cx: &mut Context<Self>) {
-        if self.menu_session.is_some()
+        if self.menu.is_open()
             || self.gesture.selecting()
             || self.pointer.is_some()
             || self.gesture.pressed()

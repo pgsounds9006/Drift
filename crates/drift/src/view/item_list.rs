@@ -527,7 +527,7 @@ impl<S: Source> ItemList<S> {
         let file_target = match source {
             ListingSource::Directory { .. } => Some(Target::Entry(item.row.clone())),
             ListingSource::Collection { .. } | ListingSource::Search(_) => {
-                Some(Target::Result(ordinal as usize))
+                Some(Target::Result(item.row.clone()))
             }
             ListingSource::History | ListingSource::Trash(_) | ListingSource::Analysis(_) => None,
         };
@@ -581,6 +581,7 @@ impl<S: Source> ItemList<S> {
                     && listing.selection.single() == Some(ordinal)
                     && click.click_count() == 2;
                 listing.select(ordinal, mods.shift, mods.control);
+                this.request_selected_page(cx);
                 if open {
                     this.invoke_selection(ListInput::Activate, w, cx);
                 }

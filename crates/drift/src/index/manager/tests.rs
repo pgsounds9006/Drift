@@ -8,7 +8,7 @@ impl Manager {
         key: Uuid,
         work: Work,
         progress: Arc<Progress>,
-        publish: &dyn Fn(State) -> bool,
+        publish: &dyn Fn(Publication) -> bool,
     ) {
         let loc = self
             .catalog
@@ -59,12 +59,9 @@ fn mapped_and_unc_registrations_share_one_identity() {
     for (first, second) in [(&mapped, &unc), (&unc, &mapped)] {
         let tmp = tempfile::tempdir().unwrap();
         let mut manager = Manager::open(tmp.path().join("cache")).unwrap();
-        manager.apply(Command::Add(first.clone())).unwrap();
-        assert_eq!(
-            manager.apply(Command::Add(second.clone())),
-            Err(Problem::Overlap)
-        );
-        assert_eq!(manager.state().locations.len(), 1);
+        manager.apply(command::add(first)).unwrap();
+        assert_eq!(manager.apply(command::add(second)), Err(Problem::Overlap));
+        assert_eq!(manager.state().configuration.registrations.len(), 1);
     }
 }
 
@@ -86,9 +83,14 @@ fn passive_usage_requires_one_readable_generation_and_complete_subtrees() {
     fs::write(folder.join("nested/note"), b"one").unwrap();
     fs::write(folder.join("direct"), b"12").unwrap();
     let mut manager = Manager::open(base.clone()).unwrap();
-    manager.apply(Command::Add(root.clone())).unwrap();
+    manager.apply(command::add(&root)).unwrap();
     let key = id(&manager.catalog.profile.registrations[0]);
-    manager.apply(Command::Exclude(key, excluded)).unwrap();
+    manager
+        .apply(command::location(
+            key,
+            Edit::Exclude(platform::encode(excluded.as_os_str())),
+        ))
+        .unwrap();
     finish(&mut manager);
     let previous = manager.state().usage_source(&root).unwrap();
     drop(manager);
@@ -101,7 +103,8 @@ fn passive_usage_requires_one_readable_generation_and_complete_subtrees() {
     let source = manager.state().usage_source(&root).unwrap();
     let read_count = || manager.live[&key].lock().unwrap().reader.reads;
     let before = read_count();
-    let sizes = Sizes::indexed(source.clone().totals(root.clone()).recv_blocking().unwrap());
+    let sizes = Sizes::default()
+        .updated_index(source.clone().totals(root.clone()).recv_blocking().unwrap());
     let mut seen = 0;
     for entry in platform::entries(&root, || false)
         .unwrap()
@@ -119,12 +122,21 @@ fn passive_usage_requires_one_readable_generation_and_complete_subtrees() {
         seen += 1;
     }
     assert_eq!(seen, 3);
+    let missing = source
+        .clone()
+        .totals(root.join("missing"))
+        .recv_blocking()
+        .unwrap();
+    assert!(sizes.updated_index(missing).is_empty());
     let folder_target = item_target(&folder, true);
     let restore = |targets| source.clone().restore(42, targets).unwrap().recv_blocking();
     let tree = restore(vec![folder_target.clone()]).unwrap();
     assert!(tree.result.valid());
     assert_eq!(tree.result.roots[0].nodes.len(), 2);
-    assert_eq!(tree.files[0].name, "direct");
+    assert_eq!(
+        &*crate::index::analysis::files::name(&tree.files[0]),
+        "direct"
+    );
     let compared = restore(vec![item_target(&other, true), folder_target.clone()]).unwrap();
     assert!(compared.result.valid());
     assert!(compared.files.is_empty());
@@ -156,25 +168,45 @@ fn passive_usage_requires_one_readable_generation_and_complete_subtrees() {
         assert!(Instant::now() < deadline);
         std::thread::sleep(Duration::from_millis(10));
     }
+    let pending = manager.state();
+    assert!(matches!(
+        pending.usage(&root, Some(&source)),
+        Some(Usage::Refreshing)
+    ));
+    assert!(pending.usage_source(&root).is_none());
+    // Another burst can arrive just before the worker publishes its result.
+    let mut again = pending;
+    let report = &mut again.status.locations[0];
+    report.queued = false;
+    report.refreshing = false;
+    let Some(Availability::Readable(snapshot)) = &mut report.availability else {
+        panic!()
+    };
+    snapshot.coverage.as_mut().unwrap().freshness = Freshness::Pending.into();
+    assert!(matches!(
+        again.usage(&root, Some(&source)),
+        Some(Usage::Refreshing)
+    ));
     finish(&mut manager);
     assert!(source.totals(root.clone()).recv_blocking().is_err());
     let old = manager.state().usage_source(&root).unwrap();
     let updated = old.clone().totals(root.clone()).recv_blocking().unwrap();
     assert!(updated.entries.iter().any(|(_, bytes)| *bytes == 14));
-    manager.apply(Command::Rebuild(key)).unwrap();
-    assert!(manager.state().usage_source(&root).is_none());
+    manager
+        .apply(command::location(key, Edit::Rebuild(Default::default())))
+        .unwrap();
+    assert!(manager.state().usage(&root, Some(&old)).is_none());
     finish(&mut manager);
     assert!(old.totals(root.clone()).recv_blocking().is_err());
     let source = manager.state().usage_source(&root).unwrap();
-    manager
-        .apply(Command::Revoke(
-            key,
-            source.index.clone(),
-            source.revision.clone(),
-            Problem::Folder(DirectoryError::AccessDenied),
-        ))
-        .unwrap();
-    assert!(manager.state().usage_source(&root).is_none());
+    assert!(again.usage(&root, Some(&source)).is_none());
+    manager.revoke(
+        key,
+        &source.index,
+        &source.revision,
+        Problem::Folder(DirectoryError::AccessDenied),
+    );
+    assert!(manager.state().usage(&root, Some(&source)).is_none());
     assert!(source.totals(root).recv_blocking().is_err());
 }
 
@@ -186,7 +218,7 @@ fn restart_reuses_verified_ids_but_observes_offline_moves_and_lost_access() {
     fs::create_dir_all(folder.join("a/sub")).unwrap();
     fs::write(folder.join("a/sub/file"), b"one").unwrap();
     let mut m = Manager::open(base.clone()).unwrap();
-    m.apply(Command::Add(folder.clone())).unwrap();
+    m.apply(command::add(&folder)).unwrap();
     finish(&mut m);
     let key = id(&m.catalog.profile.registrations[0]);
     let db = m.catalog.file(key);
@@ -197,15 +229,16 @@ fn restart_reuses_verified_ids_but_observes_offline_moves_and_lost_access() {
             idx.engine.revision().generation,
         )
     };
-    assert_eq!(m.state().locations[0].count(), 3);
-    assert!(m.state().disk_bytes > 0);
+    let state = m.state();
+    assert_eq!(state.status.locations[0].verified_count, Some(3));
+    assert!(state.disk_bytes > 0);
     assert!(matches!(Manager::open(base.clone()), Err(Problem::Busy)));
     drop(m);
     fs::rename(folder.join("a/sub"), folder.join("a/moved")).unwrap();
     fs::write(folder.join("a/moved/file"), b"1234567").unwrap();
     fs::write(folder.join("new"), b"12").unwrap();
     let mut m = Manager::open(base.clone()).unwrap();
-    assert_eq!(m.state().locations[0].count(), 0);
+    assert_eq!(m.state().status.locations[0].verified_count, None);
     finish(&mut m);
     {
         let idx = m.live[&key].lock().unwrap();
@@ -217,7 +250,7 @@ fn restart_reuses_verified_ids_but_observes_offline_moves_and_lost_access() {
             9
         );
     }
-    assert_eq!(m.state().locations[0].count(), 4);
+    assert_eq!(m.state().status.locations[0].verified_count, Some(4));
     let old = m.live[&key]
         .lock()
         .unwrap()
@@ -235,14 +268,16 @@ fn restart_reuses_verified_ids_but_observes_offline_moves_and_lost_access() {
 
     finish(&mut m);
     assert_ne!(old, m.live[&key].lock().unwrap().engine.revision().scope_id);
-    assert_eq!(m.state().locations[0].count(), 4);
+    assert_eq!(m.state().status.locations[0].verified_count, Some(4));
     drop(m);
     fs::rename(&folder, tmp.path().join("old")).unwrap();
     fs::create_dir(&folder).unwrap();
     let mut m = Manager::open(base).unwrap();
     m.process(key, Work::Verify, Arc::default(), &|_| true);
-    assert_eq!(m.state().locations[0].problem(), Some(Problem::Changed));
-    assert_eq!(m.state().locations[0].count(), 0);
+    let state = m.state();
+    let location = state.locations().next().unwrap();
+    assert_eq!(location.problem, Some(Problem::Changed));
+    assert_eq!(location.report.verified_count, None);
     assert!(!db.exists());
 }
 
@@ -258,75 +293,93 @@ fn pause_exclude_move_and_clear_keep_registrations_separate_from_index_data() {
     fs::write(skip.join("note"), b"one").unwrap();
     fs::write(folder.join("public"), b"two").unwrap();
     let mut m = Manager::open(base.clone()).unwrap();
-    m.apply(Command::Add(folder.clone())).unwrap();
-    m.apply(Command::Add(other.clone())).unwrap();
-    assert_eq!(m.apply(Command::Add(skip.clone())), Err(Problem::Overlap));
+    m.apply(command::add(&folder)).unwrap();
+    m.apply(command::add(&other)).unwrap();
+    assert_eq!(m.apply(command::add(&skip)), Err(Problem::Overlap));
     finish(&mut m);
     let key = id(&m.catalog.profile.registrations[0]);
     let second = id(&m.catalog.profile.registrations[1]);
-    m.apply(Command::Enable(second, false)).unwrap();
+    m.apply(command::location(second, Edit::Enable(false)))
+        .unwrap();
     let previous = m.observations[&second].success.unwrap();
-    m.apply(Command::Pause(true)).unwrap();
+    m.apply(command::global(Edit::Pause(true))).unwrap();
     let old = m.catalog.file(key);
     assert!(old.is_file());
-    m.apply(Command::Exclude(key, skip.clone())).unwrap();
+    m.apply(command::location(
+        key,
+        Edit::Exclude(platform::encode(skip.as_os_str())),
+    ))
+    .unwrap();
     assert!(!old.exists());
     drop(m);
     let mut m = Manager::open(base.clone()).unwrap();
     assert!(m.queue.is_empty());
-    assert!(m.state().paused);
-    assert_eq!(m.state().locations[1].success(), Some(previous));
-    assert!(!m.state().locations[1].verified());
-    m.apply(Command::Pause(false)).unwrap();
+    let paused = m.state();
+    assert!(paused.configuration.paused);
+    let report = &paused.status.locations[1];
+    assert_eq!(report.last_success_unix_ms, Some(previous));
+    assert!(report.verified_count.is_none());
+    m.apply(command::global(Edit::Pause(false))).unwrap();
     finish(&mut m);
-    assert_eq!(m.state().locations[0].count(), 1);
-    assert_eq!(
-        m.state().locations[0].omissions(),
-        &[IndexOmission::Excluded]
-    );
+    let state = m.state();
+    assert_eq!(state.status.locations[0].verified_count, Some(1));
+    assert_eq!(state.omissions(0), [IndexOmission::Excluded]);
     assert!(!m.live.contains_key(&second));
     let target = tmp.path().join("storage");
     fs::create_dir(&target).unwrap();
-    m.apply(Command::Move(Some(target))).unwrap();
+    m.apply(command::storage(Some(&target))).unwrap();
     assert!(!old.exists());
     let moved = m.catalog.file(key);
     assert!(moved.is_file());
     finish(&mut m);
     drop(m);
     let mut m = Manager::open(base.clone()).unwrap();
-    assert!(m.state().custom_storage);
+    assert!(m.state().configuration.storage.is_some());
     assert_eq!(m.catalog.file(key), moved);
-    m.apply(Command::Move(None)).unwrap();
+    m.apply(command::storage(None)).unwrap();
     assert!(old.is_file() && !moved.exists());
-    assert!(!m.state().custom_storage);
+    assert!(m.state().configuration.storage.is_none());
     finish(&mut m);
     let last = m.observations[&key].success.unwrap();
-    m.apply(Command::Refresh(
+    m.apply(command::location(
         key,
-        IndexRefreshPolicy {
+        Edit::Refresh(IndexRefreshPolicy {
             watch_changes: false,
             schedule: Some(Schedule::NoSchedule(Default::default())),
-        },
+        }),
     ))
     .unwrap();
     drop(m);
     let mut m = Manager::open(base.clone()).unwrap();
     assert!(m.queue.is_empty());
-    assert_eq!(m.state().locations[0].success(), Some(last));
-    assert!(!m.state().locations[0].verified());
-    m.apply(Command::Sync(key)).unwrap();
+    let report = &m.state().status.locations[0];
+    assert_eq!(report.last_success_unix_ms, Some(last));
+    assert!(report.verified_count.is_none());
+    m.apply(command::location(key, Edit::Sync(Default::default())))
+        .unwrap();
     finish(&mut m);
-    assert_eq!(m.state().locations[0].count(), 1);
-    m.apply(Command::Clear).unwrap();
-    assert_eq!(m.state().disk_bytes, 0);
-    assert!(m.state().locations.iter().all(|l| l.success().is_none()));
-    assert!(m.state().paused);
+    assert_eq!(m.state().status.locations[0].verified_count, Some(1));
+    m.apply(command::global(Edit::Clear(Default::default())))
+        .unwrap();
+    let cleared = m.state();
+    assert_eq!(cleared.disk_bytes, 0);
+    let reports = &cleared.status.locations;
+    assert!(reports.iter().all(|loc| loc.last_success_unix_ms.is_none()));
+    assert!(cleared.configuration.paused);
     drop(m);
     let mut m = Manager::open(base).unwrap();
-    assert_eq!(m.state().locations[0].excluded, std::slice::from_ref(&skip));
-    m.apply(Command::Include(key, skip.clone())).unwrap();
-    m.apply(Command::Remove(key)).unwrap();
-    assert_eq!(m.state().locations.len(), 1);
+    assert_eq!(
+        m.state().configuration.registrations[0].excluded,
+        [encode(&skip)]
+    );
+    m.apply(command::location(
+        key,
+        Edit::Include(platform::encode(skip.as_os_str())),
+    ))
+    .unwrap();
+    m.apply(command::location(key, Edit::Remove(Default::default())))
+        .unwrap();
+    assert_eq!(m.state().configuration.registrations.len(), 1);
     assert_eq!(fs::read(skip.join("note")).unwrap(), b"one");
 }
 
@@ -340,7 +393,7 @@ fn failed_checkpoint_keeps_previous_generation_and_retry_persists_only_the_chang
     fs::write(sub.join("child"), [1, 2, 3]).unwrap();
     fs::write(folder.join("keep"), [1]).unwrap();
     let mut m = Manager::open(tmp.path().join("state")).unwrap();
-    m.apply(Command::Add(folder.clone())).unwrap();
+    m.apply(command::add(&folder)).unwrap();
     finish(&mut m);
     let loc = &m.catalog.profile.registrations[0];
     let key = id(loc);
@@ -405,6 +458,93 @@ fn failed_checkpoint_keeps_previous_generation_and_retry_persists_only_the_chang
 }
 
 #[test]
+fn the_log_counts_each_exclusion_without_scheduling_its_own_refresh() {
+    use drift_core::v1::IndexNameRules;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let base = root.join("cache");
+    let log = base.join("index.log");
+    fs::create_dir(root.join("visible")).unwrap();
+    for name in ["private-a.bin", "private-b.bin", "visible/keep.txt"] {
+        fs::write(root.join(name), b"item").unwrap();
+    }
+    let mut manager = Manager::open(base).unwrap();
+    manager
+        .apply(command::rules(
+            None,
+            IndexRules {
+                collection: Some(IndexNameRules {
+                    include_files: vec!["*.txt".into()],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+    manager.apply(command::add(root)).unwrap();
+    finish(&mut manager);
+    let raw = fs::read_to_string(&log).unwrap();
+    assert!(!raw.contains("private") && !raw.contains("visible") && !raw.contains("keep.txt"));
+    assert!(!raw.contains(root.file_name().unwrap().to_str().unwrap()));
+    let row: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(row["result"], "ok");
+    assert_eq!(row["indexed"], 2);
+    assert!(row["read"].as_u64().unwrap() >= 2);
+    // Two filtered names in one folder plus the cache itself, one coverage reason.
+    assert_eq!(row["omissions"]["INDEX_OMISSION_EXCLUDED"], 3);
+    assert_eq!(row["coverage"]["omissions"].as_array().unwrap().len(), 1);
+    assert!(row["duration_ms"].is_number() && row["finished_at"].is_string());
+    // The real change below acts as a barrier for earlier watch notifications.
+    // A notification from the log would cause the root to be read as well.
+    fs::write(root.join("visible/keep.txt"), b"new length").unwrap();
+    let limit = Instant::now() + Duration::from_secs(5);
+    while !manager.tick() {
+        assert!(Instant::now() < limit);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    finish(&mut manager);
+    let raw = fs::read_to_string(log).unwrap();
+    assert_eq!(raw.lines().count(), 2);
+    let row: serde_json::Value = serde_json::from_str(raw.lines().last().unwrap()).unwrap();
+    assert_eq!(row["work"], "refresh");
+    assert_eq!(row["read"], 1);
+    assert_eq!(row["omissions"], serde_json::json!({}));
+    assert_eq!(row["indexed"], 2);
+}
+
+#[test]
+fn log_write_failure_does_not_block_publishing_or_searching() {
+    use drift_core::v1::{SearchRequest, search_request::Order};
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().join("cache");
+    fs::create_dir_all(base.join("index.log")).unwrap();
+    let root = tmp.path().join("docs");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("plan.txt"), b"file").unwrap();
+    let mut manager = Manager::open(base).unwrap();
+    manager.apply(command::add(&root)).unwrap();
+    finish(&mut manager);
+    let request = SearchRequest {
+        query_id: 1,
+        query: "plan".into(),
+        order: Order::Name.into(),
+        limit: 10,
+        ..Default::default()
+    };
+    let page = manager
+        .state()
+        .published()
+        .read(
+            &mut drift_index::Search::default(),
+            &request,
+            &chrono::Local::now(),
+            || true,
+        )
+        .unwrap();
+    assert_eq!(request.check_page(&page).unwrap().total, 1);
+}
+
+#[test]
 fn watcher_refresh_survives_cache_eviction_and_explicit_rebuild_changes_scope() {
     let tmp = tempfile::tempdir().unwrap();
     let folder = tmp.path().join("docs");
@@ -412,7 +552,7 @@ fn watcher_refresh_survives_cache_eviction_and_explicit_rebuild_changes_scope() 
     fs::create_dir(&folder).unwrap();
     fs::write(folder.join("keep"), [1]).unwrap();
     let mut m = Manager::open(base.clone()).unwrap();
-    m.apply(Command::Add(folder.clone())).unwrap();
+    m.apply(command::add(&folder)).unwrap();
     finish(&mut m);
     let key = id(&m.catalog.profile.registrations[0]);
     let first = m.live[&key]
@@ -430,23 +570,25 @@ fn watcher_refresh_survives_cache_eviction_and_explicit_rebuild_changes_scope() 
         assert!(Instant::now() < limit, "local watch did not signal");
         std::thread::sleep(Duration::from_millis(10));
     }
-    assert!(m.state().locations[0].refreshing);
+    assert!(m.state().status.locations[0].refreshing);
     finish(&mut m);
     assert_eq!(m.deadlines[&key], deadline);
-    assert_eq!(m.state().locations[0].count(), 2);
+    assert_eq!(m.state().status.locations[0].verified_count, Some(2));
     let db = m.catalog.file(key);
     let rows: u64 = Connection::open(&db)
         .unwrap()
         .query_row("SELECT count(*) FROM entries", [], |r| r.get(0))
         .unwrap();
     assert_eq!(rows, 3, "root, unchanged file and new file");
-    m.apply(Command::Sync(key)).unwrap();
+    m.apply(command::location(key, Edit::Sync(Default::default())))
+        .unwrap();
     finish(&mut m);
     assert_eq!(
         first,
         m.live[&key].lock().unwrap().engine.revision().scope_id
     );
-    m.apply(Command::Rebuild(key)).unwrap();
+    m.apply(command::location(key, Edit::Rebuild(Default::default())))
+        .unwrap();
     finish(&mut m);
     let rebuilt = m.live[&key]
         .lock()
@@ -459,7 +601,10 @@ fn watcher_refresh_survives_cache_eviction_and_explicit_rebuild_changes_scope() 
     let cancelled = Arc::new(Progress::default());
     cancelled.cancelled.store(true, Ordering::Relaxed);
     m.process(key, Work::Rebuild, cancelled, &|_| true);
-    assert_eq!(m.state().locations[0].problem(), Some(Problem::Cancelled));
+    assert_eq!(
+        m.state().locations().next().unwrap().problem,
+        Some(Problem::Cancelled)
+    );
     drop(m);
     let mut next = Manager::open(base).unwrap();
     finish(&mut next);
@@ -467,7 +612,7 @@ fn watcher_refresh_survives_cache_eviction_and_explicit_rebuild_changes_scope() 
         next.live[&key].lock().unwrap().engine.revision().scope_id,
         rebuilt
     );
-    assert_eq!(next.state().locations[0].count(), 2);
+    assert_eq!(next.state().status.locations[0].verified_count, Some(2));
 }
 
 #[test]
@@ -545,9 +690,13 @@ fn older_shallow_registration_includes_descendants_but_keeps_exclusions() {
         fs::write(folder.join(name).join("inner"), [1]).unwrap();
     }
     let mut m = Manager::open(base.clone()).unwrap();
-    m.apply(Command::Add(folder.clone())).unwrap();
-    let key = m.state().locations[0].id;
-    m.apply(Command::Exclude(key, folder.join("skip"))).unwrap();
+    m.apply(command::add(&folder)).unwrap();
+    let key = id(&m.catalog.profile.registrations[0]);
+    m.apply(command::location(
+        key,
+        Edit::Exclude(platform::encode(folder.join("skip").as_os_str())),
+    ))
+    .unwrap();
     let mut old = m.catalog.profile.clone();
     old.registrations[0].recursive = false;
     m.catalog.save(old).unwrap();
@@ -560,13 +709,136 @@ fn older_shallow_registration_includes_descendants_but_keeps_exclusions() {
     assert!(m.catalog.profile.registrations[0].recursive);
     finish(&mut m);
     let state = m.state();
-    assert_eq!(state.locations[0].excluded, [folder.join("skip")]);
-    assert_eq!(state.locations[0].count(), 2);
+    assert_eq!(
+        state.configuration.registrations[0].excluded,
+        [encode(&folder.join("skip"))]
+    );
+    assert_eq!(state.status.locations[0].verified_count, Some(2));
     drop(m);
     assert_eq!(
         Manager::open(base).unwrap().catalog.profile.revision,
         revision + 1
     );
+}
+
+// Use a real Windows sharing violation. SQLite can read the file, but the
+// manager cannot delete it until the other handle closes.
+fn block_deletion(m: &Manager, key: Uuid) -> fs::File {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+    fs::OpenOptions::new()
+        .read(true)
+        .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0)
+        .open(m.catalog.file(key))
+        .unwrap()
+}
+
+#[test]
+fn saved_rules_acknowledge_the_committed_revision_when_cleanup_is_blocked() {
+    let tmp = tempfile::tempdir().unwrap();
+    let folder = tmp.path().join("root");
+    fs::create_dir(&folder).unwrap();
+    let mut m = Manager::open(tmp.path().join("cache")).unwrap();
+    m.apply(command::add(&folder)).unwrap();
+    finish(&mut m);
+    let key = id(&m.catalog.profile.registrations[0]);
+    let locked = block_deletion(&m, key);
+    let rules = IndexRules {
+        collection: Some(drift_core::v1::IndexNameRules {
+            include_files: vec!["*.txt".into()],
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let revision = m.catalog.profile.revision;
+    let (request, reply) = Request::new(command::at(revision, command::rules(None, rules.clone())));
+    assert!(dispatch::Dispatch::command(&mut m, request).is_none());
+    let saved = smol::block_on(command::receive(reply)).unwrap();
+    assert_eq!(saved, revision + 1);
+    assert_eq!(m.catalog.profile.common, Some(rules));
+    assert_eq!(saved, m.catalog.profile.revision);
+    let state = m.state();
+    assert_eq!(state.storage_problem, Some(StorageProblem::Cleanup));
+    assert!(state.status.locations[0].verified_count.is_none());
+    drop(locked);
+    finish(&mut m);
+    let state = m.state();
+    assert_eq!(state.storage_problem, None);
+    assert!(state.status.locations[0].verified_count.is_some());
+}
+
+#[test]
+fn cleanup_errors_survive_unrelated_success_and_clear_after_recovery() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut m = Manager::open(tmp.path().join("cache")).unwrap();
+    for name in ["first", "second"] {
+        let folder = tmp.path().join(name);
+        fs::create_dir(&folder).unwrap();
+        m.apply(command::add(&folder)).unwrap();
+    }
+    finish(&mut m);
+    m.apply(command::global(Edit::Pause(true))).unwrap();
+    let first = m.catalog.profile.registrations[0].clone();
+    let second = m.catalog.profile.registrations[1].clone();
+    let a = block_deletion(&m, id(&first));
+    let b = block_deletion(&m, id(&second));
+    m.failure(&first, Problem::Changed, None);
+    m.failure(&second, Problem::Changed, None);
+    assert_eq!(m.state().storage_problem, Some(StorageProblem::Cleanup));
+    drop(a);
+    m.apply(command::location(
+        id(&first),
+        Edit::Remove(Default::default()),
+    ))
+    .unwrap();
+    assert_eq!(m.state().storage_problem, Some(StorageProblem::Cleanup));
+    assert_eq!(
+        m.apply(command::global(Edit::Clear(Default::default()))),
+        Err(Problem::Storage)
+    );
+    // Removing a registration commits even when its old files are locked.
+    // Clear must still retry this database after it leaves the profile.
+    m.apply(command::location(
+        id(&second),
+        Edit::Remove(Default::default()),
+    ))
+    .unwrap();
+    assert!(m.state().configuration.registrations.is_empty());
+    assert_eq!(m.state().storage_problem, Some(StorageProblem::Cleanup));
+    drop(b);
+    m.apply(command::global(Edit::Clear(Default::default())))
+        .unwrap();
+    assert!(!m.catalog.file(id(&second)).exists());
+    assert_eq!(m.state().storage_problem, None);
+}
+
+#[test]
+fn moving_storage_retries_invalidations_without_copying_retired_data() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut m = Manager::open(tmp.path().join("cache")).unwrap();
+    let folder = tmp.path().join("docs");
+    let target = tmp.path().join("storage");
+    fs::create_dir(&folder).unwrap();
+    fs::create_dir(&target).unwrap();
+    m.apply(command::add(&folder)).unwrap();
+    finish(&mut m);
+    m.apply(command::global(Edit::Pause(true))).unwrap();
+    let loc = m.catalog.profile.registrations[0].clone();
+    let key = id(&loc);
+    let old = m.catalog.file(key);
+    let locked = block_deletion(&m, key);
+    m.failure(&loc, Problem::Changed, None);
+    assert_eq!(
+        m.apply(command::storage(Some(&target))),
+        Err(Problem::Storage)
+    );
+    assert_eq!(m.catalog.file(key), old);
+    assert_eq!(m.state().storage_problem, Some(StorageProblem::Cleanup));
+    drop(locked);
+    m.apply(command::storage(Some(&target))).unwrap();
+    assert_ne!(m.catalog.file(key), old);
+    assert!(!old.exists() && !m.catalog.file(key).exists());
+    assert_eq!(m.state().storage_problem, None);
 }
 
 #[test]
@@ -579,9 +851,9 @@ fn registration_policy_separates_visibility_coverage_watch_and_timer() {
     fs::write(folder.join("file.txt"), [4]).unwrap();
     fs::write(folder.join("ignore.bin"), [5]).unwrap();
     let mut m = Manager::open(tmp.path().join("cache")).unwrap();
-    m.apply(Command::Add(folder.clone())).unwrap();
+    m.apply(command::add(&folder)).unwrap();
     finish(&mut m);
-    let key = m.state().locations[0].id;
+    let key = id(&m.catalog.profile.registrations[0]);
     let scope = m.state().status.locations[0].availability.clone();
     let rev = m.catalog.profile.revision;
     let filter = IndexNameRules {
@@ -589,71 +861,74 @@ fn registration_policy_separates_visibility_coverage_watch_and_timer() {
         include_files: vec!["*.txt".into()],
         ..Default::default()
     };
-    m.apply(Command::Rules(
+    m.apply(command::rules(
         None,
-        Box::new(IndexRules {
+        IndexRules {
             search: Some(filter.clone()),
             collection: None,
-        }),
+        },
     ))
     .unwrap();
-    assert_eq!(scope, m.state().status.locations[0].availability);
-    assert_eq!(m.state().locations[0].count(), 4);
+    let report = &m.state().status.locations[0];
+    assert_eq!(scope, report.availability);
+    assert_eq!(report.verified_count, Some(4));
     assert_eq!(
-        m.apply(Command::At(rev, Box::new(Command::Pause(true)))),
+        m.apply(command::at(rev, command::global(Edit::Pause(true)))),
         Err(Problem::StaleRevision)
     );
     assert!(!m.catalog.profile.paused);
-    m.apply(Command::Rules(
+    m.apply(command::rules(
         Some(key),
-        Box::new(IndexRules {
+        IndexRules {
             collection: Some(filter),
             search: None,
-        }),
+        },
     ))
     .unwrap();
     assert!(!m.catalog.file(key).exists());
     assert!(!m.live.contains_key(&key));
     finish(&mut m);
-    assert_eq!(m.state().locations[0].count(), 1);
-    assert_eq!(
-        m.state().locations[0].omissions(),
-        [IndexOmission::Excluded]
-    );
-    m.apply(Command::Rules(Some(key), Box::default())).unwrap();
-    m.apply(Command::Refresh(
+    let state = m.state();
+    assert_eq!(state.status.locations[0].verified_count, Some(1));
+    assert_eq!(state.omissions(0), [IndexOmission::Excluded]);
+    m.apply(command::rules(Some(key), IndexRules::default()))
+        .unwrap();
+    m.apply(command::location(
         key,
-        IndexRefreshPolicy {
+        Edit::Refresh(IndexRefreshPolicy {
             watch_changes: false,
             schedule: Some(Schedule::IntervalMinutes(1)),
-        },
+        }),
     ))
     .unwrap();
     finish(&mut m);
     let state = m.state();
-    assert_eq!(state.locations[0].count(), 4);
-    assert!(!state.locations[0].watching);
-    assert!(state.locations[0].next_scan.is_some());
+    assert_eq!(state.status.locations[0].verified_count, Some(4));
+    assert!(!state.status.locations[0].watching);
+    assert!(state.status.locations[0].next_scan_unix_ms.is_some());
     assert!(m.live[&key].lock().unwrap().changes.is_none());
-    assert!(state.locations[0].omissions().is_empty());
-    m.apply(Command::Refresh(
+    assert!(state.omissions(0).is_empty());
+    m.apply(command::location(
         key,
-        IndexRefreshPolicy {
+        Edit::Refresh(IndexRefreshPolicy {
             watch_changes: false,
             schedule: Some(Schedule::NoSchedule(Default::default())),
-        },
+        }),
     ))
     .unwrap();
     assert!(m.queue.is_empty());
     assert!(m.state().same_search(&state));
     assert!(m.live.contains_key(&key));
     assert!(m.next_wakeup().is_none());
-    m.apply(Command::Sync(key)).unwrap();
+    m.apply(command::location(key, Edit::Sync(Default::default())))
+        .unwrap();
     finish(&mut m);
     assert!(m.live.contains_key(&key));
     assert!(m.next_wakeup().is_none());
-    m.apply(Command::Rebuild(key)).unwrap();
-    m.apply(Command::Sync(key)).unwrap();
+    m.apply(command::location(key, Edit::Rebuild(Default::default())))
+        .unwrap();
+    m.apply(command::location(key, Edit::Sync(Default::default())))
+        .unwrap();
     assert!(matches!(m.queue.as_slices(), ([(.., Work::Rebuild)], [])));
 }
 
@@ -672,27 +947,45 @@ fn native_search_orders_all_locations_and_hides_only_the_requested_subtree() {
     fs::write(one.join("build.tmp"), [4; 40]).unwrap();
     fs::write(two.join("plan.txt"), [5; 50]).unwrap();
     let mut m = Manager::open(tmp.path().join("cache")).unwrap();
-    m.apply(Command::Add(one.clone())).unwrap();
-    m.apply(Command::Add(two.clone())).unwrap();
+    m.apply(command::add(&one)).unwrap();
+    m.apply(command::add(&two)).unwrap();
     finish(&mut m);
-    let key = m.state().locations[0].id;
-    let second = m.state().locations[1].id;
+    let key = id(&m.catalog.profile.registrations[0]);
+    let second = id(&m.catalog.profile.registrations[1]);
     let seen = m.live[&key].lock().unwrap().reader.reads;
+    let mut reordered = m.state();
+    reordered.configuration.registrations.reverse();
+    let rows: Vec<_> = reordered
+        .locations()
+        .map(|loc| (loc.id, loc.root, loc.report.verified_count))
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            (second, two.as_path(), Some(1)),
+            (key, one.as_path(), Some(6))
+        ]
+    );
+    reordered.status.configuration_revision += 1;
+    assert!(reordered.locations().next().is_none());
     let previous = m.state();
-    m.apply(Command::Refresh(
+    assert!(!reordered.same_search(&previous));
+    assert!(!previous.same_search(&reordered));
+    m.apply(command::location(
         key,
-        IndexRefreshPolicy {
+        Edit::Refresh(IndexRefreshPolicy {
             watch_changes: false,
             schedule: Some(Schedule::NoSchedule(Default::default())),
-        },
+        }),
     ))
     .unwrap();
+    let updated = m.state();
+    let report = &updated.status.locations[0];
     assert_eq!(
-        m.state().status.locations[0].availability,
+        report.availability,
         previous.status.locations[0].availability
     );
-    assert!(!m.state().locations[0].watching);
-    let previous = m.state();
+    assert!(!report.watching);
     assert!(m.live[&key].lock().unwrap().changes.is_none());
     let request = SearchRequest {
         query_id: 7,
@@ -728,9 +1021,14 @@ fn native_search_orders_all_locations_and_hides_only_the_requested_subtree() {
     let delivered = rx.recv_blocking().unwrap();
     assert_eq!(request.check_page(&delivered).unwrap(), &query(&m, 0));
     drop(worker);
-    m.apply(Command::Hide(key, one.join(".git"), true)).unwrap();
-    assert!(!m.state().same_search(&previous));
-    assert!(!previous.retains_sources(&m.state()));
+    m.apply(command::location(
+        key,
+        Edit::Hide(platform::encode(one.join(".git").as_os_str())),
+    ))
+    .unwrap();
+    let filtered = m.state();
+    assert!(!filtered.same_search(&updated));
+    assert!(!updated.retains_sources(&filtered));
     let page = query(&m, 0);
     assert_eq!(page.total, 3);
     assert_eq!(
@@ -741,17 +1039,20 @@ fn native_search_orders_all_locations_and_hides_only_the_requested_subtree() {
         [50, 30]
     );
     assert_eq!(query(&m, 2).hits[0].size_bytes, Some(10));
-    m.apply(Command::Hide(key, one.join(".git"), false))
-        .unwrap();
-    m.apply(Command::Rules(
+    m.apply(command::location(
+        key,
+        Edit::Show(platform::encode(one.join(".git").as_os_str())),
+    ))
+    .unwrap();
+    m.apply(command::rules(
         None,
-        Box::new(IndexRules {
+        IndexRules {
             collection: None,
             search: Some(IndexNameRules {
                 exclude_folders: vec![".git".into()],
                 ..Default::default()
             }),
-        }),
+        },
     ))
     .unwrap();
     assert_eq!(query(&m, 0), page);
@@ -788,9 +1089,11 @@ fn native_search_orders_all_locations_and_hides_only_the_requested_subtree() {
         Err(SearchError::Expired)
     ));
     m.process(key, Work::Refresh, Arc::default(), &|_| true);
-    assert!(!before_refresh.same_search(&m.state()));
-    assert!(before_refresh.retains_sources(&m.state()));
-    m.apply(Command::Rules(None, Box::default())).unwrap();
+    let refreshed = m.state();
+    assert!(!before_refresh.same_search(&refreshed));
+    assert!(before_refresh.retains_sources(&refreshed));
+    m.apply(command::rules(None, IndexRules::default()))
+        .unwrap();
     assert_eq!(query(&m, 0).total, 4);
     assert_eq!(
         m.live[&key]
@@ -804,9 +1107,10 @@ fn native_search_orders_all_locations_and_hides_only_the_requested_subtree() {
             .logical_bytes,
         105
     );
-    m.apply(Command::Enable(second, false)).unwrap();
+    m.apply(command::location(second, Edit::Enable(false)))
+        .unwrap();
     assert_eq!(query(&m, 0).total, 3);
-    m.apply(Command::Pause(true)).unwrap();
+    m.apply(command::global(Edit::Pause(true))).unwrap();
     assert!(matches!(
         m.state().published().read(
             &mut drift_index::Search::default(),
@@ -827,17 +1131,18 @@ fn an_unwatched_drive_cannot_serve_a_previous_roots_rows_or_revoke_a_later_gener
     fs::create_dir(&folder).unwrap();
     fs::write(folder.join("private.txt"), [1; 11]).unwrap();
     let mut m = Manager::open(tmp.path().join("cache")).unwrap();
-    m.apply(Command::Add(folder.clone())).unwrap();
-    let key = m.state().locations[0].id;
-    m.apply(Command::Refresh(
+    m.apply(command::add(&folder)).unwrap();
+    let key = id(&m.catalog.profile.registrations[0]);
+    m.apply(command::location(
         key,
-        IndexRefreshPolicy {
+        Edit::Refresh(IndexRefreshPolicy {
             watch_changes: false,
             schedule: Some(Schedule::NoSchedule(Default::default())),
-        },
+        }),
     ))
     .unwrap();
-    m.apply(Command::Sync(key)).unwrap();
+    m.apply(command::location(key, Edit::Sync(Default::default())))
+        .unwrap();
     finish(&mut m);
     let request = SearchRequest {
         query_id: 1,
@@ -856,18 +1161,24 @@ fn an_unwatched_drive_cannot_serve_a_previous_roots_rows_or_revoke_a_later_gener
     };
     fs::rename(&folder, &offline).unwrap();
     let stale = check(&m);
-    m.apply(check(&m)).unwrap();
-    assert!(!m.state().locations[0].verified());
+    let lost = check(&m);
+    assert!(dispatch::Dispatch::command(&mut m, lost).is_none());
+    assert!(m.state().status.locations[0].verified_count.is_none());
     assert!(m.catalog.file(key).is_file());
     fs::rename(&offline, &folder).unwrap();
-    m.apply(Command::Rebuild(key)).unwrap();
+    m.apply(command::location(key, Edit::Rebuild(Default::default())))
+        .unwrap();
     finish(&mut m);
-    m.apply(stale).unwrap();
-    assert!(m.state().locations[0].verified());
+    assert!(dispatch::Dispatch::command(&mut m, stale).is_none());
+    assert!(m.state().status.locations[0].verified_count.is_some());
     fs::rename(&folder, &offline).unwrap();
     fs::create_dir(&folder).unwrap();
-    m.apply(check(&m)).unwrap();
-    assert_eq!(m.state().locations[0].problem(), Some(Problem::Changed));
+    let lost = check(&m);
+    assert!(dispatch::Dispatch::command(&mut m, lost).is_none());
+    assert_eq!(
+        m.state().locations().next().unwrap().problem,
+        Some(Problem::Changed)
+    );
     assert!(!m.catalog.file(key).exists());
 }
 
@@ -881,7 +1192,7 @@ fn measure_registered_search() {
     let tmp = tempfile::tempdir().unwrap();
     let cache = tmp.path().join("index");
     let mut m = Manager::open(cache.clone()).unwrap();
-    m.apply(Command::Add(root.clone())).unwrap();
+    m.apply(command::add(&root)).unwrap();
     let (key, work) = m.queue.pop_front().unwrap();
     let started = Instant::now();
     let first = Cell::new(None);
@@ -915,18 +1226,18 @@ fn measure_registered_search() {
     let build = started.elapsed();
     let state = m.state();
     assert!(
-        state.locations[0].verified(),
+        state.status.locations[0].verified_count.is_some(),
         "{:?}",
-        state.locations[0].problem()
+        state.locations().next().unwrap().problem
     );
-    assert!(state.locations[0].omissions().is_empty());
+    assert!(state.omissions(0).is_empty());
     let worker = state
         .published()
         .worker(async_channel::unbounded().0)
         .unwrap();
     println!(
         "entries={} first={:?} partial_updates={} build_and_save={build:?} database_bytes={}",
-        state.locations[0].count(),
+        state.status.locations[0].verified_count.unwrap(),
         first.get(),
         pages.get(),
         state.disk_bytes
@@ -999,7 +1310,10 @@ fn measure_registered_search() {
         }
         true
     });
-    assert_eq!(state.locations[0].count(), m.state().locations[0].count());
+    assert_eq!(
+        state.status.locations[0].verified_count.unwrap(),
+        m.state().status.locations[0].verified_count.unwrap()
+    );
     assert_eq!(
         m.live[&key]
             .lock()

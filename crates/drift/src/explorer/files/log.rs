@@ -1,7 +1,8 @@
 //! Window-local diagnostics. Retain only operation labels, relative timings
 //! and typed outcomes, never the request, paths, clipboard or shell receipts.
-use super::{ActionError, ActionResult, Mode, Transfer, TransferControl, TransferReply};
-use std::{collections::VecDeque, fmt::Write, time::Instant};
+use super::{ActionError, ActionResult, Mode, Transfer};
+use crate::filesystem::TransferTrace;
+use std::{collections::VecDeque, fmt::Write, sync::Arc, time::Instant};
 
 const LIMIT: usize = 32;
 
@@ -12,26 +13,30 @@ fn file_log_evicts_old_requests_and_distinguishes_worker_acknowledgement() {
     for _ in 0..LIMIT - 1 {
         log.blocked_delete(DeleteBlock::OtherOperation);
     }
-    let reply = log
-        .submit(2, Transfer::Drop(Default::default()), &|_| {
-            Ok(TransferReply {
-                result: async_channel::bounded(1).1,
-                progress: Some(async_channel::bounded(1).1),
-                control: Default::default(),
-            })
-        })
-        .unwrap();
-    reply.control.request();
+    let control = crate::filesystem::TransferControl::default();
+    let start = Submission::new(&Transfer::Drop(Default::default()));
+    log.record(2, start, Ok(control.trace.clone()));
+    control.request();
     let report = log.report();
     assert!(!report.contains("InvalidTarget"));
     assert_eq!(report.matches("OtherOperation").count(), LIMIT - 1);
     assert!(report.contains("cancel-request="));
     assert!(!report.contains("cancel-observed="));
-    assert!(reply.control.observe_cancel());
+    assert!(control.observe_cancel());
     log.finish(2, ActionResult::failed(ActionError::Partial));
     let report = log.report();
     assert!(report.contains("cancel-observed=") && report.contains("Partial"));
     assert!(!FileLog::default().report().contains("Partial"));
+    let active = crate::filesystem::TransferControl::default();
+    let start = Submission::new(&Transfer::PasteInto(Default::default()));
+    log.record(3, start, Ok(active.trace.clone()));
+    for _ in 0..LIMIT {
+        log.blocked_delete(DeleteBlock::AlreadyDeleting);
+    }
+    active.request();
+    assert!(active.observe_cancel());
+    log.finish(3, ActionResult::cancelled());
+    assert!(!log.report().contains("paste"));
 }
 
 #[derive(Default)]
@@ -57,7 +62,7 @@ enum State {
     Rejected(ActionError),
     Submitted {
         id: u64,
-        control: TransferControl,
+        trace: Arc<TransferTrace>,
         finished: Option<(Instant, ActionResult)>,
     },
 }
@@ -78,13 +83,36 @@ impl FileLog {
         });
     }
 
-    pub(super) fn submit(
+    pub(super) fn record(
         &mut self,
         id: u64,
-        request: Transfer,
-        submit: &dyn Fn(Transfer) -> Result<TransferReply, ActionError>,
-    ) -> Result<TransferReply, ActionError> {
-        let kind = match &request {
+        submission: Submission,
+        outcome: Result<Arc<TransferTrace>, ActionError>,
+    ) {
+        let state = match outcome {
+            Ok(trace) => State::Submitted {
+                id,
+                trace,
+                finished: None,
+            },
+            Err(error) => State::Rejected(error),
+        };
+        self.push(Entry {
+            at: submission.at,
+            kind: submission.kind,
+            state,
+        });
+    }
+}
+
+pub(super) struct Submission {
+    at: Instant,
+    kind: &'static str,
+}
+
+impl Submission {
+    pub(super) fn new(request: &Transfer) -> Self {
+        let kind = match request {
             Transfer::Delete(d) => match d.mode() {
                 Mode::Permanent => "permanent-delete",
                 Mode::Recycle => "recycle",
@@ -100,20 +128,14 @@ impl FileLog {
             Transfer::CreateFolder(_) => "create-folder",
             Transfer::ReturnItems(_) => "return",
         };
-        let at = Instant::now();
-        let reply = submit(request);
-        let state = match &reply {
-            Ok(reply) => State::Submitted {
-                id,
-                control: reply.control.clone(),
-                finished: None,
-            },
-            Err(error) => State::Rejected(*error),
-        };
-        self.push(Entry { at, kind, state });
-        reply
+        Self {
+            at: Instant::now(),
+            kind,
+        }
     }
+}
 
+impl FileLog {
     pub(super) fn finish(&mut self, id: u64, result: ActionResult) {
         for entry in self.0.iter_mut().rev() {
             if let State::Submitted {
@@ -148,19 +170,19 @@ impl FileLog {
                 }
                 State::Submitted {
                     id,
-                    control,
+                    trace,
                     finished,
                 } => {
                     let _ = write!(out, " #{id}");
-                    if let Some(effect) = control.effect.get() {
+                    if let Some(effect) = trace.effect.get() {
                         let _ = write!(out, " {effect:?}");
                     }
                     for (label, stamp) in [
-                        ("worker", &control.worker),
-                        ("shell", &control.shell),
-                        ("progress", &control.progress),
-                        ("cancel-request", &control.cancel_requested),
-                        ("cancel-observed", &control.cancel_observed),
+                        ("worker", &trace.worker),
+                        ("shell", &trace.shell),
+                        ("progress", &trace.progress),
+                        ("cancel-request", &trace.cancel_requested),
+                        ("cancel-observed", &trace.cancel_observed),
                     ] {
                         if let Some(time) = stamp.get() {
                             let _ = write!(out, " {label}=+{}", ms(*time));

@@ -35,7 +35,6 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     config
         .boxed(".drift.v1.ItemTarget.expected_identity")
-        .boxed(".drift.v1.IndexConfigurationResult.outcome.configuration")
         .type_attribute(
             ".drift.v1.Preferences.Design",
             "#[derive(serde::Serialize, serde::Deserialize)] #[serde(default)]",

@@ -52,6 +52,29 @@ message ReplaceCollection {
   Collection collection = 2;
 }
 
+// A window-local request after input validation. Omit tab_id to open a
+// new tab. Replacement is same-kind only and never activates the target.
+// File metadata is prepared outside the window thread and is not persisted.
+message SetTab {
+  optional uint64 tab_id = 1;
+  message Listing {
+    Collection collection = 1;
+    repeated DirectoryEntry entries = 2; // One per original in the same order.
+  }
+  oneof content {
+    string query = 2;
+    AnalysisTargets analysis = 3;
+    Listing listing = 4;
+  }
+}
+
+// Acknowledges starting the operation, not completion of a query or scan.
+// A rejected transition returns its Outcome, never an inferred active tab.
+message TabRun {
+  uint64 tab_id = 1;
+  uint64 generation = 2; // Query ID, analysis request ID or collection generation.
+}
+
 message NavigationSession {
   repeated Location history = 1;
   uint32 cursor = 2; // history[cursor] is the only committed location.
@@ -182,9 +205,10 @@ enum Outcome {
   OUTCOME_NO_HISTORY = 7;
   OUTCOME_NO_PATH = 8;
   OUTCOME_ID_EXHAUSTED = 9;
+  OUTCOME_SEARCH_UNAVAILABLE = 10; // Window cannot start a search provider.
 }
 
-// For open_tab, open_search, open_recent and open_analysis, OUTCOME_APPLIED means
+// For open_tab, open_search, open_recent, open_collection and open_analysis, OUTCOME_APPLIED means
 // state.active_tab_id identifies the requested session, new or reused.
 // Subsequent reads and scans report their own outcomes.
 message Transition {

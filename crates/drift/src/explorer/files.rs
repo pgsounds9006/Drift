@@ -37,6 +37,14 @@ struct Running {
     allows_delete: bool,
 }
 
+// A painted button may outlive this job. Keep the control with its owner.
+#[derive(Clone, Copy)]
+pub(crate) struct TransferStatus {
+    pub id: u64,
+    pub percent: Option<u8>,
+    pub stopping: bool,
+}
+
 pub(super) struct Pending {
     id: u64,
     change: Change,
@@ -96,16 +104,28 @@ impl FileOperations {
 
     // A queued operation has no estimate yet. Never average unrelated work
     // units or erase a running transfer's progress when another one starts.
-    pub(super) fn status(&self) -> (Option<u8>, Option<(u64, TransferControl)>) {
-        let active = self
+    pub(super) fn status(&self) -> Option<TransferStatus> {
+        let (&id, job) = self
             .in_flight
             .iter()
             .find(|(_, job)| job.percent.is_some())
-            .or_else(|| self.in_flight.iter().find(|(_, job)| job.cancel.is_some()));
-        match active {
-            Some((&id, job)) => (job.percent, job.cancel.clone().map(|cancel| (id, cancel))),
-            None => (None, None),
+            .or_else(|| self.in_flight.iter().find(|(_, job)| job.cancel.is_some()))?;
+        Some(TransferStatus {
+            id,
+            percent: job.percent,
+            stopping: job.cancel.as_ref()?.requested(),
+        })
+    }
+
+    pub(super) fn request_cancel(&self, id: u64) -> bool {
+        let Some(control) = self.in_flight.get(&id).and_then(|job| job.cancel.as_ref()) else {
+            return false;
+        };
+        if control.requested() {
+            return false;
         }
+        control.request();
+        true
     }
 
     pub(super) fn allows_delete(&self) -> bool {
@@ -176,7 +196,17 @@ impl FileOperations {
                 .collect(),
         };
         let allows_delete = replay.is_none() && crate::filesystem::is_file_transfer(&request);
-        let reply = self.log.submit(pending.id, request, submit)?;
+        let started = log::Submission::new(&request);
+        let reply = submit(request);
+        self.log.record(
+            pending.id,
+            started,
+            reply
+                .as_ref()
+                .map(|reply| reply.control.trace.clone())
+                .map_err(|error| *error),
+        );
+        let reply = reply?;
         self.deleting |= matches!(pending.change, Change::Delete(..));
         self.in_flight.insert(
             pending.id,
@@ -210,7 +240,11 @@ impl FileOperations {
             result.failure(),
             Some(ActionError::Interrupted | ActionError::Partial)
         );
-        let moving = !reply.source_folders.is_empty() || (uncertain && !sources.is_empty());
+        let effect = match change {
+            Change::Internal(effect) => effect,
+            Change::Copy => Effect::Copy,
+            _ => reply.effect(),
+        };
         let notice = match replay {
             Some(direction) if completed => Notice::Message(direction.done()),
             _ if result.failure() == Some(ActionError::Partial)
@@ -218,7 +252,7 @@ impl FileOperations {
             {
                 Notice::Error(text::TRANSFER_PARTIAL_AFTER_CANCEL)
             }
-            _ => change.notice(result, reply.receipt.as_ref(), moving),
+            _ => change.notice(result, reply.receipt.as_ref(), effect),
         };
         let trash_changed = result != ActionResult::cancelled()
             && (change.recycling().is_some()
@@ -256,9 +290,12 @@ impl FileOperations {
             };
             let search = matches!(
                 change,
-                Change::Delete(..) | Change::Return | Change::Rename(_)
-            ) || (moving
-                && matches!(change, Change::Internal(_) | Change::Restore(_)));
+                Change::Delete(..)
+                    | Change::Return
+                    | Change::Rename(_)
+                    | Change::Internal(Effect::Move)
+            ) || (matches!(change, Change::Restore(_))
+                && !reply.source_folders.is_empty());
             Some(Refresh {
                 folders,
                 uncertain,
@@ -289,7 +326,7 @@ impl Change {
         }
     }
 
-    fn notice(&self, result: ActionResult, receipt: Option<&Receipt>, moving: bool) -> Notice {
+    fn notice(&self, result: ActionResult, receipt: Option<&Receipt>, effect: Effect) -> Notice {
         use ActionError as Error;
         use Change::*;
         let recycled = match receipt {
@@ -326,8 +363,9 @@ impl Change {
                 Return => text::MOVE_CANCELLED,
                 Purge | Delete(..) | Restore(_) => text::DELETE_CANCELLED,
                 Rename(_) => text::RENAME_CANCELLED,
-                _ if moving => text::MOVE_CANCELLED,
-                _ => text::COPY_CANCELLED,
+                _ if effect == Effect::Move => text::MOVE_CANCELLED,
+                _ if effect == Effect::Copy => text::COPY_CANCELLED,
+                _ => text::TRANSFER_CANCELLED,
             });
         }
         Notice::Message(match self {
@@ -336,8 +374,9 @@ impl Change {
             Purge | Delete(..) => text::DELETE_DONE,
             Rename(_) => text::RENAME_DONE,
             Create => text::FOLDER_CREATED,
-            _ if moving => text::MOVE_DONE,
-            _ => text::COPY_OPERATION_DONE,
+            _ if effect == Effect::Move => text::MOVE_DONE,
+            _ if effect == Effect::Copy => text::COPY_OPERATION_DONE,
+            _ => text::TRANSFER_DONE,
         })
     }
 }

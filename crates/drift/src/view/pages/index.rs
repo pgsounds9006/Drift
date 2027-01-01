@@ -1,7 +1,9 @@
 mod editor;
 use super::*;
-use crate::index::manager::{Command, Problem, Schedule, Service, State, Status};
-use crate::platform::region;
+use crate::index::manager::{
+    Command, Edit, Problem, Schedule, Service, State, Status, StorageProblem, command,
+};
+use crate::platform::{self, region};
 use crate::settings::{IndexPage, IndexSection};
 use drift_core::v1::IndexRefreshPolicy;
 use uuid::Uuid;
@@ -41,14 +43,19 @@ impl FolderChoice {
                         && let Some(folder) = paths.pop()
                     {
                         let command = match self {
-                            Self::Register => Command::Add(folder),
-                            Self::Hide(key) => Command::Hide(key, folder, true),
-                            Self::Exclude(key) => Command::Exclude(key, folder),
-                            Self::Storage => Command::Move(Some(folder)),
+                            Self::Register => command::add(&folder),
+                            Self::Hide(key) => command::location(
+                                key,
+                                Edit::Hide(platform::encode(folder.as_os_str())),
+                            ),
+                            Self::Exclude(key) => command::location(
+                                key,
+                                Edit::Exclude(platform::encode(folder.as_os_str())),
+                            ),
+                            Self::Storage => command::storage(Some(&folder)),
                         };
-                        let _ = this.update(cx, |_, cx| {
-                            Service::send(cx, Command::At(revision, Box::new(command)))
-                        });
+                        let _ = this
+                            .update(cx, |_, cx| submit_index(cx, command::at(revision, command)));
                     }
                 })
                 .detach();
@@ -58,34 +65,34 @@ impl FolderChoice {
 
 enum Confirm<'a> {
     Clear,
-    Remove(&'a Status),
-    Rebuild(&'a Status),
+    Remove(Status<'a>),
+    Rebuild(Status<'a>),
 }
 
 impl Confirm<'_> {
     fn button(self, locale: Locale, revision: u64, cx: &Context<Explorer>) -> Button {
         let target = match &self {
             Self::Clear => None,
-            Self::Remove(loc) | Self::Rebuild(loc) => Some(loc.root.clone()),
+            Self::Remove(loc) | Self::Rebuild(loc) => Some(loc.root.to_owned()),
         };
         let (label, title, hint, command) = match self {
             Self::Clear => (
                 text::INDEX_CLEAR,
                 text::INDEX_CLEAR_TITLE,
                 text::INDEX_CLEAR_HINT,
-                Command::Clear,
+                command::global(Edit::Clear(Default::default())),
             ),
             Self::Remove(loc) => (
                 text::INDEX_REMOVE,
                 text::INDEX_REMOVE_TITLE,
                 text::INDEX_REMOVE_HINT,
-                Command::Remove(loc.id),
+                command::location(loc.id, Edit::Remove(Default::default())),
             ),
             Self::Rebuild(loc) => (
                 text::INDEX_REBUILD,
                 text::INDEX_REBUILD_TITLE,
                 text::INDEX_REBUILD_HINT,
-                Command::Rebuild(loc.id),
+                command::location(loc.id, Edit::Rebuild(Default::default())),
             ),
         };
         let name = locale.text(label);
@@ -94,6 +101,7 @@ impl Confirm<'_> {
             .label(name)
             .on_click(cx.listener(move |_, _, window, cx| {
                 let command = command.clone();
+                let owner = cx.weak_entity();
                 crate::view::confirmation::Confirmation {
                     title,
                     detail: hint,
@@ -101,10 +109,23 @@ impl Confirm<'_> {
                     target: target.clone(),
                 }
                 .open(locale, window, cx, move |_, cx| {
-                    Service::send(cx, Command::At(revision, Box::new(command)));
+                    let _ =
+                        owner.update(cx, |_, cx| submit_index(cx, command::at(revision, command)));
                 });
             }))
     }
+}
+
+fn submit_index(cx: &mut Context<Explorer>, edit: Command) {
+    let reply = Service::submit(cx, edit);
+    cx.spawn(async move |owner, cx| {
+        if let Err(error) = reply.await {
+            let _ = owner.update(cx, |view, cx| {
+                view.notify(crate::feedback::Notice::Error(problem(error)), cx);
+            });
+        }
+    })
+    .detach();
 }
 
 fn problem(error: Problem) -> Message {
@@ -227,7 +248,9 @@ impl Explorer {
                 Button::new("index-retry")
                     .small()
                     .label(locale.text(text::RETRY))
-                    .on_click(cx.listener(|_, _, _, cx| Service::send(cx, Command::Retry))),
+                    .on_click(cx.listener(|_, _, _, cx| {
+                        submit_index(cx, command::global(Edit::Retry(Default::default())))
+                    })),
                 p,
             ));
         }
@@ -240,8 +263,8 @@ impl Explorer {
             );
         }
         let revision = state.configuration.revision;
-        let paused = state.paused;
-        let empty = state.locations.is_empty();
+        let paused = state.configuration.paused;
+        let empty = state.configuration.registrations.is_empty();
         let pause = if paused {
             text::INDEX_RESUME
         } else {
@@ -269,7 +292,7 @@ impl Explorer {
                                         .small()
                                         .label(locale.text(pause))
                                         .on_click(cx.listener(move |_, _, _, cx| {
-                                            Service::send(cx, Command::Pause(!paused))
+                                            submit_index(cx, command::global(Edit::Pause(!paused)))
                                         })),
                                 )
                             })
@@ -280,12 +303,20 @@ impl Explorer {
                             ),
                     ),
             )
-            .when_some(state.problem, |body, err| {
+            .when_some(state.storage_problem, |body, err| {
+                let message = locale.text(match err {
+                    StorageProblem::Unavailable => text::INDEX_ERROR,
+                    StorageProblem::Cleanup => text::INDEX_CLEANUP_ERROR,
+                });
                 body.child(
                     div()
+                        .id("index-storage-error")
+                        .role(Role::Alert)
+                        .aria_label(message)
                         .mt(GROUP_GAP)
                         .text_color(p.error)
-                        .child(locale.text(problem(err))),
+                        .child(message)
+                        .test_support(),
                 )
             })
             .when(empty, |body| {
@@ -307,8 +338,7 @@ impl Explorer {
             })
             .children(
                 state
-                    .locations
-                    .iter()
+                    .locations()
                     .map(|loc| self.index_location(&state, loc, layout, cx)),
             )
             .child(heading(locale.text(text::INDEX_COMMON)))
@@ -371,21 +401,22 @@ impl Explorer {
                         .child(
                             FolderChoice::Storage
                                 .button(locale, revision, cx)
-                                .disabled(state.busy()),
+                                .disabled(state.status.busy),
                         )
-                        .when(state.custom_storage, |controls| {
+                        .when(state.configuration.storage.is_some(), |controls| {
                             controls.child(
                                 Button::new("index-default-storage")
                                     .small()
                                     .label(locale.text(text::INDEX_DEFAULT_STORAGE))
-                                    .disabled(state.busy())
+                                    .disabled(state.status.busy)
                                     .on_click(cx.listener(|_, _, _, cx| {
-                                        Service::send(cx, Command::Move(None))
+                                        submit_index(cx, command::storage(None))
                                     })),
                             )
                         })
                         .child(Confirm::Clear.button(locale, revision, cx).disabled(
-                            state.locations.is_empty() || (state.paused && state.disk_bytes == 0),
+                            state.configuration.registrations.is_empty()
+                                || (state.configuration.paused && state.disk_bytes == 0),
                         )),
                 )
             })
@@ -394,7 +425,7 @@ impl Explorer {
     fn index_location(
         &self,
         state: &State,
-        loc: &Status,
+        loc: Status<'_>,
         layout: Layout<'_>,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
@@ -403,14 +434,15 @@ impl Explorer {
         let key = loc.id;
         let section = IndexSection::Location(key);
         let expanded = self.settings.index_page.expanded.contains(&section);
-        let active = loc.enabled && !state.paused;
-        let scan = scan(state, loc);
+        let active = loc.config.enabled && !state.configuration.paused;
+        let scan = scan(cx.global::<Service>(), loc);
         let ready = active && scan.is_none();
         let wide = layout.width >= px(620.) * p.zoom;
         let (status, details) = summary(state, loc, scan, locale);
-        let policy = refresh_label(loc.refresh, locale);
+        let policy = refresh_label(loc.refresh(), locale);
         let success = loc
-            .success()
+            .report
+            .last_success_unix_ms
             .and_then(region::date_time)
             .map(|time| text::index_last(locale, time));
         let explanation = [
@@ -431,12 +463,12 @@ impl Explorer {
         } else {
             INSET
         };
-        let name = crate::view::label(&loc.root);
-        let location = Caption::IndexLocation.folder(&loc.root, name, self, p);
+        let name = crate::view::label(loc.root);
+        let location = Caption::IndexLocation.folder(loc.root, name, self, p);
         let status = horizontal()
             .items_start()
             .gap(INSET)
-            .text_color(if ready && loc.problem().is_some() {
+            .text_color(if ready && loc.problem.is_some() {
                 p.error
             } else {
                 p.ink
@@ -500,15 +532,15 @@ impl Explorer {
                     .tooltip(sync)
                     .accessibility_label(format!("{sync}  {}", loc.root.display()))
                     .disabled(!ready)
-                    .on_click(
-                        cx.listener(move |_, _, _, cx| Service::send(cx, Command::Sync(key))),
-                    ),
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        submit_index(cx, command::location(key, Edit::Sync(Default::default())))
+                    })),
             )
             .child(
-                Switch::new("index-enabled", loc.enabled)
+                Switch::new("index-enabled", loc.config.enabled)
                     .accessibility_label(loc.root.to_string_lossy().into_owned())
                     .on_change(cx.listener(move |_, &enabled, _, cx| {
-                        Service::send(cx, Command::Enable(key, enabled))
+                        submit_index(cx, command::location(key, Edit::Enable(enabled)))
                     })),
             );
         setting_item(self.settings.index_page.panel(section), p)
@@ -517,7 +549,8 @@ impl Explorer {
             .child(row)
             .when(expanded, |body| {
                 let next = loc
-                    .next_scan
+                    .report
+                    .next_scan_unix_ms
                     .and_then(region::date_time)
                     .map(|time| text::index_next(locale, time));
                 let times = [success.filter(|_| !wide), next.filter(|_| active)]
@@ -565,7 +598,7 @@ impl Explorer {
 
     fn location_policy(
         &self,
-        loc: &Status,
+        loc: Status<'_>,
         revision: u64,
         layout: Layout<'_>,
         cx: &Context<Self>,
@@ -573,7 +606,7 @@ impl Explorer {
         let p = layout.p;
         let locale = self.locale;
         let key = loc.id;
-        let refresh = loc.refresh;
+        let refresh = loc.refresh();
         let target = editor::Target::from(loc);
         let schedule = layout.choice(
             ("index-schedule", text::INDEX_SCHEDULE),
@@ -594,17 +627,17 @@ impl Explorer {
                         return;
                     }
                 };
-                Service::send(
+                submit_index(
                     cx,
-                    Command::At(
+                    command::at(
                         revision,
-                        Box::new(Command::Refresh(
+                        command::location(
                             key,
-                            IndexRefreshPolicy {
+                            Edit::Refresh(IndexRefreshPolicy {
                                 schedule: Some(schedule),
                                 ..refresh
-                            },
-                        )),
+                            }),
+                        ),
                     ),
                 )
             },
@@ -619,14 +652,14 @@ impl Explorer {
                 None,
                 Switch::new("index-watch", refresh.watch_changes).on_change(cx.listener(
                     move |_, &watch_changes, _, cx| {
-                        Service::send(
+                        submit_index(
                             cx,
-                            Command::Refresh(
+                            command::location(
                                 key,
-                                IndexRefreshPolicy {
+                                Edit::Refresh(IndexRefreshPolicy {
                                     watch_changes,
                                     ..refresh
-                                },
+                                }),
                             ),
                         )
                     },
@@ -637,9 +670,11 @@ impl Explorer {
             .child(switch_row(
                 locale.text(text::INDEX_RETAIN),
                 None,
-                Switch::new("index-retain", loc.retain).on_change(cx.listener(
-                    move |_, &keep, _, cx| Service::send(cx, Command::Retain(key, keep)),
-                )),
+                Switch::new("index-retain", loc.config.retain_when_disconnected).on_change(
+                    cx.listener(move |_, &keep, _, cx| {
+                        submit_index(cx, command::location(key, Edit::Retain(keep)))
+                    }),
+                ),
                 p,
             ))
     }
@@ -653,27 +688,27 @@ enum Scan {
 
 // Keep watch updates out of the settings progress UI without changing how
 // search and storage operations determine whether a worker is active.
-fn scan(state: &State, loc: &Status) -> Option<Scan> {
-    if loc.refreshing {
+fn scan(service: &Service, loc: Status<'_>) -> Option<Scan> {
+    if loc.report.refreshing {
         return None;
     }
-    state
+    service
         .progress(loc.id)
         .map(Scan::Reading)
-        .or_else(|| loc.queued.then_some(Scan::Queued))
+        .or_else(|| loc.report.queued.then_some(Scan::Queued))
 }
 
 fn summary(
     state: &State,
-    loc: &Status,
+    loc: Status<'_>,
     scan: Option<Scan>,
     locale: Locale,
 ) -> (String, Option<String>) {
     let status_only = |key| (locale.text(key).to_owned(), None);
-    if !loc.enabled {
+    if !loc.config.enabled {
         return status_only(text::INDEX_INACTIVE);
     }
-    if state.paused {
+    if state.configuration.paused {
         return status_only(text::INDEX_PAUSED);
     }
     if let Some(Scan::Reading(count)) = scan {
@@ -685,14 +720,14 @@ fn summary(
     if matches!(scan, Some(Scan::Queued)) {
         return status_only(text::INDEX_QUEUED);
     }
-    if let Some(error) = loc.problem() {
+    if let Some(error) = loc.problem {
         return status_only(problem(error));
     }
-    if !loc.verified() {
+    let Some(count) = loc.report.verified_count else {
         return status_only(text::INDEX_MANUAL_IDLE);
-    }
-    let count = items(locale, loc.count());
-    if loc.refresh.watch_changes && !loc.watching {
+    };
+    let count = items(locale, count as usize);
+    if loc.refresh().watch_changes && !loc.report.watching {
         return (locale.text(text::INDEX_NO_WATCH).to_owned(), Some(count));
     }
     (count, None)

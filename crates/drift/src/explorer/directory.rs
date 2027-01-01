@@ -29,9 +29,9 @@ impl Explorer {
         }
         view.waiting_for_folder = false;
         view.folder_key = key;
+        // start_request resets the listing on navigation. On a reload keep
+        // the identity-keyed sizes for the old rows and all incoming batches.
         view.usage_read = None;
-        view.usage_source = None;
-        view.indexed_sizes = Default::default();
         view.sort = self.settings.sort_for(&view.folder_key);
         view.capture_sizes(&self.folder_sizes);
         view.visit_started = None;
@@ -174,6 +174,10 @@ impl Explorer {
             let finished = complete || payload.is_err();
             if payload.is_err() {
                 view.cancel_restore();
+                view.usage_read = None;
+                view.usage_source = None;
+                view.indexed_sizes = Default::default();
+                view.size_order = Default::default();
             }
             view.set_rows(payload.map(|(rows, _)| rows).unwrap_or_default(), id, cx);
             if complete && view.reveal.is_none() {
@@ -196,6 +200,7 @@ impl Explorer {
             }
             if finished {
                 self.plan_checks(cx);
+                cx.emit(super::ListingEvent::DirectoryPublished(id));
             }
             cx.notify();
         }
@@ -228,11 +233,13 @@ impl Explorer {
                     && view.sort == snapshot.sort
                 {
                     view.sorting = None;
-                    view.set_rows(sorted, id, cx);
-                    if !snapshot.matches(&view.directory_order()) {
+                    if snapshot.matches(&view.directory_order()) {
+                        view.set_rows(sorted, id, cx);
+                        cx.notify();
+                    } else {
+                        // A newer size snapshot already superseded this order.
                         this.resort(id, cx);
                     }
-                    cx.notify();
                 }
             });
         }));

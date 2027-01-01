@@ -48,7 +48,7 @@ use crate::{
 #[derive(Clone)]
 pub enum Target {
     Entry(Arc<crate::listing::Row>),
-    Result(usize),
+    Result(Arc<crate::listing::Row>),
     Place {
         root: bool,
         id: gpui_kit::SharedString,
@@ -128,24 +128,48 @@ pub(crate) fn builtins() -> impl Iterator<Item = Message> {
         ])
 }
 
-fn local_actions(kind: MenuKind, pinned: Option<bool>) -> Vec<(Message, Command)> {
-    let mut actions = match kind {
-        MenuKind::Background => vec![(text::MENU_REFRESH, Command::Refresh)],
-        MenuKind::Folder => vec![
-            (text::MENU_OPEN, Command::Open),
-            (text::MENU_OPEN_TAB, Command::OpenTab),
-            (text::MENU_ANALYZE, Command::Analyze),
-        ],
-        MenuKind::File => vec![(text::MENU_OPEN, Command::Open)],
-        MenuKind::Selection => vec![],
-        MenuKind::Unspecified => return Vec::new(),
-    };
+fn local_actions(
+    kind: MenuKind,
+    pinned: Option<bool>,
+    directory: bool,
+    result: Option<&std::path::Path>,
+    targets: &[ItemTarget],
+) -> Vec<(Message, Command)> {
+    let mut actions = Vec::new();
+    match kind {
+        MenuKind::Folder | MenuKind::File => {
+            actions.push((text::MENU_OPEN, Command::Open));
+            if let Some(path) = result {
+                if platform::parent(path).is_some() {
+                    actions.push((text::MENU_REVEAL, Command::Reveal));
+                }
+            } else if kind == MenuKind::Folder {
+                actions.push((text::MENU_OPEN_TAB, Command::OpenTab));
+            }
+            if kind == MenuKind::Folder && directory {
+                actions.push((text::MENU_ANALYZE, Command::Analyze));
+            }
+        }
+        MenuKind::Background => actions.push((text::MENU_REFRESH, Command::Refresh)),
+        MenuKind::Selection => {
+            if targets
+                .iter()
+                .any(|t| t.kind() == drift_core::v1::ItemKind::Folder)
+            {
+                actions.push((text::MENU_ANALYZE, Command::Analyze));
+            }
+        }
+        MenuKind::Unspecified => return actions,
+    }
     if let Some(pinned) = pinned {
         actions.push(if pinned {
             (text::MENU_UNPIN, Command::Unpin)
         } else {
             (text::MENU_PIN, Command::Pin)
         });
+    }
+    if kind == MenuKind::Background && directory {
+        actions.push((text::MENU_ANALYZE_HERE, Command::Analyze));
     }
     actions
 }
@@ -154,7 +178,61 @@ pub(crate) fn popup(window: &Window, cx: &App, menu: PopupMenu) -> PopupMenu {
     MenuSize::root(window, cx, px(0.), std::iter::empty()).apply(menu)
 }
 
-pub struct MenuSession {
+// Only this module installs a popup or grants access to its actions.
+// Retiring the session drops its provider subscriptions and pending reads.
+#[derive(Default)]
+pub(crate) struct WindowMenu {
+    current: Option<MenuSession>,
+}
+
+impl WindowMenu {
+    pub(crate) fn active(&self) -> Option<&MenuSession> {
+        self.current.as_ref()
+    }
+
+    pub(crate) fn is_open(&self) -> bool {
+        self.current.is_some()
+    }
+
+    fn owns(&self, id: gpui_kit::EntityId) -> bool {
+        self.active().is_some_and(|s| s.view.entity_id() == id)
+    }
+
+    pub(crate) fn retire(&mut self) {
+        self.current = None;
+    }
+
+    pub(crate) fn retire_rows(&mut self, removed: impl Fn(u64) -> bool) {
+        if self.active().is_some_and(|m| m.targets_row(removed)) {
+            self.retire();
+        }
+    }
+
+    // A search observation may move all targets together. Only a menu
+    // bound to the complete prior selection can follow that restoration.
+    pub(crate) fn selected_rows(&mut self, selection: &[u64]) -> Option<MenuRows<'_>> {
+        self.current
+            .as_mut()?
+            .row_targets
+            .as_deref_mut()
+            .filter(|rows| !rows.is_empty() && *rows == selection)
+            .map(MenuRows)
+    }
+}
+
+pub(crate) struct MenuRows<'a>(&'a mut [u64]);
+
+impl MenuRows<'_> {
+    pub(crate) fn restore(self, ordinals: &[u64]) -> bool {
+        if self.0.len() != ordinals.len() {
+            return false;
+        }
+        self.0.copy_from_slice(ordinals);
+        true
+    }
+}
+
+pub(crate) struct MenuSession {
     pub view: gpui_kit::AnyView,
     pub position: Point<Pixels>,
     row_targets: Option<Vec<u64>>,
@@ -166,12 +244,6 @@ pub struct MenuSession {
 }
 
 impl MenuSession {
-    pub(crate) fn rows_matching_selection(&mut self, selection: &[u64]) -> Option<&mut [u64]> {
-        self.row_targets
-            .as_deref_mut()
-            .filter(|rows| !rows.is_empty() && *rows == selection)
-    }
-
     pub(crate) fn targets_row(&self, matches: impl Fn(u64) -> bool) -> bool {
         self.row_targets
             .as_ref()
@@ -247,11 +319,7 @@ impl Selection {
 
     fn run(&self, command: Command, window: &mut Window, cx: &mut App) {
         let _ = self.owner.update(cx, |this, cx| {
-            if !this
-                .menu_session
-                .as_ref()
-                .is_some_and(|m| m.view.entity_id() == self.menu.entity_id())
-            {
+            if !this.menu.owns(self.menu.entity_id()) {
                 return;
             }
             // Enqueue a preview click before releasing the menu's reply receiver.
@@ -438,7 +506,8 @@ impl Explorer {
         cx: &mut Context<Self>,
     ) {
         let Some(session) = self
-            .menu_session
+            .menu
+            .current
             .as_mut()
             .filter(|s| s.view.entity_id() == selection.menu.entity_id())
         else {
@@ -513,7 +582,7 @@ impl Explorer {
     }
 
     fn close_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(session) = self.menu_session.take() {
+        if let Some(session) = self.menu.current.take() {
             if session.focus.contains_focused(window, cx) || window.focused(cx).is_none() {
                 session.return_focus.focus(window, cx);
             }
@@ -571,8 +640,13 @@ impl Explorer {
                         MenuKind::File
                     }
                 }
-                Target::Result(index) => {
-                    let Some(hit) = view.result_hit(index as u64).filter(|hit| hit.path == path)
+                Target::Result(ref row) => {
+                    if let Some(search) = view.search()
+                        && !search.displays(row)
+                    {
+                        return;
+                    }
+                    let Some(hit) = view.result_hit(row.ordinal).filter(|hit| hit.path == path)
                     else {
                         return;
                     };
@@ -581,8 +655,8 @@ impl Explorer {
                     } else {
                         MenuKind::File
                     };
-                    if !view.selection.contains(index as u64) {
-                        view.select(index as u64, false, false);
+                    if !view.selection.contains(row.ordinal) {
+                        view.select(row.ordinal, false, false);
                     }
                     if view.selection.ordinals.len() > 1 {
                         MenuKind::Selection
@@ -631,27 +705,6 @@ impl Explorer {
                 },
                 this.locale,
             );
-            let pinned = (matches!(kind, MenuKind::Folder | MenuKind::Background)
-                && this.tree.can_pin(&path))
-            .then_some(occurrence.is_some());
-            let can_cut = kind != MenuKind::Background && platform::mutable_items(&targets);
-            let mutable = can_cut && !matches!(target, Target::Place { root: true, .. });
-            let mut first = local_actions(kind, pinned);
-            if let Some(id) = occurrence
-                && let Some(item) = this.tree.shortcut_state().entry(id)
-                && this.tree.shortcut_state().can_group(item.parent, &[id])
-            {
-                if item.parent == 0 {
-                    first.push((text::WRAP_SECTION, Command::Wrap { id, section: true }));
-                }
-                first.push((text::WRAP_GROUP, Command::Wrap { id, section: false }));
-            }
-            if matches!(target, Target::Result(_)) && kind != MenuKind::Selection {
-                first.retain(|(_, cmd)| !matches!(cmd, Command::OpenTab));
-                if platform::parent(&path).is_some() {
-                    first.insert(1, (text::MENU_REVEAL, Command::Reveal));
-                }
-            }
             let mut groups = vec![];
             let mut replies = vec![];
             let mut failed = response.is_err();
@@ -673,19 +726,23 @@ impl Explorer {
                 }
                 content.actions
             });
+            let pinned = (matches!(kind, MenuKind::Folder | MenuKind::Background)
+                && this.tree.can_pin(&path))
+            .then_some(occurrence.is_some());
             let directory = path.is_absolute() && platform::server(&path).is_none();
-            if kind == MenuKind::Background && directory {
-                first.push((text::MENU_ANALYZE_HERE, Command::Analyze));
-            } else if kind == MenuKind::Selection
-                && targets
-                    .iter()
-                    .any(|t| t.kind() == drift_core::v1::ItemKind::Folder)
+            let result = matches!(target, Target::Result(_)).then_some(path.as_path());
+            let mut first = local_actions(kind, pinned, directory, result, &targets);
+            if let Some(id) = occurrence
+                && let Some(item) = this.tree.shortcut_state().entry(id)
+                && this.tree.shortcut_state().can_group(item.parent, &[id])
             {
-                first.push((text::MENU_ANALYZE, Command::Analyze));
+                if item.parent == 0 {
+                    first.push((text::WRAP_SECTION, Command::Wrap { id, section: true }));
+                }
+                first.push((text::WRAP_GROUP, Command::Wrap { id, section: false }));
             }
-            if kind == MenuKind::Folder && !directory {
-                first.retain(|(_, cmd)| !matches!(cmd, Command::Analyze));
-            }
+            let can_cut = kind != MenuKind::Background && platform::mutable_items(&targets);
+            let mutable = can_cut && !matches!(target, Target::Place { root: true, .. });
             let can_paste = matches!(kind, MenuKind::Folder | MenuKind::Background)
                 && directory
                 && this.can_paste();
@@ -783,11 +840,7 @@ impl Explorer {
                 &popup,
                 window,
                 |this, view, _: &DismissEvent, window, cx| {
-                    if this
-                        .menu_session
-                        .as_ref()
-                        .is_some_and(|m| m.view.entity_id() == view.entity_id())
-                    {
+                    if this.menu.owns(view.entity_id()) {
                         this.close_menu(window, cx);
                     }
                 },
@@ -798,7 +851,7 @@ impl Explorer {
                 .collect();
             let focus = popup.read(cx).focus_handle(cx);
             focus.focus(window, cx);
-            this.menu_session = Some(MenuSession {
+            this.menu.current = Some(MenuSession {
                 view: popup.into(),
                 position,
                 row_targets,

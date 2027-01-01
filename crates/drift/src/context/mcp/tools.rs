@@ -1,12 +1,15 @@
 //! Validate tool inputs off-thread. Apply one tab change, then wait for the
 //! same result that the explorer accepts. No duplicate query or scan.
 use super::{encode, invalid};
-use crate::listing::analysis::{Interruption, Observation, Progress};
-use crate::{explorer::Explorer, filesystem, listing::SnapshotId, search::SearchStart};
-use drift_core::v1::{AnalysisTargets, ItemTarget, ReplaceAnalysis};
+use crate::listing::analysis::{Interruption, Progress};
+use crate::{
+    explorer::{Explorer, TabExecution},
+    filesystem,
+};
 use drift_core::v1::{
-    Collection, DirectoryEntry, McpCall, McpProgress, ReplaceCollection, SearchError, TabRef,
-    event::Action, mcp_reply::Outcome,
+    AnalysisTargets, Collection, McpCall, McpProgress, SearchError, SetTab, TabRef, TabRun,
+    mcp_reply::Outcome,
+    set_tab::{Content, Listing},
 };
 use gpui_kit::{Context, Window};
 use serde_json::{Value, json};
@@ -69,16 +72,9 @@ pub(crate) fn busy() -> Outcome {
     failed("Too many Drift tools are running. No tab was changed.")
 }
 
-pub(crate) enum Prepared {
-    SetSearch(Option<TabRef>, String),
-    Usage(Option<TabRef>, Vec<ItemTarget>),
-    Collection(PreparedCollection),
-}
-
-pub(crate) struct PreparedCollection {
-    target: Option<TabRef>,
-    collection: Collection,
-    rows: Vec<(PathBuf, Option<i64>, DirectoryEntry)>,
+pub(crate) struct Prepared {
+    window: Option<String>,
+    request: SetTab,
 }
 
 pub(crate) fn prepare(call: McpCall) -> Result<Prepared, Outcome> {
@@ -99,6 +95,13 @@ pub(crate) fn prepare(call: McpCall) -> Result<Prepared, Outcome> {
         .get("id")
         .map(|v| v.as_str().and_then(TabRef::from_uri).ok_or_else(bad))
         .transpose()?;
+    let prepared = |content| Prepared {
+        request: SetTab {
+            tab_id: target.as_ref().map(|tab| tab.tab_id),
+            content: Some(content),
+        },
+        window: target.map(|tab| tab.window_id),
+    };
     if call.name == SET_SEARCH {
         let query = args
             .get("query")
@@ -108,7 +111,7 @@ pub(crate) fn prepare(call: McpCall) -> Result<Prepared, Outcome> {
             .filter(|q| !q.is_empty())
             .ok_or_else(bad)?
             .to_owned();
-        return Ok(Prepared::SetSearch(target, query));
+        return Ok(prepared(Content::Query(query)));
     }
     let title = if call.name == COLLECTION {
         let title = args.get("title").and_then(Value::as_str).ok_or_else(bad)?;
@@ -158,17 +161,18 @@ pub(crate) fn prepare(call: McpCall) -> Result<Prepared, Outcome> {
                 path.file_name().unwrap_or(path.as_os_str()),
                 Some(metadata),
             );
-            rows.push((path, None, record));
+            rows.push(record);
         }
     }
     let Some(title) = title else {
-        return Ok(Prepared::Usage(target, items));
+        return Ok(prepared(Content::Analysis(AnalysisTargets {
+            folders: items,
+        })));
     };
-    Ok(Prepared::Collection(PreparedCollection {
-        target,
-        collection: Collection { title, items },
-        rows,
-    }))
+    Ok(prepared(Content::Listing(Listing {
+        collection: Some(Collection { title, items }),
+        entries: rows,
+    })))
 }
 
 fn result(value: Value, error: bool) -> Outcome {
@@ -177,35 +181,22 @@ fn result(value: Value, error: bool) -> Outcome {
     ))
 }
 
-pub(crate) enum Operation {
-    Ready(Outcome),
-    Usage {
-        tab_id: u64,
-        request_id: u64,
-        uri: String,
-        count: usize,
-        observation: Observation,
-    },
-    Search {
-        tab_id: u64,
-        query_id: u64,
-        uri: String,
-        query: String,
-        first: async_channel::Receiver<crate::search::FirstPage>,
-    },
+pub(crate) struct Operation {
+    pub uri: String,
+    pub execution: TabExecution,
 }
 
 #[derive(Clone, Copy)]
 pub(crate) enum Target {
-    Search { tab_id: u64, query_id: u64 },
-    Usage { tab_id: u64, request_id: u64 },
+    Search(TabRun),
+    Analysis(TabRun),
 }
 
 impl Target {
     pub(crate) fn cancel(self, view: &mut Explorer, cx: &mut Context<Explorer>) {
         match self {
-            Self::Search { tab_id, query_id } => view.cancel_search(tab_id, query_id, cx),
-            Self::Usage { tab_id, request_id } => view.cancel_analysis(tab_id, request_id, cx),
+            Self::Search(run) => view.cancel_search(run.tab_id, run.generation, cx),
+            Self::Analysis(run) => view.cancel_analysis(run.tab_id, run.generation, cx),
         }
     }
 }
@@ -232,35 +223,28 @@ fn completed(mut response: Value, execution: Option<Result<usize, &'static str>>
 
 impl Operation {
     pub(crate) fn target(&self) -> Option<Target> {
-        match self {
-            Self::Ready(_) => None,
-            Self::Search {
-                tab_id, query_id, ..
-            } => Some(Target::Search {
-                tab_id: *tab_id,
-                query_id: *query_id,
-            }),
-            Self::Usage {
-                tab_id, request_id, ..
-            } => Some(Target::Usage {
-                tab_id: *tab_id,
-                request_id: *request_id,
-            }),
+        match &self.execution {
+            TabExecution::Search { run, .. } => Some(Target::Search(*run)),
+            TabExecution::Analysis { run, .. } => Some(Target::Analysis(*run)),
+            TabExecution::Collection { .. } => None,
         }
     }
 
     pub(crate) async fn finish(self) -> Outcome {
-        match self {
-            Self::Ready(outcome) => outcome,
-            Self::Search {
-                uri,
-                query,
-                query_id,
-                first,
-                ..
-            } => {
+        let Self { uri, execution } = self;
+        match execution {
+            TabExecution::Collection { run, title, count } => result(
+                json!({
+                    "id":uri, "status":"ready", "itemsUri":super::items::link(&uri, run.generation, 0),
+                    "title":title, "count":count
+                }),
+                false,
+            ),
+            TabExecution::Search { run, query, first } => {
                 let page = first.recv().await.ok();
-                let generation = page.as_ref().map_or(query_id, |p| p.query_id);
+                // An index refresh can advance the accepted page's generation.
+                // Cancellation still belongs to the original run.
+                let generation = page.as_ref().map_or(run.generation, |p| p.query_id);
                 let items = super::items::link(&uri, generation, 0);
                 let execution = page.map(|page| {
                     page.result.map_err(|e| match e {
@@ -270,14 +254,12 @@ impl Operation {
                 });
                 completed(json!({"id":uri,"query":query,"itemsUri":items}), execution)
             }
-            Self::Usage {
-                uri,
+            TabExecution::Analysis {
+                run,
                 count,
-                request_id,
                 observation,
-                ..
             } => {
-                let items = super::items::link(&uri, request_id, 0);
+                let items = super::items::link(&uri, run.generation, 0);
                 let execution = observation.completion.recv().await.ok().map(|result| {
                     result.map_err(|e| match e {
                         Interruption::Failed => "analysis_failed",
@@ -292,15 +274,15 @@ impl Operation {
     /// Run on the worker. Completion wakes immediately, independent of the
     /// rate limit on progress messages and disconnect checks.
     pub(crate) async fn respond(self, mut pipe: drift_ipc::Reply) -> Option<Target> {
-        let updates = match &self {
-            Self::Ready(_) => {
+        let updates = match &self.execution {
+            TabExecution::Collection { .. } => {
                 let _ = pipe.send_mcp(self.finish().await);
                 return None;
             }
-            Self::Usage {
+            TabExecution::Analysis {
                 count, observation, ..
             } => Some((*count, observation.progress.clone())),
-            Self::Search { .. } => None,
+            TabExecution::Search { .. } => None,
         };
         let target = self.target();
         let reply = smol::future::or(async { Some(self.finish().await) }, async {
@@ -379,165 +361,21 @@ impl Prepared {
         view: &mut Explorer,
         w: &mut Window,
         cx: &mut Context<Explorer>,
-    ) -> Operation {
-        match self {
-            Self::Collection(c) => Operation::Ready(c.apply(view, w, cx)),
-            Self::Usage(target, folders) => {
-                let count = folders.len();
-                let id = if let Some(target) = target {
-                    if target.window_id != view.window_id
-                        || view
-                            .replace_analysis(
-                                ReplaceAnalysis {
-                                    tab_id: target.tab_id,
-                                    folders,
-                                },
-                                cx,
-                            )
-                            .is_none()
-                    {
-                        return Operation::Ready(unavailable());
-                    }
-                    target.tab_id
-                } else {
-                    let previous = view.tabs.active_id();
-                    view.dispatch(Action::OpenAnalysis(AnalysisTargets { folders }), w, cx);
-                    if previous == view.tabs.active_id() {
-                        return Operation::Ready(unavailable());
-                    }
-                    view.tabs.active_id()
-                };
-                let uri = TabRef {
-                    window_id: view.window_id.clone(),
-                    tab_id: id,
-                }
-                .uri();
-                let Some(analysis) = view
-                    .tabs
-                    .listing_mut(id)
-                    .and_then(|l| l.analysis_mut())
-                    .filter(|a| a.running())
-                else {
-                    return Operation::Ready(unavailable());
-                };
-                Operation::Usage {
-                    tab_id: id,
-                    request_id: analysis.request_id(),
-                    uri,
-                    count,
-                    observation: analysis.observe(),
-                }
-            }
-            Self::SetSearch(target, query) => {
-                if view.host.search.is_none() {
-                    return Operation::Ready(failed("Search unavailable"));
-                }
-                let id = if let Some(target) = target {
-                    if target.window_id != view.window_id
-                        || view
-                            .tabs
-                            .state()
-                            .tab(target.tab_id)
-                            .and_then(|t| t.search())
-                            .is_none()
-                    {
-                        return Operation::Ready(unavailable());
-                    }
-                    target.tab_id
-                } else {
-                    let previous = view.tabs.active_id();
-                    view.dispatch(Action::OpenSearch(Default::default()), w, cx);
-                    if previous == view.tabs.active_id() {
-                        return Operation::Ready(unavailable());
-                    }
-                    view.tabs.active_id()
-                };
-                if let Some(field) = view.tabs.listing(id).and_then(|v| v.field.as_ref()) {
-                    field
-                        .input
-                        .update(cx, |input, cx| input.set_value(query.clone(), w, cx));
-                }
-                view.start_search_in(id, SearchStart::Input(query.clone()), cx);
-                view.remember_tabs(cx);
-                let uri = TabRef {
-                    window_id: view.window_id.clone(),
-                    tab_id: id,
-                }
-                .uri();
-                let (tab, listing) = view.tabs.pair_mut(id).expect("search tab");
-                let session = tab.search().expect("search session");
-                if session.query != query
-                    || !matches!(
-                        session.load,
-                        Some(drift_core::v1::search_session::Load::Pending(_))
-                    )
-                {
-                    return Operation::Ready(unavailable());
-                }
-                let first = listing
-                    .source
-                    .search_mut()
-                    .expect("search listing")
-                    .first_result(session.query_id);
-                Operation::Search {
-                    tab_id: id,
-                    query_id: session.query_id,
-                    uri,
-                    query,
-                    first,
-                }
-            }
+    ) -> Result<Operation, Outcome> {
+        if self.window.is_some_and(|window| window != view.window_id) {
+            return Err(unavailable());
         }
-    }
-}
-
-impl PreparedCollection {
-    pub(crate) fn apply(
-        self,
-        view: &mut Explorer,
-        w: &mut Window,
-        cx: &mut Context<Explorer>,
-    ) -> Outcome {
-        let id = if let Some(target) = self.target {
-            if target.window_id != view.window_id
-                || view
-                    .tabs
-                    .replace_collection(ReplaceCollection {
-                        tab_id: target.tab_id,
-                        collection: Some(self.collection),
-                    })
-                    .is_none()
-            {
-                return unavailable();
-            }
-            if view.tabs.active_id() == target.tab_id {
-                view.retire_listing_inputs();
-            }
-            target.tab_id
-        } else {
-            let previous = view.tabs.active_id();
-            view.dispatch(Action::OpenCollection(self.collection), w, cx);
-            if previous == view.tabs.active_id() {
-                return unavailable();
-            }
-            view.tabs.active_id()
-        };
-        let (tab, listing) = view.tabs.pair_mut(id).expect("applied collection");
-        let session = tab.collection().expect("collection session");
-        let collection = session.collection.as_ref().expect("validated collection");
-        listing.scroll = Default::default();
-        listing.set_details(SnapshotId::Query(session.generation), self.rows.into_iter());
-        if listing.filter().is_some() {
-            let rows = std::mem::take(&mut listing.rows);
-            listing.set_rows(rows, id, cx);
-        }
+        let execution = view
+            .set_tab(self.request, w, cx)
+            .map_err(|reason| match reason {
+                drift_core::v1::Outcome::SearchUnavailable => failed("Search unavailable"),
+                _ => unavailable(),
+            })?;
         let uri = TabRef {
             window_id: view.window_id.clone(),
-            tab_id: id,
+            tab_id: execution.run().tab_id,
         }
         .uri();
-        let value = json!({"id":uri,"status":"ready","itemsUri":super::items::link(&uri,session.generation,0),"title":collection.title,"count":collection.items.len()});
-        cx.notify();
-        result(value, false)
+        Ok(Operation { uri, execution })
     }
 }

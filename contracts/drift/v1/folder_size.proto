@@ -94,6 +94,44 @@ message ReadAnalysisPage {
   uint32 limit = 5;
 }
 
+// One live detail read for an existing analysis. The scope is unique within
+// the tab and must match both the analysis and the selected folder.
+message AnalysisFolderRef {
+  uint64 request_id = 1;
+  uint32 target_index = 2;
+  uint64 folder_id = 3;
+}
+
+message ReadAnalysisFiles {
+  AnalysisFolderRef scope = 1;
+  PathValue path = 2; // Absolute. The directory object must still match.
+  bytes directory_object_id = 3;
+  IndexRevision revision = 4; // Optional. Prefer this exact generation.
+  FolderTotals direct = 5; // Required. Never overwrite the offline totals.
+}
+
+message AnalysisFile {
+  PathValue name = 1; // One original path component, not an operation target.
+  optional uint64 logical_bytes = 2;
+  bool hidden = 3;
+}
+
+message AnalysisFilesResult {
+  AnalysisFolderRef scope = 1;
+  message Files { repeated AnalysisFile entries = 1; }
+  message Failure {
+    oneof reason {
+      Empty changed = 1; // Different object, file count or byte total.
+      DirectoryError read = 2;
+      Empty invalid_request = 3;
+    }
+  }
+  oneof outcome {
+    Files files = 2; // A complete list or no list at all.
+    Failure failed = 3;
+  }
+}
+
 // Reading memory cannot report a disconnected volume or an OS access error.
 enum AnalysisReadError {
   ANALYSIS_READ_ERROR_UNSPECIFIED = 0;

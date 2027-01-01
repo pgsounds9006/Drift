@@ -1,4 +1,5 @@
 use super::*;
+use crate::tests::memory_mib;
 use drift_core::v1::{
     FolderSizePage, FolderSizeRequest, IndexOmission, IndexSearchRequest, SearchError, SearchPage,
     SearchRequest, folder_size_result::Outcome, search_request::Order,
@@ -693,6 +694,60 @@ fn measured(root: &Path) -> (FolderSizePage, Vec<drift_core::v1::FolderMeasureme
 }
 
 #[test]
+fn analysis_detail_rejects_relative_paths_and_retains_native_names() {
+    use analysis::files::{self, Failure};
+    use std::os::windows::ffi::OsStringExt;
+    let scope = files::Scope {
+        request_id: 1,
+        ..Default::default()
+    };
+    let request = files::Request {
+        scope: Some(scope),
+        path: Some(value(Path::new("relative"))),
+        directory_object_id: vec![7],
+        revision: None,
+        direct: Some(drift_core::v1::FolderTotals {
+            files: 1,
+            ..Default::default()
+        }),
+    };
+    let error = files::start(request.clone(), None)
+        .recv_blocking()
+        .unwrap()
+        .into_files(&request)
+        .unwrap_err();
+    assert!(matches!(error, Failure::InvalidRequest(_)));
+    let original = std::ffi::OsString::from_wide(&[0xd800, 65]);
+    let row = files::File {
+        name: Some(platform::encode(&original)),
+        logical_bytes: Some(0),
+        hidden: true,
+    };
+    let valid = files::Request {
+        path: Some(value(Path::new(r"C:\example"))),
+        ..request
+    };
+    for name in [
+        platform::encode(r"..\other".as_ref()),
+        platform::encode(r"C:\other".as_ref()),
+        platform::encode("..".as_ref()),
+        drift_core::v1::path_value::Representation::Octets(vec![65]).into(),
+    ] {
+        let reply = valid.listed(vec![files::File {
+            name: Some(name),
+            ..row.clone()
+        }]);
+        assert!(matches!(
+            files::checked(&valid, reply),
+            Err(Failure::InvalidRequest(_))
+        ));
+    }
+    let rows = files::checked(&valid, valid.listed(vec![row])).unwrap();
+    assert_eq!(&*files::name(&rows[0]), original.as_os_str());
+    assert!(rows[0].hidden);
+}
+
+#[test]
 fn captured_analysis_keeps_one_generation_and_pages_without_the_source() {
     use drift_core::v1::{
         AnalysisResult, AnalyzeFolders, ReadAnalysisPage, folder_analysis_event::Update,
@@ -737,33 +792,44 @@ fn captured_analysis_keeps_one_generation_and_pages_without_the_source() {
     let folder = root.join("one/two");
     let read = |tree: &drift_core::v1::AnalysisRoot| {
         let node = &tree.nodes[2];
-        let request = analysis::files::Request {
-            path: folder.clone(),
-            object: node.directory_object_id.clone(),
-            revision: tree.revision.clone(),
-            totals: node.size.as_ref().unwrap().direct.unwrap(),
+        let scope = analysis::files::Scope {
+            request_id: 1,
+            target_index: 0,
+            folder_id: 2,
         };
-        assert!(!request.object.is_empty());
-        analysis::files::start(request, Some(source.clone()))
+        let request = analysis::files::Request {
+            scope: Some(scope),
+            path: Some(crate::platform::encode(folder.as_os_str())),
+            directory_object_id: node.directory_object_id.clone(),
+            revision: tree.revision.clone(),
+            direct: node.size.as_ref().unwrap().direct,
+        };
+        assert!(!request.directory_object_id.is_empty());
+        let reply = analysis::files::start(request.clone(), Some(source.clone()))
             .recv_blocking()
-            .unwrap()
+            .unwrap();
+        analysis::files::checked(&request, reply)
     };
     let detail = read(&direct).unwrap();
     assert_eq!(detail.len(), 1);
-    assert_eq!(detail[0].name, "file");
-    assert_eq!(detail[0].bytes, Some(23));
+    assert_eq!(&*analysis::files::name(&detail[0]), "file");
+    assert_eq!(detail[0].logical_bytes, Some(23));
     fs::write(folder.join("file"), [0; 24]).unwrap();
     assert_eq!(
         read(&direct).unwrap_err(),
-        analysis::files::Failure::Changed
+        analysis::files::Failure::Changed(Default::default())
     );
     fs::rename(&folder, root.join("old")).unwrap();
-    assert_eq!(read(&indexed).unwrap()[0].bytes, Some(23));
+    assert_eq!(
+        read(&direct).unwrap_err(),
+        analysis::files::Failure::Read(DirectoryError::NotFound.into())
+    );
+    assert_eq!(read(&indexed).unwrap()[0].logical_bytes, Some(23));
     fs::create_dir(&folder).unwrap();
     fs::write(folder.join("other"), [1; 23]).unwrap();
     assert_eq!(
         read(&direct).unwrap_err(),
-        analysis::files::Failure::Changed
+        analysis::files::Failure::Changed(Default::default())
     );
     drop(source);
     drop(dir);
@@ -930,26 +996,6 @@ fn manual_analysis_isolates_failures_and_keeps_the_original_target_indices() {
     assert_eq!(root.direct.unwrap().logical_bytes, 0);
     assert_eq!(root.subtree.unwrap().logical_bytes, 11);
     assert!(reply.recv_blocking().is_err());
-}
-
-fn memory_mib() -> (f64, f64, f64) {
-    use windows::Win32::System::{
-        ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX},
-        Threading::GetCurrentProcess,
-    };
-    let mut counters = PROCESS_MEMORY_COUNTERS_EX::default();
-    let len = size_of_val(&counters) as u32;
-    // SAFETY: the process pseudo-handle stays valid and the extended
-    // counters struct is writable through the full requested length.
-    unsafe {
-        GetProcessMemoryInfo(GetCurrentProcess(), (&raw mut counters).cast(), len).unwrap();
-    }
-    let mib = |bytes: usize| bytes as f64 / (1024.0 * 1024.0);
-    (
-        mib(counters.PrivateUsage),
-        mib(counters.WorkingSetSize),
-        mib(counters.PeakWorkingSetSize),
-    )
 }
 
 #[test]

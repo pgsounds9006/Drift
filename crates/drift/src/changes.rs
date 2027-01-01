@@ -254,16 +254,11 @@ impl Explorer {
         if !removed.is_empty() && active {
             self.rename.retire_rows(|n| removed.contains(&n));
             self.gesture.forget(removed);
-            if self
-                .menu_session
-                .as_ref()
-                .is_some_and(|menu| menu.targets_row(|n| removed.contains(&n)))
-            {
-                self.menu_session = None;
-            }
+            self.menu.retire_rows(|n| removed.contains(&n));
         }
         view.publish(merged);
         self.plan_checks(cx);
+        cx.emit(crate::explorer::ListingEvent::DirectoryPublished(id));
         cx.notify();
     }
 }

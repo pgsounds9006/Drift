@@ -3,6 +3,7 @@
 pub(crate) mod analysis;
 use drift_index::{Engine, NameFilter, Search, checkpoint};
 mod collect;
+mod diagnostics;
 pub(crate) mod manager;
 mod query;
 #[cfg(test)]
@@ -33,11 +34,37 @@ use std::{
 type Id = u64;
 
 fn name(entry: &IndexedEntry) -> Cow<'_, OsStr> {
-    let value = entry.name.as_ref().unwrap();
+    component(entry.name.as_ref().unwrap())
+}
+
+fn component(value: &PathValue) -> Cow<'_, OsStr> {
     match value.representation.as_ref().unwrap() {
         Representation::Text(text) => Cow::Borrowed(OsStr::new(text)),
         _ => Cow::Owned(platform::decode(value).unwrap()),
     }
+}
+
+// One canonical native filename. Keep the text fast path allocation-free
+// when checking a large directory or a restored index.
+fn valid_component(value: &PathValue) -> bool {
+    value.valid() && native_component(value)
+}
+
+// The common contract has already checked the PathValue encoding.
+fn native_component(value: &PathValue) -> bool {
+    let name = match value.representation.as_ref() {
+        Some(Representation::Text(text)) => Cow::Borrowed(OsStr::new(text)),
+        _ => {
+            let Some(native) = platform::decode(value) else {
+                return false;
+            };
+            if platform::encode(&native) != *value {
+                return false;
+            }
+            Cow::Owned(native)
+        }
+    };
+    matches!(Path::new(&name).components().next(), Some(Component::Normal(part)) if part == name)
 }
 
 fn absolute(value: &PathValue) -> Option<PathBuf> {
@@ -49,6 +76,7 @@ fn absolute(value: &PathValue) -> Option<PathBuf> {
 pub(super) struct Progress {
     pub cancelled: AtomicBool,
     pub seen: AtomicUsize,
+    diagnostics: diagnostics::Diagnostics,
 }
 
 impl Progress {
@@ -175,16 +203,9 @@ impl LocalIndex {
         identity: &[u8],
         recheck: bool,
     ) -> Result<Option<i64>, checkpoint::Error> {
-        fn valid(value: &PathValue) -> bool {
-            let Some(component) = platform::decode(value) else {
-                return false;
-            };
-            matches!(Path::new(&component).components().next(), Some(Component::Normal(part)) if part == component)
-                && platform::encode(&component) == *value
-        }
         let cancel = self.progress.as_ref().map(|p| &p.cancelled);
         let saved = if recheck {
-            db.recheck(&self.request, identity, cancel, valid)?
+            db.recheck(&self.request, identity, cancel, valid_component)?
         } else {
             db.restore(&self.request, identity, cancel)?
         };
@@ -195,7 +216,7 @@ impl LocalIndex {
             || (!recheck
                 && engine
                     .entries()
-                    .any(|row| !row.name.as_ref().is_some_and(valid)))
+                    .any(|row| !row.name.as_ref().is_some_and(valid_component)))
         {
             return Err(checkpoint::Error::Corrupt);
         }

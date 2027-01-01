@@ -414,6 +414,8 @@ trash-busy = 진행 중인 파일 작업이 끝난 후 복원해 주세요
 folder-created = 새 폴더를 만들었습니다
 move-cancelled = 이동이 취소됐습니다
 copy-cancelled = 복사가 취소됐습니다
+transfer-cancelled = 전송이 취소됐습니다
+transfer-done = 전송 작업이 끝났습니다
 move-done = 이동 작업이 끝났습니다
 copy-operation-done = 복사 작업이 끝났습니다
 
@@ -626,6 +628,7 @@ index-clear-hint = 색인 수집을 일시 중지합니다. 원본 파일과 등
 index-invalid = 등록할 수 없는 위치입니다. 제외할 때는 등록한 위치 안의 하위 폴더를 선택하세요.
 index-overlap = 기존 범위와 겹칩니다. 서로 포함되지 않는 폴더를 선택하세요.
 index-error = 색인 데이터나 등록 정보를 읽거나 저장할 수 없습니다. 저장 위치와 쓰기 권한을 확인하세요.
+index-cleanup-error = 이전 색인 데이터를 삭제하지 못했습니다. 저장 폴더의 권한을 확인하고 색인 파일을 사용 중인 프로그램을 닫으세요.
 index-changed = 등록한 폴더와 다른 폴더입니다. 확인 후 등록을 해제하고 다시 추가하세요.
 index-stale = 파일 색인 설정이 변경되었습니다. 현재 내용을 확인한 뒤 다시 시도하세요.
 index-busy = 다른 Drift에서 색인을 관리 중입니다. 해당 창에서 설정을 변경하세요.

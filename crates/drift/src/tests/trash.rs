@@ -371,6 +371,7 @@ fn dropping_on_a_trash_tab_never_requests_permanent_deletion(cx: &mut TestAppCon
             result: Some(ActionResult::completed()),
             source_folders: vec![crate::platform::encode(LOCAL.as_ref())],
             receipt: Receipt::recycled(vec![vec![3]]),
+            ..Default::default()
         })
         .unwrap();
     cx.run_until_parked();
@@ -378,6 +379,34 @@ fn dropping_on_a_trash_tab_never_requests_permanent_deletion(cx: &mut TestAppCon
     cx.run_until_parked();
     cx.update(|cx| assert_eq!(app.view.read(cx).path(), PathBuf::from(LOCAL)));
     assert!(app.transfers.is_empty());
+}
+
+#[gpui_kit::test]
+fn ctrl_d_and_delete_request_the_same_confirmation_for_a_shared_selection(cx: &mut TestAppContext) {
+    let app = open(cx, &[r"\\server\share\docs"]);
+    scan(&app, vec![entry(0, "a.txt"), entry(1, "b.txt")]);
+    cx.run_until_parked();
+    keys(&app, cx, &["ctrl-a", "ctrl-l", "ctrl-d", "escape"]);
+    assert!(app.transfers.is_empty());
+    let request = |cx: &mut TestAppContext, key| {
+        keys(&app, cx, &[key]);
+        let (Transfer::Delete(request), send) = app.transfers.try_recv().unwrap() else {
+            panic!("expected delete");
+        };
+        assert!(app.transfers.is_empty());
+        send.try_send(TransferResult {
+            result: Some(ActionResult::cancelled()),
+            ..Default::default()
+        })
+        .unwrap();
+        cx.run_until_parked();
+        request
+    };
+    let delete = request(cx, "delete");
+    assert_eq!(delete.items.len(), 2);
+    assert_eq!(delete.mode(), Mode::ConfirmIfPermanent);
+    assert_eq!(request(cx, "ctrl-d"), delete);
+    assert_eq!(request(cx, "shift-delete").mode(), Mode::Permanent);
 }
 
 #[gpui_kit::test]
@@ -458,6 +487,7 @@ fn delete_and_menu_recycle_and_undo_only_the_confirmed_batch(cx: &mut TestAppCon
             result: Some(ActionResult::completed()),
             receipt: restored_ids(&[8]),
             source_folders: vec![crate::platform::encode(LOCAL.as_ref())],
+            ..Default::default()
         })
         .unwrap();
     cx.run_until_parked();

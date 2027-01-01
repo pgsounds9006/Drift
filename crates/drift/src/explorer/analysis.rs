@@ -3,15 +3,17 @@
 use super::Explorer;
 use crate::{
     feedback::Notice,
+    index::analysis::files,
     listing::{
         self, Column,
-        analysis::{Analysis, Breakdown, Entry, Interruption, Metric, Node},
+        analysis::{Analysis, Breakdown, Entry, Interruption, Metric, Node, Report},
     },
     localization::text,
     platform,
 };
 use drift_core::v1::{
-    AnalysisTargets, AnalyzeFolders, DirectoryError, ItemKind, ItemTarget, event::Action,
+    AnalysisTargets, AnalyzeFolders, ItemKind, ItemTarget, Outcome, ReplaceAnalysis, TabRun,
+    event::Action,
 };
 use gpui_kit::{Context, Window};
 
@@ -85,6 +87,8 @@ impl Explorer {
             Self::order_analysis(tab_id, analysis, cx);
             self.read_analysis_files(tab_id, cx);
         }
+        // An interrupted first scan also drops its navigable preview.
+        cx.emit(super::ListingEvent::AnalysisLocation(tab_id));
         cx.notify();
     }
 
@@ -129,24 +133,31 @@ impl Explorer {
         else {
             return;
         };
-        let Some((request, scope, detail)) = analysis.file_request() else {
+        let Some(detail) = analysis.file_request() else {
             return;
         };
-        let reply = (self.host.analysis_files)(detail);
+        let Some(scope) = detail.scope else {
+            return;
+        };
+        let reply = (self.host.analysis_files)(detail.clone());
         analysis.read_files(cx.spawn(async move |view, cx| {
-            let files =
-                reply
-                    .recv()
-                    .await
-                    .unwrap_or(Err(crate::index::analysis::files::Failure::Read(
-                        DirectoryError::Io,
-                    )));
+            // Verifying all native names and totals is linear in the folder size.
+            let files = match reply.recv().await {
+                Ok(answer) => {
+                    cx.background_executor()
+                        .spawn(async move { files::checked(&detail, answer) })
+                        .await
+                }
+                Err(_) => Err(files::Failure::Read(
+                    drift_core::v1::DirectoryError::Io.into(),
+                )),
+            };
             let _ = view.update(cx, |this, cx| {
                 if let Some(analysis) = this
                     .tabs
                     .listing_mut(tab)
                     .and_then(listing::Listing::analysis_mut)
-                    && analysis.accept_files(request, scope, files)
+                    && analysis.accept_files(scope, files)
                 {
                     Self::order_analysis(tab, analysis, cx);
                     cx.notify();
@@ -159,6 +170,7 @@ impl Explorer {
         &mut self,
         scope: Option<Node>,
         from_tree: bool,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(analysis) = self.analysis_mut() else {
@@ -166,29 +178,41 @@ impl Explorer {
         };
         analysis.tree_focus = from_tree && !analysis.compact_tree;
         analysis.compact_tree = false;
-        self.navigate_analysis(scope, !from_tree, cx);
+        self.navigate_analysis(scope, !from_tree, window, cx);
     }
 
-    fn navigate_analysis(&mut self, scope: Option<Node>, expand: bool, cx: &mut Context<Self>) {
+    fn navigate_analysis(
+        &mut self,
+        scope: Option<Node>,
+        expand: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let tab = self.tabs.active_id();
         if let Some(analysis) = self.analysis_mut()
             && analysis.navigate(scope, expand)
         {
             Self::order_analysis(tab, analysis, cx);
             self.read_analysis_files(tab, cx);
+            self.sync_analysis_address(window, cx);
         }
         cx.notify();
     }
 
-    pub(crate) fn analysis_up(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn analysis_up(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(tree) = self.active().analysis().and_then(Analysis::tree)
             && tree.can_go_up()
         {
-            self.analysis_scope(tree.scope.and_then(|id| tree.parent(id)), false, cx);
+            self.analysis_scope(tree.scope.and_then(|id| tree.parent(id)), false, window, cx);
         }
     }
 
-    pub(super) fn analysis_cursor(&mut self, key: &str, cx: &mut Context<Self>) -> bool {
+    pub(super) fn analysis_cursor(
+        &mut self,
+        key: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let Some(analysis) = self.analysis_mut() else {
             return false;
         };
@@ -196,7 +220,7 @@ impl Explorer {
             || (analysis.tree_focus && matches!(key, "left" | "right"))
         {
             if let Some(folder) = analysis.move_cursor(key) {
-                self.navigate_analysis(Some(folder), false, cx);
+                self.navigate_analysis(Some(folder), false, window, cx);
             }
             cx.notify();
             return true;
@@ -216,7 +240,7 @@ impl Explorer {
         };
         let path = match entry {
             Entry::Folder(id) if !reveal => {
-                self.analysis_scope(Some(id), false, cx);
+                self.analysis_scope(Some(id), false, window, cx);
                 return;
             }
             Entry::Folder(id) => tree.path(id),
@@ -224,7 +248,8 @@ impl Explorer {
                 let (Some(scope), Some(file)) = (tree.scope, tree.files.get(index)) else {
                     return;
                 };
-                tree.path(scope).join(&file.name)
+                tree.path(scope)
+                    .join(crate::index::analysis::files::name(file))
             }
             Entry::Direct => {
                 let Some(scope) = tree.scope else {
@@ -268,39 +293,19 @@ impl Explorer {
         cx.notify();
     }
 
-    pub(super) fn activate_analysis(&mut self, opened: bool, cx: &mut Context<Self>) {
-        if opened {
-            self.scan_analysis(self.tabs.active_id(), false, cx);
-        } else if let Some((tab, listing)) = self.tabs.pair_mut(self.tabs.active_id())
-            && let (Some(session), Some(analysis)) = (tab.analysis(), listing.analysis_mut())
+    pub(super) fn restore_analysis(&mut self, cx: &mut Context<Self>) {
+        let tab = self.tabs.active_id();
+        if let Some((session, listing)) = self.tabs.pair_mut(tab)
+            && let (Some(session), Some(analysis)) = (session.analysis(), listing.analysis_mut())
         {
             analysis.restore(&session.folders);
-            self.sync_usage(self.tabs.active_id(), cx);
+            self.sync_usage(tab, cx);
         }
     }
 
     pub(crate) fn rescan(&mut self, cx: &mut Context<Self>) {
-        self.scan_analysis(self.tabs.active_id(), true, cx);
-    }
-
-    pub(crate) fn replace_analysis(
-        &mut self,
-        change: drift_core::v1::ReplaceAnalysis,
-        cx: &mut Context<Self>,
-    ) -> Option<()> {
-        let id = change.tab_id;
-        self.tabs.replace_analysis(change)?;
-        if self.tabs.active_id() == id {
-            self.retire_listing_inputs();
-        }
-        self.scan_analysis(id, false, cx);
-        self.remember_tabs(cx);
-        cx.notify();
-        Some(())
-    }
-
-    fn scan_analysis(&mut self, tab: u64, force_rescan: bool, cx: &mut Context<Self>) {
-        let Some(session) = self.tabs.state().tab(tab).and_then(|t| t.analysis()) else {
+        let id = self.tabs.active_id();
+        let Some(session) = self.tabs.state().tab(id).and_then(|t| t.analysis()) else {
             return;
         };
         if session.request_id != 0 {
@@ -309,11 +314,53 @@ impl Explorer {
         let Some(reports) = Analysis::prepare(&session.folders) else {
             return self.notify(Notice::Error(text::FOLDER_READ_ERROR), cx);
         };
-        let folders = session.folders.clone();
-        let Some(request_id) = self.tabs.start_analysis(tab) else {
-            return;
+        let _ = self.scan_analysis(id, true, reports, cx);
+    }
+
+    pub(super) fn set_analysis(
+        &mut self,
+        target: Option<u64>,
+        targets: AnalysisTargets,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<TabRun, Outcome> {
+        let reports = Analysis::prepare(&targets.folders).ok_or(Outcome::InvalidEvent)?;
+        self.tabs
+            .check_id_capacity(if target.is_some() { 1 } else { 2 })?;
+        let id = if let Some(tab_id) = target {
+            self.tabs.replace_analysis(ReplaceAnalysis {
+                tab_id,
+                folders: targets.folders,
+            })?;
+            if self.tabs.active_id() == tab_id {
+                self.retire_listing_inputs();
+            }
+            self.remember_tabs(cx);
+            cx.emit(super::ListingEvent::AnalysisLocation(tab_id));
+            cx.notify();
+            tab_id
+        } else {
+            self.change_session(Action::OpenAnalysis(targets), window, cx)?
         };
-        let list = self.tabs.listing_mut(tab).unwrap();
+        self.scan_analysis(id, false, reports, cx)
+    }
+
+    fn scan_analysis(
+        &mut self,
+        tab: u64,
+        force_rescan: bool,
+        reports: Vec<Report>,
+        cx: &mut Context<Self>,
+    ) -> Result<TabRun, Outcome> {
+        let session = self
+            .tabs
+            .state()
+            .tab(tab)
+            .and_then(|t| t.analysis())
+            .ok_or(Outcome::InvalidState)?;
+        let folders = session.folders.clone();
+        let request_id = self.tabs.start_analysis(tab)?;
+        let list = self.tabs.listing_mut(tab).ok_or(Outcome::InvalidState)?;
         list.usage_read = None;
         list.usage_source = None;
         let request = AnalyzeFolders {
@@ -350,8 +397,12 @@ impl Explorer {
         });
         self.tabs
             .pending_analysis(tab, request_id)
-            .expect("started analysis")
+            .ok_or(Outcome::InvalidState)?
             .begin(&request, reports, task);
+        Ok(TabRun {
+            tab_id: tab,
+            generation: request_id,
+        })
     }
 
     fn apply_measurements(&mut self, sizes: listing::FolderSizes, cx: &mut Context<Self>) {

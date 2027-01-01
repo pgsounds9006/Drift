@@ -173,8 +173,9 @@ impl Explorer {
         p: Palette,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
-        let (percent, cancel) = self.transfer_status_data();
-        let stopping = cancel.as_ref().is_some_and(|(_, c)| c.requested());
+        let status = self.transfer_status_data();
+        let percent = status.and_then(|job| job.percent);
+        let stopping = status.is_some_and(|job| job.stopping);
         // Only the label and meter shrink. Let the outer bar reserve space
         // for the percentage and cancel button alongside other status items.
         let progress = horizontal()
@@ -210,17 +211,16 @@ impl Explorer {
                         .test_support(),
                 )
             })
-            .when_some(cancel, |row, (id, cancel)| {
+            .when_some(status, |row, job| {
                 row.child(
-                    Button::new(("cancel-transfer", id))
+                    Button::new(("cancel-transfer", job.id))
                         .ghost()
                         .xsmall()
                         .flex_shrink_0()
                         .disabled(stopping)
                         .label(self.locale.text(text::TRANSFER_CANCEL))
-                        .on_click(cx.listener(move |_, _, _, cx| {
-                            cancel.request();
-                            cx.notify();
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            view.cancel_transfer(job.id, cx);
                         })),
                 )
             })

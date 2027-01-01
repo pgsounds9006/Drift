@@ -1,6 +1,6 @@
 //! Passive usage reads never start a collector or fall back to walking files.
 use super::{LocalIndex, absolute, files, filesystem, index};
-use crate::index::{Id, name};
+use crate::index::{Id, name, native_component};
 use async_channel::Receiver;
 use drift_core::v1::{AnalysisResult, EntryIdentity, IndexRevision, ItemTarget};
 use std::{
@@ -17,10 +17,11 @@ pub(crate) struct Source {
 
 impl PartialEq for Source {
     fn eq(&self, other: &Self) -> bool {
-        self.index.ptr_eq(&other.index) && self.revision == other.revision
+        self.same_index(other) && self.revision == other.revision
     }
 }
 
+#[derive(Default)]
 pub(crate) struct Totals {
     pub observed_ms: i64,
     pub entries: Vec<(EntryIdentity, u64)>,
@@ -32,11 +33,16 @@ pub(crate) struct Restored {
 }
 
 impl Source {
+    pub fn same_index(&self, other: &Self) -> bool {
+        self.index.ptr_eq(&other.index)
+    }
+
     // Check LIST_DIRECTORY and the original objects before taking the lock.
     // The registration can be withdrawn while a network open is blocked.
     fn read<T: Send + 'static>(
         self,
         paths: Vec<PathBuf>,
+        unavailable: Option<T>,
         project: impl FnOnce(&LocalIndex, &[Id], &dyn Fn() -> bool) -> Option<T> + Send + 'static,
     ) -> Receiver<T> {
         let (tx, rx) = async_channel::bounded(1);
@@ -47,7 +53,9 @@ impl Source {
             None,
             move |root, tx, _slot| {
                 let read = || {
-                    let root_token = index::root_token(&root).ok()?;
+                    let Ok(root_token) = index::root_token(&root) else {
+                        return unavailable;
+                    };
                     let mut objects = Vec::with_capacity(paths.len());
                     for path in &paths {
                         if tx.is_closed() || !path.starts_with(&root) {
@@ -56,7 +64,10 @@ impl Source {
                         objects.push(if *path == root {
                             root_token.clone()
                         } else {
-                            index::root_token(path).ok()?
+                            let Ok(token) = index::root_token(path) else {
+                                return unavailable;
+                            };
+                            token
                         });
                     }
                     let live = self.index.upgrade()?;
@@ -64,15 +75,21 @@ impl Source {
                     if tx.is_closed()
                         || index.engine.revision() != &self.revision
                         || !index.current_for_usage()
-                        || index.folder_object(0)? != root_token
                     {
                         return None;
                     }
+                    // Losing access or the object invalidates a displayed value.
+                    // A superseded read above leaves the next generation in charge.
+                    if index.folder_object(0) != Some(&root_token) {
+                        return unavailable;
+                    }
                     let mut ids = Vec::with_capacity(paths.len());
                     for (path, object) in paths.iter().zip(objects) {
-                        let id = index.folder_id(path.strip_prefix(&index.root).ok()?)?;
-                        if index.folder_object(id)? != object {
-                            return None;
+                        let Some(id) = index.folder_id(path.strip_prefix(&index.root).ok()?) else {
+                            return unavailable;
+                        };
+                        if index.folder_object(id) != Some(&object) {
+                            return unavailable;
                         }
                         ids.push(id);
                     }
@@ -88,31 +105,35 @@ impl Source {
     }
 
     pub fn totals(self, path: PathBuf) -> Receiver<Totals> {
-        self.read(vec![path], |index, ids, cancelled| {
-            let parent = ids[0];
-            let object = index.folder_object(parent)?;
-            let mut entries = Vec::new();
-            // A missing sibling does not invalidate a complete child's total.
-            for id in index.engine.child_folders(parent) {
-                if cancelled() {
-                    return None;
+        self.read(
+            vec![path],
+            Some(Totals::default()),
+            |index, ids, cancelled| {
+                let parent = ids[0];
+                let object = index.folder_object(parent)?;
+                let mut entries = Vec::new();
+                // A missing sibling does not invalidate a complete child's total.
+                for id in index.engine.child_folders(parent) {
+                    if cancelled() {
+                        return None;
+                    }
+                    let row = index.engine.entry(id)?;
+                    if let Some(size) = index.engine.size(id)
+                        && let Some(total) = size.confirmed_totals()
+                        && let Some(identity) =
+                            index
+                                .reader
+                                .entry_identity(object, &row.object_id, &name(row))
+                    {
+                        entries.push((identity, total.logical_bytes));
+                    }
                 }
-                let row = index.engine.entry(id)?;
-                if let Some(size) = index.engine.size(id)
-                    && let Some(total) = size.confirmed_totals()
-                    && let Some(identity) =
-                        index
-                            .reader
-                            .entry_identity(object, &row.object_id, &name(row))
-                {
-                    entries.push((identity, total.logical_bytes));
-                }
-            }
-            Some(Totals {
-                observed_ms: index.snapshot().observed_unix_ms,
-                entries,
-            })
-        })
+                Some(Totals {
+                    observed_ms: index.snapshot().observed_unix_ms,
+                    entries,
+                })
+            },
+        )
     }
 
     pub fn restore(self, tab: u64, targets: Vec<ItemTarget>) -> Option<Receiver<Restored>> {
@@ -123,29 +144,19 @@ impl Source {
         if paths.is_empty() || paths.iter().any(|path| !path.starts_with(&self.root)) {
             return None;
         }
-        Some(self.read(paths, move |index, ids, cancelled| {
+        Some(self.read(paths, None, move |index, ids, cancelled| {
             let snapshot = index.snapshot();
             let mut roots = Vec::with_capacity(ids.len());
             for (&id, target) in ids.iter().zip(&targets) {
                 index.engine.size(id)?.confirmed_totals()?;
                 roots.push(index.analysis_root(id, target, &snapshot, cancelled)?);
             }
-            // The first detail page is part of the same read. Do not invoke
-            // the interactive file reader, which may enumerate the source.
-            let node = &roots[0].nodes[0];
-            let totals = node.size.as_ref()?.direct?;
+            // The locked read already resolved the directory and generation.
+            let totals = roots[0].nodes[0].size.as_ref()?.direct?;
             let files = if roots.len() == 1 && totals.files > 0 {
-                index
-                    .direct_files(
-                        &files::Request {
-                            path: absolute(targets[0].path.as_ref()?)?,
-                            object: node.directory_object_id.clone(),
-                            revision: snapshot.revision,
-                            totals,
-                        },
-                        cancelled,
-                    )?
-                    .ok()?
+                let entries = index.direct_files(ids[0], cancelled)?;
+                totals.check_files(&entries, native_component).ok()?;
+                entries
             } else {
                 Vec::new()
             };

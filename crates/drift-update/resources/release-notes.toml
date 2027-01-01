@@ -1,5 +1,25 @@
 # Add one bilingual entry with each user-visible change. At release time
 # rename [unreleased] to ["x.y.z"]. Keep published entries unchanged.
+["0.27.0"]
+features = [
+  { ko = "파일 색인 검사가 끝나면 소요 시간과 누락 건수를 로컬 진단 로그에 저장합니다. 기본 기록에는 파일 이름이나 경로가 포함되지 않습니다.", en = "After each file index scan, Drift records its duration and omission counts in a local diagnostic log. File names and paths are omitted by default." },
+]
+improvements = [
+  { ko = "선택한 항목을 Delete와 같은 방식으로 삭제하려면 Ctrl+D를 누르세요. 기존 단축키 설정은 유지되며 영구 삭제는 Shift+Delete입니다.", en = "Press Ctrl+D to delete the selection just like Delete. Existing custom shortcuts are preserved. Shift+Delete still requests permanent deletion." },
+  { ko = "Ctrl을 누르는 동안 주소창 오른쪽에 주소 편집 키가 표시됩니다. 기본값은 L이며 설정 → 단축키에서 바꾼 키도 반영됩니다.", en = "Hold Ctrl to see the address shortcut at the right end of the address bar. It defaults to L and follows changes in Settings → Keyboard Shortcuts." },
+]
+fixes = [
+  { ko = "설정 → 파일 색인에서 등록 위치 밖의 폴더나 이미 제외된 폴더를 제외하려 해도 진행 중인 검사가 중단되지 않습니다.", en = "In Settings → File index, trying to exclude a folder outside the indexed location or one already excluded no longer interrupts a running scan." },
+  { ko = "색인에서 변경 사항을 반영하거나 같은 폴더를 다시 읽는 동안 폴더 크기가 사라져 크기순 목록이 앞뒤로 움직이던 문제를 고쳤습니다.", en = "Fixed folder sizes briefly disappearing and rows jumping back and forth in lists sorted by size while the index catches up or the same folder reloads." },
+  { ko = "전체 검색에서 파일을 누른 뒤 같은 경로의 파일이 교체된 것을 확인하면 새 파일로 드래그를 시작하지 않습니다.", en = "If a search result changes to a different file at the same path after you press it, dragging no longer picks up the replacement." },
+  { ko = "전체 검색에서 목록을 다시 읽다가 선택한 파일이 바뀐 것을 확인하면 이전 파일의 우클릭 메뉴를 닫습니다.", en = "Drift closes the previous file’s context menu when reloading search results reveals that a selected file has been replaced." },
+  { ko = "복원한 탭에서 에이전트가 검색을 시작한 뒤 그 탭을 처음 열어도 같은 검색을 다시 시작하지 않습니다.", en = "If an agent starts a search in a restored background tab, opening that tab no longer restarts the search." },
+  { ko = "설정 → 파일 색인에서 규칙이나 검사 주기를 저장하지 못하면 입력한 내용과 오류를 편집창에 남깁니다. 다른 창에서 변경한 설정도 보호합니다.", en = "In Settings → File index, a failed save keeps your draft and shows the error in the rule or scan schedule editor. Changes from other windows are preserved." },
+  { ko = "설정 → 파일 색인에서 수집 규칙을 저장한 뒤 이전 색인을 삭제하지 못해도 편집창이 닫히고 삭제 오류는 별도로 표시됩니다.", en = "In Settings → File index, saving collection rules closes the editor even if the old index cannot be deleted. Drift reports the cleanup error separately." },
+  { ko = "이전 색인 데이터를 모두 정리하면 파일 색인 설정에서 삭제 오류가 사라집니다.", en = "The warning in File index settings clears once all old index data has been removed." },
+  { ko = "이동을 준비하는 중에 취소해도 ‘이동이 취소됐습니다’로 표시합니다. 붙여넣기 종류를 확인하기 전에 취소하면 ‘전송이 취소됐습니다’로 표시합니다.", en = "Canceling a move during preparation now shows “Move canceled”. If you cancel before Drift can tell whether a paste will copy or move files, it shows “Transfer canceled”." },
+]
+
 ["0.26.0"]
 features = [
   { ko = "설정 → Drift 정보에서 ‘기록 복사’를 누르면 이 창의 최근 파일 작업 진단 기록을 클립보드에 복사합니다. 파일명과 경로는 제외하며 창을 닫으면 앱에서 기록을 지웁니다.", en = "Choose Settings → About Drift → Copy log to copy recent file operation diagnostics for this window. Drift excludes file names and paths and clears its log when the window closes." },

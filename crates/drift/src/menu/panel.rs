@@ -236,11 +236,7 @@ impl Panel {
         };
         let id = cx.entity_id();
         let _ = root.owner.update(cx, |view, cx| {
-            if view
-                .menu_session
-                .as_ref()
-                .is_none_or(|s| s.view.entity_id() != id)
-            {
+            if !view.menu.owns(id) {
                 return;
             }
             view.change_settings(

@@ -4,6 +4,7 @@ pub(crate) use navigation::ChildLocation;
 use std::fs::{self, DirEntry};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, UNIX_EPOCH};
@@ -34,12 +35,16 @@ pub fn is_file_transfer(request: &Transfer) -> bool {
     )
 }
 
-// Only fixed milestones cross the STA boundary. No path, receipt, channel
-// or clipboard object is kept alive by a diagnostic snapshot.
-pub type TransferControl = Arc<TransferState>;
+#[derive(Clone, Default)]
+pub struct TransferControl {
+    cancelled: Arc<AtomicBool>,
+    pub trace: Arc<TransferTrace>,
+}
 
+// Logs can observe milestones without retaining a cancellation handle,
+// request, channel, receipt or clipboard object.
 #[derive(Default)]
-pub struct TransferState {
+pub struct TransferTrace {
     pub worker: OnceLock<Instant>,
     pub effect: OnceLock<drift_core::v1::drop_items::Effect>,
     pub shell: OnceLock<Instant>,
@@ -48,13 +53,14 @@ pub struct TransferState {
     pub cancel_observed: OnceLock<Instant>,
 }
 
-impl TransferState {
+impl TransferControl {
     pub fn request(&self) {
-        self.cancel_requested.get_or_init(Instant::now);
+        self.trace.cancel_requested.get_or_init(Instant::now);
+        self.cancelled.store(true, Ordering::Release);
     }
 
     pub fn requested(&self) -> bool {
-        self.cancel_requested.get().is_some()
+        self.cancelled.load(Ordering::Acquire)
     }
 
     // A UI redraw is not acknowledgement from the worker.
@@ -62,7 +68,7 @@ impl TransferState {
         if !self.requested() {
             return false;
         }
-        self.cancel_observed.get_or_init(Instant::now);
+        self.trace.cancel_observed.get_or_init(Instant::now);
         true
     }
 }

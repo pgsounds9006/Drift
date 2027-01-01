@@ -1,6 +1,9 @@
 //! The application owns registered locations. Windows, tabs and searches
 //! never start a collector merely by visiting a folder.
 mod catalog;
+pub(crate) mod command;
+pub(crate) use command::Request;
+pub(crate) use drift_core::v1::{IndexCommand as Command, index_command::Action as Edit};
 mod configuration;
 mod dispatch;
 mod scan;
@@ -11,6 +14,7 @@ mod service;
 mod tests;
 use super::{
     LocalIndex, Progress, absolute,
+    analysis::usage::Source,
     checkpoint::{Checkpoint, Error},
 };
 use crate::platform;
@@ -30,7 +34,7 @@ use drift_core::v1::{
 use prost::Message;
 pub(crate) use service::Service;
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
     sync::{Arc, Mutex, Weak, atomic::Ordering},
     time::Duration,
@@ -69,69 +73,6 @@ impl From<Error> for Problem {
     }
 }
 
-#[derive(Clone)]
-pub(crate) enum Command {
-    Add(PathBuf),
-    #[cfg(any(feature = "onboarding", test))]
-    Introduce(Vec<PathBuf>),
-    At(u64, Box<Command>),
-    Pause(bool),
-    Enable(Uuid, bool),
-    Refresh(Uuid, IndexRefreshPolicy),
-    Retain(Uuid, bool),
-    Rules(Option<Uuid>, Box<IndexRules>),
-    Hide(Uuid, PathBuf, bool),
-    Exclude(Uuid, PathBuf),
-    Include(Uuid, PathBuf),
-    Remove(Uuid),
-    Sync(Uuid),
-    Rebuild(Uuid),
-    Move(Option<PathBuf>),
-    Retry,
-    Clear,
-    // A cancelled recheck can restart from the same saved generation.
-    // A late access check must match both the instance and the revision.
-    Revoke(
-        Uuid,
-        Weak<Mutex<LocalIndex>>,
-        drift_core::v1::IndexRevision,
-        Problem,
-    ),
-}
-
-impl Command {
-    // Only commands which change the active collector or its storage
-    // need to wait for it. Search-only policy never touches that tree.
-    fn interrupts(&self, key: Uuid, profile: &IndexConfiguration) -> bool {
-        match self {
-            Self::At(revision, command) if *revision == profile.revision => {
-                command.interrupts(key, profile)
-            }
-            Self::Pause(true) | Self::Clear | Self::Move(_) => true,
-            Self::Rules(scope, rules) if scope.is_none_or(|id| id == key) => {
-                let old = match scope {
-                    None => profile.common.as_ref(),
-                    Some(_) => profile
-                        .registrations
-                        .iter()
-                        .find(|l| id(l) == key)
-                        .and_then(|l| l.rules.as_ref()),
-                };
-                rules.collection.as_ref() != old.and_then(|r| r.collection.as_ref())
-            }
-            Self::Enable(id, false)
-            | Self::Remove(id)
-            | Self::Exclude(id, _)
-            | Self::Include(id, _)
-                if *id == key =>
-            {
-                true
-            }
-            _ => false,
-        }
-    }
-}
-
 #[derive(Default, Clone)]
 struct Observation {
     count: Option<usize>,
@@ -152,61 +93,39 @@ impl Observation {
     }
 }
 
+// Private to one publication. The slot belongs to the report with this ID,
+// independent of the order in which the configuration lists registrations.
 #[derive(Clone)]
-pub(crate) struct Status {
-    pub id: Uuid,
-    pub root: PathBuf,
-    pub excluded: Vec<PathBuf>,
-    pub enabled: bool,
-    pub refresh: IndexRefreshPolicy,
-    pub retain: bool,
-    pub hidden: Vec<PathBuf>,
-    pub watching: bool,
-    pub next_scan: Option<i64>,
-    pub queued: bool,
-    // Applying watch events keeps the published snapshot available. A queued
-    // full verification takes precedence even while a refresh is finishing.
-    pub refreshing: bool,
-    observation: Observation,
+struct NativeLocation {
+    slot: usize,
+    root: PathBuf,
+    problem: Option<Problem>,
 }
 
-impl Status {
-    #[cfg(test)]
-    pub fn set_omissions(&mut self, reasons: Vec<IndexOmission>) {
-        let snapshot = self.observation.snapshot.get_or_insert_default();
-        snapshot.coverage.get_or_insert_default().omissions =
-            reasons.into_iter().map(i32::from).collect();
+#[derive(Clone, Copy)]
+pub(crate) struct Status<'a> {
+    pub id: Uuid,
+    pub root: &'a std::path::Path,
+    pub config: &'a Location,
+    pub report: &'a Scope,
+    pub problem: Option<Problem>,
+}
+
+impl Status<'_> {
+    pub fn refresh(self) -> IndexRefreshPolicy {
+        self.config.refresh.expect("validated registration")
     }
-    pub fn count(&self) -> usize {
-        self.observation.count.unwrap_or_default()
-    }
-    pub fn verified(&self) -> bool {
-        self.observation.count.is_some()
-    }
-    pub fn success(&self) -> Option<i64> {
-        self.observation.success
-    }
-    #[cfg(test)]
-    pub fn omissions(&self) -> Vec<IndexOmission> {
-        self.observation
-            .snapshot
-            .as_ref()
-            .unwrap()
-            .coverage
-            .as_ref()
-            .unwrap()
-            .omissions()
-            .collect()
-    }
-    pub fn problem(&self) -> Option<Problem> {
-        self.observation.problem
-    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StorageProblem {
+    Unavailable,
+    Cleanup,
 }
 
 #[derive(Default, Clone)]
 pub(crate) struct State {
-    pub locations: Vec<Status>,
-    pub paused: bool,
+    native: HashMap<Uuid, NativeLocation>,
     pub loaded: bool,
     pub search_revision: u64,
     pub retired_through: u64,
@@ -216,48 +135,148 @@ pub(crate) struct State {
     pub storage: PathBuf,
     pub disk_bytes: u64,
     pub unavailable: Option<Problem>,
-    pub custom_storage: bool,
-    pub problem: Option<Problem>,
-    reading: HashMap<Uuid, Arc<Progress>>,
+    pub storage_problem: Option<StorageProblem>,
 }
 
 impl State {
-    pub fn usage_source(&self, path: &std::path::Path) -> Option<super::analysis::usage::Source> {
-        if !self.loaded || self.paused || self.unavailable.is_some() {
-            return None;
-        }
-        let location = self
+    pub fn collecting(&self) -> bool {
+        self.status
             .locations
             .iter()
-            .find(|loc| path.starts_with(&loc.root))?;
-        if !location.enabled
-            || !location.watching
-            || location.queued
-            || self.reading.contains_key(&location.id)
-            || location.problem().is_some()
+            .any(|scope| !scope.refreshing && (scope.queued || scope.reading))
+    }
+
+    fn push_report(&mut self, loc: &Location, report: Scope, problem: Option<Problem>) {
+        debug_assert_eq!(loc.id, report.registration_id);
+        self.native.insert(
+            id(loc),
+            NativeLocation {
+                slot: self.status.locations.len(),
+                root: root(loc),
+                problem,
+            },
+        );
+        self.status.locations.push(report);
+    }
+
+    pub fn locations(&self) -> impl Iterator<Item = Status<'_>> {
+        self.configuration
+            .registrations
+            .iter()
+            .filter_map(|config| {
+                let id = id(config);
+                let native = self.native.get(&id)?;
+                let report = self.status.locations.get(native.slot)?;
+                (self.status.configuration_revision == self.configuration.revision
+                    && report.registration_id == config.id)
+                    .then_some(Status {
+                        id,
+                        root: &native.root,
+                        config,
+                        report,
+                        problem: native.problem,
+                    })
+            })
+    }
+
+    #[cfg(test)]
+    pub fn set_omissions(&mut self, at: usize, reasons: Vec<IndexOmission>) {
+        let mut snapshot = drift_core::v1::IndexSnapshot::default();
+        snapshot.coverage.get_or_insert_default().omissions =
+            reasons.into_iter().map(i32::from).collect();
+        self.status.locations[at].availability = Some(Availability::Readable(snapshot));
+    }
+
+    #[cfg(test)]
+    pub fn omissions(&self, at: usize) -> Vec<IndexOmission> {
+        let Some(Availability::Readable(snapshot)) = &self.status.locations[at].availability else {
+            panic!("expected a readable scope")
+        };
+        snapshot.coverage.as_ref().unwrap().omissions().collect()
+    }
+}
+
+// Deliver data and its matching live bindings atomically. Only the service
+// and its providers see the bindings. Windows borrow State alone.
+#[derive(Default)]
+#[cfg_attr(test, derive(Clone))]
+pub(crate) struct Publication {
+    state: State,
+    indexes: HashMap<Uuid, Weak<Mutex<LocalIndex>>>,
+    reading: HashMap<Uuid, Arc<Progress>>,
+}
+
+impl std::ops::Deref for Publication {
+    type Target = State;
+    fn deref(&self) -> &State {
+        &self.state
+    }
+}
+
+#[cfg(test)]
+impl std::ops::DerefMut for Publication {
+    fn deref_mut(&mut self) -> &mut State {
+        &mut self.state
+    }
+}
+
+impl From<State> for Publication {
+    fn from(state: State) -> Self {
+        Self {
+            state,
+            ..Default::default()
+        }
+    }
+}
+
+pub(crate) enum Usage {
+    Refreshing,
+    Ready(Source),
+}
+
+impl Publication {
+    #[cfg(test)]
+    pub fn usage_source(&self, path: &std::path::Path) -> Option<Source> {
+        match self.usage(path, None)? {
+            Usage::Ready(source) => Some(source),
+            Usage::Refreshing => None,
+        }
+    }
+
+    fn usage(&self, path: &std::path::Path, previous: Option<&Source>) -> Option<Usage> {
+        if !self.loaded || self.configuration.paused || self.unavailable.is_some() {
+            return None;
+        }
+        let location = self.locations().find(|loc| path.starts_with(loc.root))?;
+        if !location.config.enabled || !location.report.watching || location.problem.is_some() {
+            return None;
+        }
+        let Some(Availability::Readable(snapshot)) = &location.report.availability else {
+            return None;
+        };
+        let index = self.indexes.get(&location.id)?;
+        let freshness = snapshot.coverage.as_ref()?.freshness();
+        let busy = location.report.queued || self.reading.contains_key(&location.id);
+        // Only an incremental watch refresh preserves the same live tree.
+        // A second burst can already be pending when the first one finishes.
+        if (busy && !location.report.refreshing)
+            || !matches!(freshness, Freshness::Current | Freshness::Pending)
         {
             return None;
         }
-        let snapshot = location.observation.snapshot.as_ref()?;
-        if snapshot.coverage.as_ref()?.freshness() != Freshness::Current {
-            return None;
+        if location.report.refreshing || freshness == Freshness::Pending {
+            return previous
+                .filter(|old| old.index.ptr_eq(index))
+                .map(|_| Usage::Refreshing);
         }
-        Some(super::analysis::usage::Source {
-            index: location.observation.index.clone(),
-            root: location.root.clone(),
+        Some(Usage::Ready(Source {
+            index: index.clone(),
+            root: location.root.to_owned(),
             revision: snapshot.revision.clone()?,
-        })
+        }))
     }
 
-    pub fn busy(&self) -> bool {
-        !self.reading.is_empty()
-    }
-    pub fn collecting(&self) -> bool {
-        self.locations
-            .iter()
-            .any(|loc| !loc.refreshing && (loc.queued || self.progress(loc.id).is_some()))
-    }
-    pub fn progress(&self, id: Uuid) -> Option<usize> {
+    fn progress(&self, id: Uuid) -> Option<usize> {
         self.reading
             .get(&id)
             .filter(|p| !p.cancelled.load(Ordering::Relaxed))
@@ -288,7 +307,8 @@ struct Manager {
     reading: HashMap<Uuid, Reading>,
     deadlines: HashMap<Uuid, i64>,
     anchors: HashMap<Uuid, i64>,
-    problem: Option<Problem>,
+    // Invalidated databases in the current store, including removed registrations.
+    pending_cleanup: HashSet<Uuid>,
 }
 
 fn duration_until(deadline: i64, now: i64) -> Duration {
@@ -313,6 +333,11 @@ fn binding(config: &IndexConfiguration, loc: &Location) -> Vec<u8> {
     policy.encode_to_vec()
 }
 
+enum Change {
+    Applied,
+    WaitingForReaders,
+}
+
 impl Manager {
     fn open(base: PathBuf) -> Result<Self, Problem> {
         let catalog = Catalog::open(base)?;
@@ -324,7 +349,7 @@ impl Manager {
             reading: HashMap::new(),
             deadlines: HashMap::new(),
             anchors: HashMap::new(),
-            problem: None,
+            pending_cleanup: HashSet::new(),
         };
         if platform::index::check_root(&manager.catalog.data).is_ok() {
             for loc in &manager.catalog.profile.registrations {
@@ -348,29 +373,27 @@ impl Manager {
         Ok(manager)
     }
 
-    fn state(&self) -> State {
+    fn state(&self) -> Publication {
+        let mut indexes = HashMap::new();
         let mut state = State {
             loaded: true,
             configuration: self.catalog.profile.clone(),
-            reading: self
-                .reading
-                .iter()
-                .map(|(&key, job)| (key, job.progress.clone()))
-                .collect(),
             status: IndexStatus {
+                busy: !self.reading.is_empty(),
                 configuration_revision: self.catalog.profile.revision,
                 locations: vec![],
             },
-            paused: self.catalog.profile.paused,
             storage: self.catalog.data.clone(),
-            custom_storage: self.catalog.profile.storage.is_some(),
-            problem: self.problem,
             ..Default::default()
         };
         let storage_ready = self.catalog.data_exists().unwrap_or(false);
-        if !storage_ready && state.problem.is_none() {
-            state.problem = Some(Problem::Storage);
-        }
+        state.storage_problem = if !storage_ready {
+            Some(StorageProblem::Unavailable)
+        } else if !self.pending_cleanup.is_empty() {
+            Some(StorageProblem::Cleanup)
+        } else {
+            None
+        };
         for loc in &self.catalog.profile.registrations {
             let id = id(loc);
             if storage_ready {
@@ -380,8 +403,9 @@ impl Manager {
                     .symlink_metadata()
                     .map_or(0, |m| m.len());
             }
-            let observation = self.observations.get(&id).cloned().unwrap_or_default();
-            let availability = if state.paused {
+            let empty = Observation::default();
+            let observation = self.observations.get(&id).unwrap_or(&empty);
+            let availability = if state.configuration.paused {
                 Availability::Blocked(Blocked::Paused.into())
             } else if !loc.enabled {
                 Availability::Blocked(Blocked::Disabled.into())
@@ -403,35 +427,41 @@ impl Manager {
                 Availability::Blocked(reason.into())
             };
             let next_scan = self.deadlines.get(&id).copied();
-            state.status.locations.push(Scope {
-                registration_id: loc.id.clone(),
-                availability: Some(availability),
-                watching: observation.watching,
-                last_success_unix_ms: observation.success,
-                next_scan_unix_ms: next_scan,
-            });
             let queued = self
                 .queue
                 .iter()
                 .find(|(key, _)| *key == id)
                 .map(|(_, work)| *work);
             let running = self.reading.get(&id).map(|job| job.work);
-            state.locations.push(Status {
-                id,
-                root: root(loc),
-                excluded: loc.excluded.iter().filter_map(|p| path(p).ok()).collect(),
-                enabled: loc.enabled,
-                refresh: loc.refresh.unwrap(),
-                retain: loc.retain_when_disconnected,
-                hidden: loc.hidden.iter().filter_map(|p| path(p).ok()).collect(),
+            if matches!(availability, Availability::Readable(_)) {
+                indexes.insert(id, observation.index.clone());
+            }
+            let report = Scope {
+                registration_id: loc.id.clone(),
+                availability: Some(availability),
                 watching: observation.watching,
-                next_scan,
+                last_success_unix_ms: observation.success,
+                next_scan_unix_ms: next_scan,
+                verified_count: observation.count.map(|n| n as u64),
                 queued: queued.is_some(),
+                reading: self
+                    .reading
+                    .get(&id)
+                    .is_some_and(|job| !job.progress.cancelled.load(Ordering::Relaxed)),
                 refreshing: running.max(queued) == Some(Work::Refresh),
-                observation,
-            });
+                detachable: observation.detachable,
+            };
+            state.push_report(loc, report, observation.problem);
         }
-        state
+        Publication {
+            state,
+            indexes,
+            reading: self
+                .reading
+                .iter()
+                .map(|(&key, job)| (key, job.progress.clone()))
+                .collect(),
+        }
     }
 
     fn next_wakeup(&self) -> Option<Duration> {
@@ -506,13 +536,6 @@ impl Manager {
         }
     }
 
-    fn apply(&mut self, command: Command) -> Result<(), Problem> {
-        let result = self.change(command);
-        // A failed move or policy edit must not strand a stopped scope.
-        self.resume();
-        result
-    }
-
     fn current_revision(&self, key: Uuid) -> Option<&drift_core::v1::IndexRevision> {
         self.observations
             .get(&key)?
@@ -531,33 +554,92 @@ impl Manager {
         self.current_revision(key) == Some(revision) && self.observations[&key].index.ptr_eq(index)
     }
 
-    fn change(&mut self, command: Command) -> Result<(), Problem> {
+    fn revoke(
+        &mut self,
+        key: Uuid,
+        index: &Weak<Mutex<LocalIndex>>,
+        revision: &drift_core::v1::IndexRevision,
+        reason: Problem,
+    ) {
+        if !self.published_instance(key, index, revision) {
+            return;
+        }
+        if let Some(job) = self.reading.get_mut(&key) {
+            job.progress.cancelled.store(true, Ordering::Relaxed);
+            let previous = self.observations.get_mut(&key).unwrap();
+            previous.stop();
+            previous.problem = Some(reason);
+            job.revoked = Some(reason);
+            return;
+        }
+        let Some(loc) = self
+            .catalog
+            .profile
+            .registrations
+            .iter()
+            .find(|l| id(l) == key)
+            .cloned()
+        else {
+            return;
+        };
+        let previous = self.observations[&key].success;
+        self.stop(key);
+        let state = self.failure(&loc, reason, previous);
+        self.observations.insert(key, state);
+        self.resume();
+    }
+
+    fn apply(&mut self, command: Command) -> Result<u64, Problem> {
+        self.try_apply(&command).expect("idle manager")
+    }
+
+    // While a reader still owns its SQLite connection, dispatch retains the
+    // request and retries it after completion. No other edit can overtake it.
+    fn try_apply(&mut self, command: &Command) -> Option<Result<u64, Problem>> {
+        let result = self.change(command);
+        if matches!(result, Ok(Change::WaitingForReaders)) {
+            return None;
+        }
+        // A failed move or policy edit must not strand a stopped scope.
+        self.resume();
+        Some(result.map(|_| self.catalog.profile.revision))
+    }
+
+    fn interrupt_readers(
+        &mut self,
+        profile: &IndexConfiguration,
+        affects: impl Fn(Uuid) -> bool,
+    ) -> Result<bool, Problem> {
+        if !self.reading.keys().copied().any(&affects) {
+            return Ok(false);
+        }
+        // Catalog::save checks the final profile again after the wait.
+        configuration::validate(profile, &self.catalog.base)?;
+        for (&key, job) in &self.reading {
+            if !affects(key) {
+                continue;
+            }
+            job.progress.cancelled.store(true, Ordering::Relaxed);
+            if let Some(last) = self.observations.get_mut(&key) {
+                last.stop();
+            }
+        }
+        Ok(true)
+    }
+
+    fn change(&mut self, command: &Command) -> Result<Change, Problem> {
+        let scope = command::scope(command, &self.catalog.profile)?;
         let mut profile = self.catalog.profile.clone();
-        match command {
-            Command::Retry => {}
-            Command::Revoke(key, index, revision, reason) => {
-                if !self.published_instance(key, &index, &revision) {
-                    return Ok(());
-                }
-                let loc = profile
-                    .registrations
+        let action = command.action.as_ref().ok_or(Problem::Invalid)?;
+        match action {
+            Edit::Retry(_) => {}
+            Edit::Add(folder) => self.catalog.register(vec![path(folder)?], false)?,
+            Edit::Introduce(input) => {
+                let folders = input
+                    .folders
                     .iter()
-                    .find(|l| id(l) == key)
-                    .ok_or(Problem::Invalid)?;
-                let previous = self.observations[&key].success;
-                self.stop(key);
-                let state = self.failure(loc, reason, previous);
-                self.observations.insert(key, state);
-            }
-            Command::At(revision, cmd) => {
-                if profile.revision != revision {
-                    return Err(Problem::StaleRevision);
-                }
-                return self.change(*cmd);
-            }
-            Command::Add(folder) => self.catalog.register(vec![folder], false)?,
-            #[cfg(any(feature = "onboarding", test))]
-            Command::Introduce(folders) => {
+                    .map(path)
+                    .collect::<Result<Vec<_>, _>>()?;
                 if !folders.is_empty() {
                     let available = platform::index::fixed_roots();
                     if folders.iter().any(|folder| !available.contains(folder)) {
@@ -566,8 +648,8 @@ impl Manager {
                 }
                 self.catalog.register(folders, true)?;
             }
-            Command::Rules(scope, rules) => {
-                let rules = (*rules != IndexRules::default()).then_some(*rules);
+            Edit::Rules(rules) => {
+                let rules = (*rules != IndexRules::default()).then(|| rules.clone());
                 if let Some(key) = scope {
                     profile
                         .registrations
@@ -585,37 +667,59 @@ impl Manager {
                     .filter(|(a, b)| binding(&profile, a) != binding(&self.catalog.profile, b))
                     .map(|(l, _)| id(l))
                     .collect();
+                if self.interrupt_readers(&profile, |key| changed.contains(&key))? {
+                    return Ok(Change::WaitingForReaders);
+                }
                 self.catalog.save(profile)?;
-                self.discard(&changed)?;
+                self.discard(&changed);
             }
-            Command::Pause(paused) => {
-                profile.paused = paused;
+            Edit::Pause(paused) => {
+                profile.paused = *paused;
+                if *paused && self.interrupt_readers(&profile, |_| true)? {
+                    return Ok(Change::WaitingForReaders);
+                }
                 self.catalog.save(profile)?;
-                if paused {
+                if *paused {
                     self.stop_all();
                 }
             }
-            Command::Clear => {
+            Edit::Clear(_) => {
                 profile.paused = true;
+                if self.interrupt_readers(&profile, |_| true)? {
+                    return Ok(Change::WaitingForReaders);
+                }
                 self.catalog.save(profile)?;
                 self.stop_all();
-                let mut result = Ok(());
-                for loc in &self.catalog.profile.registrations {
-                    let key = id(loc);
-                    match self.catalog.remove_data(key) {
-                        Ok(()) => {
-                            self.observations.remove(&key);
-                        }
-                        Err(error) => result = Err(error),
+                let mut keys = self.pending_cleanup.clone();
+                keys.extend(self.catalog.profile.registrations.iter().map(id));
+                for key in keys {
+                    if self.remove_data(key).is_ok() {
+                        self.observations.remove(&key);
                     }
                 }
-                result?;
+                // Here deletion itself is the requested operation.
+                if !self.pending_cleanup.is_empty() {
+                    return Err(Problem::Storage);
+                }
             }
-            Command::Move(parent) => {
+            Edit::MoveStorage(storage) => {
+                let parent = storage.parent.as_ref().map(path).transpose()?;
+                let target = self.catalog.storage_target(parent)?;
+                if target == self.catalog.data {
+                    return Ok(Change::Applied);
+                }
+                if self.interrupt_readers(&profile, |_| true)? {
+                    return Ok(Change::WaitingForReaders);
+                }
                 self.stop_all();
-                self.catalog.move_data(parent)?;
+                // Never copy an invalidated database into the new store.
+                for key in self.pending_cleanup.clone() {
+                    self.remove_data(key)?;
+                }
+                self.catalog.move_data(target)?;
             }
-            Command::Sync(key) | Command::Rebuild(key) => {
+            Edit::Sync(_) | Edit::Rebuild(_) => {
+                let key = scope.ok_or(Problem::Invalid)?;
                 if profile.paused
                     || !profile
                         .registrations
@@ -624,44 +728,51 @@ impl Manager {
                 {
                     return Err(Problem::Invalid);
                 }
-                let work = if matches!(command, Command::Rebuild(_)) {
+                let work = if matches!(action, Edit::Rebuild(_)) {
                     Work::Rebuild
                 } else {
                     Work::Verify
                 };
                 self.enqueue(key, work, true);
             }
-            Command::Remove(key) => {
+            Edit::Remove(_) => {
+                let key = scope.ok_or(Problem::Invalid)?;
                 let at = profile
                     .registrations
                     .iter()
                     .position(|l| id(l) == key)
                     .ok_or(Problem::Invalid)?;
                 profile.registrations.remove(at);
+                if self.interrupt_readers(&profile, |reader| reader == key)? {
+                    return Ok(Change::WaitingForReaders);
+                }
                 self.catalog.save(profile)?;
-                self.discard(&[key])?;
+                self.discard(&[key]);
             }
-            Command::Enable(key, _)
-            | Command::Refresh(key, _)
-            | Command::Retain(key, _)
-            | Command::Hide(key, _, _)
-            | Command::Exclude(key, _)
-            | Command::Include(key, _) => {
+            Edit::Enable(_)
+            | Edit::Refresh(_)
+            | Edit::Retain(_)
+            | Edit::Hide(_)
+            | Edit::Show(_)
+            | Edit::Exclude(_)
+            | Edit::Include(_) => {
+                let key = scope.ok_or(Problem::Invalid)?;
                 let loc = profile
                     .registrations
                     .iter_mut()
                     .find(|l| id(l) == key)
                     .ok_or(Problem::Invalid)?;
-                let hide = matches!(command, Command::Hide(..));
-                let invalidate = matches!(command, Command::Exclude(..) | Command::Include(..));
-                let restart = matches!(command, Command::Enable(..));
-                let was_watching = matches!(command, Command::Refresh(..))
+                let hide = matches!(action, Edit::Hide(_) | Edit::Show(_));
+                let invalidate = matches!(action, Edit::Exclude(_) | Edit::Include(_));
+                let restart = matches!(action, Edit::Enable(_));
+                let was_watching = matches!(action, Edit::Refresh(_))
                     .then(|| loc.refresh.as_ref().unwrap().watch_changes);
-                match command {
-                    Command::Enable(_, value) => loc.enabled = value,
-                    Command::Refresh(_, refresh) => loc.refresh = Some(refresh),
-                    Command::Retain(_, value) => loc.retain_when_disconnected = value,
-                    Command::Hide(_, folder, true) | Command::Exclude(_, folder) => {
+                match action {
+                    Edit::Enable(value) => loc.enabled = *value,
+                    Edit::Refresh(refresh) => loc.refresh = Some(*refresh),
+                    Edit::Retain(value) => loc.retain_when_disconnected = *value,
+                    Edit::Hide(folder) | Edit::Exclude(folder) => {
+                        let folder = path(folder)?;
                         if !contains(&root(loc), &folder) || contains(&folder, &root(loc)) {
                             return Err(Problem::Invalid);
                         }
@@ -673,7 +784,8 @@ impl Manager {
                         };
                         items.push(encode(&folder));
                     }
-                    Command::Hide(_, folder, false) | Command::Include(_, folder) => {
+                    Edit::Show(folder) | Edit::Include(folder) => {
+                        let folder = path(folder)?;
                         let items = if hide {
                             &mut loc.hidden
                         } else {
@@ -687,12 +799,18 @@ impl Manager {
                     }
                     _ => unreachable!(),
                 }
+                let disable = restart && !loc.enabled;
                 if profile == self.catalog.profile {
-                    return Ok(());
+                    return Ok(Change::Applied);
+                }
+                if (invalidate || disable)
+                    && self.interrupt_readers(&profile, |reader| reader == key)?
+                {
+                    return Ok(Change::WaitingForReaders);
                 }
                 self.catalog.save(profile)?;
                 if invalidate {
-                    self.discard(&[key])?;
+                    self.discard(&[key]);
                 } else if restart {
                     self.stop(key);
                 } else if let Some(was_watching) = was_watching {
@@ -700,7 +818,7 @@ impl Manager {
                 }
             }
         }
-        Ok(())
+        Ok(Change::Applied)
     }
 
     // Scheduling and watching affect future observations. A timer change
@@ -742,14 +860,22 @@ impl Manager {
         }
     }
 
-    fn discard(&mut self, keys: &[Uuid]) -> Result<(), Problem> {
-        let mut result = Ok(());
+    // The configuration is already durable. Publish a cleanup failure in
+    // storage status without rejecting the revision the editor just saved.
+    fn discard(&mut self, keys: &[Uuid]) {
         for &key in keys {
             self.stop(key);
             self.observations.remove(&key);
-            if let Err(problem) = self.catalog.remove_data(key) {
-                result = Err(problem);
-            }
+            let _ = self.remove_data(key);
+        }
+    }
+
+    fn remove_data(&mut self, key: Uuid) -> Result<(), Problem> {
+        let result = self.catalog.remove_data(key);
+        if result.is_ok() {
+            self.pending_cleanup.remove(&key);
+        } else {
+            self.pending_cleanup.insert(key);
         }
         result
     }
@@ -876,6 +1002,28 @@ impl Manager {
                 self.failure(&loc, error, previous)
             }
         };
+        progress.log_scan(
+            &self.catalog.base,
+            key,
+            match work {
+                Work::Rebuild => "rebuild",
+                Work::Verify => "verify",
+                Work::Refresh => "refresh",
+            },
+            match state.problem {
+                None => "ok",
+                Some(Problem::Cancelled) => "cancelled",
+                Some(Problem::Folder(error)) => error.as_str_name(),
+                Some(Problem::Storage) => "storage",
+                Some(Problem::Busy) => "busy",
+                Some(Problem::StaleRevision) => "stale_revision",
+                Some(Problem::Invalid) => "invalid",
+                Some(Problem::Overlap) => "overlap",
+                Some(Problem::Changed) => "changed",
+            },
+            state.count,
+            state.snapshot.as_ref().and_then(|s| s.coverage.as_ref()),
+        );
         self.observations.insert(key, state);
         if self.live.contains_key(&key) && loc.refresh != Some(original_refresh) {
             self.replan(key, original_refresh.watch_changes);
@@ -898,9 +1046,7 @@ impl Manager {
                 Problem::Folder(DirectoryError::Disconnected | DirectoryError::NotFound)
             ))
         {
-            if self.catalog.remove_data(key).is_err() {
-                self.problem = Some(Problem::Storage);
-            }
+            let _ = self.remove_data(key);
             previous = None;
         }
         if problem != Problem::Cancelled && schedule::automatic(loc) {

@@ -1,8 +1,10 @@
 //! Immutable analysis trees. No current index or filesystem is required.
 use crate::folder_size::ChildTotals;
 use crate::v1::{
-    AnalysisReadError, AnalysisResult, AnalysisRoot, AnalyzeFolders, FolderSizePage, IndexRevision,
-    ItemKind, ItemTarget, ReadAnalysisPage,
+    AnalysisFile, AnalysisFilesResult, AnalysisReadError, AnalysisResult, AnalysisRoot,
+    AnalyzeFolders, DirectoryError, FolderSizePage, FolderTotals, IndexRevision, ItemKind,
+    ItemTarget, PathValue, ReadAnalysisFiles, ReadAnalysisPage,
+    analysis_files_result::{Failure, Files, Outcome, failure::Reason},
 };
 
 fn valid_folder(target: &ItemTarget) -> bool {
@@ -16,6 +18,103 @@ pub(crate) fn valid_targets(folders: &[ItemTarget]) -> bool {
 impl AnalyzeFolders {
     pub fn valid(&self) -> bool {
         self.request_id != 0 && valid_targets(&self.folders)
+    }
+}
+
+impl ReadAnalysisFiles {
+    pub fn valid(&self) -> bool {
+        self.scope.is_some_and(|key| key.request_id != 0)
+            && self.path.as_ref().is_some_and(|path| path.valid())
+            && !self.directory_object_id.is_empty()
+            && self.direct.is_some()
+            && self.revision.as_ref().is_none_or(IndexRevision::valid)
+    }
+
+    pub fn failed(&self, reason: Reason) -> AnalysisFilesResult {
+        AnalysisFilesResult {
+            scope: self.scope,
+            outcome: Some(Outcome::Failed(Failure {
+                reason: Some(reason),
+            })),
+        }
+    }
+
+    pub fn listed(&self, entries: Vec<AnalysisFile>) -> AnalysisFilesResult {
+        let Some(totals) = self.direct.filter(|_| self.valid()) else {
+            return self.failed(Reason::InvalidRequest(Default::default()));
+        };
+        if let Err(reason) = totals.check_files(&entries, |_| true) {
+            return self.failed(reason);
+        }
+        AnalysisFilesResult {
+            scope: self.scope,
+            outcome: Some(Outcome::Files(Files { entries })),
+        }
+    }
+}
+
+impl FolderTotals {
+    /// Verify the original totals and names in one pass. Unknown lengths stay
+    /// unknown and contribute no bytes. Hosts can require a native component.
+    pub fn check_files(
+        &self,
+        entries: &[AnalysisFile],
+        is_component: impl Fn(&PathValue) -> bool,
+    ) -> Result<(), Reason> {
+        let changed = Reason::Changed(Default::default());
+        if entries.len() as u64 != self.files {
+            return Err(changed);
+        }
+        let invalid = Reason::InvalidRequest(Default::default());
+        let mut bytes = 0u64;
+        for entry in entries {
+            let name = entry.name.as_ref().ok_or(invalid)?;
+            if !name.valid() || !is_component(name) {
+                return Err(invalid);
+            }
+            bytes = bytes
+                .checked_add(entry.logical_bytes.unwrap_or_default())
+                .ok_or(changed)?;
+        }
+        (bytes == self.logical_bytes).then_some(()).ok_or(changed)
+    }
+}
+
+impl AnalysisFilesResult {
+    pub fn into_files(self, expected: &ReadAnalysisFiles) -> Result<Vec<AnalysisFile>, Reason> {
+        self.into_files_with(expected, |_| true)
+    }
+
+    pub fn into_files_with(
+        self,
+        expected: &ReadAnalysisFiles,
+        is_component: impl Fn(&PathValue) -> bool,
+    ) -> Result<Vec<AnalysisFile>, Reason> {
+        let invalid = Reason::InvalidRequest(Default::default());
+        if self.scope != expected.scope || !expected.valid() {
+            return Err(invalid);
+        }
+        match self.outcome {
+            Some(Outcome::Files(files)) => {
+                expected
+                    .direct
+                    .ok_or(invalid)?
+                    .check_files(&files.entries, is_component)?;
+                Ok(files.entries)
+            }
+            Some(Outcome::Failed(Failure {
+                reason: Some(reason),
+            })) => {
+                if let Reason::Read(code) = reason
+                    && !DirectoryError::try_from(code)
+                        .is_ok_and(|e| e != DirectoryError::Unspecified)
+                {
+                    return Err(invalid);
+                }
+                Err(reason)
+            }
+            _ => Err(invalid),
+        }
     }
 }
 

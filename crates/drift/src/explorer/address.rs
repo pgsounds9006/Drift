@@ -252,10 +252,8 @@ impl Explorer {
             if let Some(tree) = a.tree() {
                 return tree.scope.map(|id| tree.path(id));
             }
-            if let [report] = a.reports() {
-                return Some(report.path.clone());
-            }
-            return None;
+            let session = self.tabs.active_tab()?.analysis()?;
+            return listing::analysis::Analysis::single_target(&session.folders);
         }
         self.current_path()
     }
@@ -278,7 +276,7 @@ impl Explorer {
         }
     }
 
-    pub(crate) fn sync_analysis_address(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn sync_analysis_address(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.page.is_some() || self.active().analysis().is_none() {
             return;
         }
@@ -304,7 +302,7 @@ impl Explorer {
             .and_then(|a| a.tree())
             .and_then(|tree| tree.resolve(path?));
         if let Some(node) = target {
-            self.analysis_scope(Some(node), false, cx);
+            self.analysis_scope(Some(node), false, window, cx);
         } else if self.address.read(cx).value().as_ref() != self.address_text() {
             self.notify(Notice::Error(text::ADDRESS_INVALID), cx);
         }
@@ -381,6 +379,11 @@ impl Explorer {
         self.address.track(hover, cx);
     }
 
+    pub(super) fn edit_address(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.tree.clear_marks();
+        self.address.edit(window, cx);
+    }
+
     pub fn address_click(
         &mut self,
         event: &ClickEvent,
@@ -400,7 +403,7 @@ impl Explorer {
                 self.dispatch(Action::Navigate(location(&target)), window, cx);
             }
         } else {
-            self.address.edit(window, cx);
+            self.edit_address(window, cx);
         }
     }
 }

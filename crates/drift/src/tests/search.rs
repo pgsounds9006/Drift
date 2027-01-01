@@ -376,15 +376,32 @@ fn global_search_keeps_native_targets_and_the_origin_across_reveal(cx: &mut Test
         assert_eq!(menu.kind(), MenuKind::Selection);
         assert_eq!(copy.items, menu.items);
         assert!(menu.path.is_none());
-        let copy = w
-            .find_by_label(app.view.read(cx).locale.text(text::FILE_COPY_PATH))
-            .bounds();
+        let locale = app.view.read(cx).locale;
+        assert!(
+            w.try_find_by_label(locale.text(text::MENU_REVEAL))
+                .is_none()
+        );
+        assert!(
+            w.try_find_by_label(locale.text(text::MENU_ANALYZE))
+                .is_none()
+        );
+        let copy = w.find_by_label(locale.text(text::FILE_COPY_PATH)).bounds();
         w.click_at(
             "popup-menu",
             copy.center() - w.find("popup-menu").bounds().origin,
             cx,
         );
         assert_eq!(*app.copied.borrow(), [PathBuf::from(a), PathBuf::from(b)]);
+        w.render_frame(cx);
+        w.right_click(("result", 2_usize), cx);
+        w.render_frame(cx);
+        assert!(w.find_by_label(locale.text(text::MENU_REVEAL)).visible());
+        assert!(w.find_by_label(locale.text(text::MENU_ANALYZE)).visible());
+        assert!(
+            w.try_find_by_label(locale.text(text::MENU_OPEN_TAB))
+                .is_none()
+        );
+        w.press("escape", cx);
         w.render_frame(cx);
         w.double_click(("result", 2_usize), cx);
         assert_eq!(app.view.read(cx).path(), PathBuf::from(r"D:\견적"));
@@ -589,7 +606,7 @@ fn live_index_refresh_keeps_the_viewport_and_only_the_same_object(cx: &mut TestA
         w.render_frame(cx);
         w.right_click(("result", 300usize), cx);
         w.render_frame(cx);
-        assert!(app.view.read(cx).menu_session.is_some());
+        assert!(app.view.read(cx).menu.is_open());
         app.view.update(cx, |v, cx| v.index_changed(true, cx));
         w.render_frame(cx);
         assert!(w.find(("result", 300usize)).selected().unwrap());
@@ -610,7 +627,7 @@ fn live_index_refresh_keeps_the_viewport_and_only_the_same_object(cx: &mut TestA
         cx.update_window(app.window.into(), |_, w, cx| {
             w.render_frame(cx);
             assert_eq!(w.find(("result", 301usize)).selected().unwrap(), !replaced);
-            let menu = app.view.read(cx).menu_session.as_ref();
+            let menu = app.view.read(cx).menu.active();
             assert_eq!(menu.is_some(), !replaced);
             if let Some(menu) = menu {
                 assert!(menu.targets_row(|i| i == 301));
@@ -646,9 +663,75 @@ fn live_index_refresh_keeps_the_viewport_and_only_the_same_object(cx: &mut TestA
         assert!(w.find(("result", 0usize)).visible());
         // A source or policy retirement cannot wait on the next page.
         app.view.update(cx, |v, cx| v.index_changed(false, cx));
-        assert!(app.view.read(cx).active().search().unwrap().total.is_none());
+        assert!(
+            app.view
+                .read(cx)
+                .active()
+                .search()
+                .unwrap()
+                .total()
+                .is_none()
+        );
     })
     .unwrap();
+}
+
+#[gpui_kit::test]
+fn reloading_an_evicted_page_retires_only_the_replaced_objects_menu(cx: &mut TestAppContext) {
+    let app = open(cx, &[LOCAL]);
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.press("ctrl-p", cx);
+        w.render_frame(cx);
+        w.input("work", cx);
+    })
+    .unwrap();
+    app.busy_after_ms(cx, 180);
+    let deliver = |cx: &mut TestAppContext, page: usize, object: u8| {
+        let (q, reply) = app
+            .searches
+            .try_recv()
+            .unwrap_or_else(|error| panic!("page {page}, object {object}: {error}"));
+        assert_eq!(q.offset as usize, page * crate::search::PAGE);
+        let hits = (q.offset..q.offset + q.limit)
+            .map(|n| {
+                let mut row = hit(&format!(r"C:\work\{n}"), false);
+                row.object_id = vec![object];
+                row
+            })
+            .collect();
+        reply.try_send(page_of(&q, 50_000, hits)).unwrap();
+        cx.run_until_parked();
+    };
+    deliver(cx, 0, 1);
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        w.right_click(("result", 0usize), cx);
+        w.render_frame(cx);
+    })
+    .unwrap();
+    let (_, provider) = app.menus.try_recv().unwrap();
+    for object in [1, 2] {
+        for page in (1..=8).chain([0]) {
+            let at = page * crate::search::PAGE;
+            cx.update_window(app.window.into(), |_, w, cx| {
+                app.view
+                    .read(cx)
+                    .active()
+                    .scroll
+                    .scroll_to_item_strict(at + 40, gpui_kit::ScrollStrategy::Center);
+                w.render_frame(cx);
+            })
+            .unwrap();
+            cx.run_until_parked();
+            deliver(cx, page, object);
+        }
+        cx.update(|cx| {
+            let view = app.view.read(cx);
+            assert_eq!(view.active().selection.contains(0), object == 1);
+            assert_eq!(view.menu.is_open(), object == 1);
+        });
+        assert_eq!(provider.is_closed(), object == 2);
+    }
 }
 
 #[gpui_kit::test]
@@ -715,7 +798,10 @@ fn rapid_scroll_discards_queued_pages_without_losing_the_list(cx: &mut TestAppCo
         assert!(w.try_find("retry-pages").is_none());
         w.find(("result", 32 * request.limit as usize + 40));
         let search = app.view.read(cx).active().search().unwrap();
-        assert_eq!(search.selected[&0].item.path, PathBuf::from(r"C:\skills\0"));
+        assert_eq!(
+            search.single_hit().unwrap().path,
+            PathBuf::from(r"C:\skills\0")
+        );
         let at = 32 * request.limit as usize + 40;
         w.click_with_options(
             ("entry-location", at),
@@ -769,7 +855,7 @@ fn late_search_is_discarded_and_far_scroll_requests_only_visible_pages(cx: &mut 
         w.render_frame(cx);
         assert!(app.searches.is_empty());
         let view = app.view.read(cx);
-        assert_eq!(view.active().search().unwrap().total, Some(500_000));
+        assert_eq!(view.active().search().unwrap().total(), Some(500_000));
         view.active()
             .scroll
             .scroll_to_item_strict(400_000, gpui_kit::ScrollStrategy::Center);
@@ -880,7 +966,7 @@ fn unavailable_provider_does_not_block_navigation_and_can_retry(cx: &mut TestApp
 
 #[gpui_kit::test]
 fn ctrl_p_searches_the_registered_tree_and_retracts_hidden_results(cx: &mut TestAppContext) {
-    use crate::index::manager::{Command, Service};
+    use crate::index::manager::{Service, command};
     use drift_core::v1::{IndexNameRules, IndexRules};
     use std::{fs, time::Duration};
 
@@ -912,13 +998,14 @@ fn ctrl_p_searches_the_registered_tree_and_retracts_hidden_results(cx: &mut Test
         cx.run_until_parked();
     };
     publish(cx);
-    cx.update(|cx| Service::send(cx, Command::Add(folder)));
+    smol::block_on(cx.update(|cx| Service::submit(cx, command::add(&folder)))).unwrap();
     while !cx.update(|cx| {
         cx.global::<Service>()
             .state()
+            .status
             .locations
             .first()
-            .is_some_and(|s| s.verified())
+            .is_some_and(|s| s.verified_count.is_some())
     }) {
         publish(cx);
     }
@@ -942,33 +1029,34 @@ fn ctrl_p_searches_the_registered_tree_and_retracts_hidden_results(cx: &mut Test
         assert_eq!(w.find(("result", 0usize)).selected(), Some(true));
         let search = app.view.read(cx).active().search().unwrap();
         assert_eq!(search.single_hit().unwrap().path, target);
-        Service::send(
+        smol::block_on(Service::submit(
             cx,
-            Command::Rules(
+            command::rules(
                 None,
-                Box::new(IndexRules {
+                IndexRules {
                     collection: None,
                     search: Some(IndexNameRules {
                         exclude_files: vec!["*.pdf".into()],
                         ..Default::default()
                     }),
-                }),
+                },
             ),
-        );
+        ))
+        .unwrap();
     })
     .unwrap();
     publish(cx);
     answer(cx);
     cx.update_window(app.window.into(), |_, w, cx| {
         let locale = app.view.read(cx).locale;
-        let mut state = cx.global::<Service>().state().clone();
+        let mut state = cx.global::<Service>().fixture_publication();
         for (queued, refreshing, message) in [
             (true, false, text::SEARCH_NO_RESULTS_YET),
             (true, true, text::SEARCH_NO_RESULTS),
             (false, false, text::SEARCH_NO_RESULTS),
         ] {
-            state.locations[0].queued = queued;
-            state.locations[0].refreshing = refreshing;
+            state.status.locations[0].queued = queued;
+            state.status.locations[0].refreshing = refreshing;
             cx.global_mut::<Service>().publish(state.clone());
             w.refresh();
             w.render_frame(cx);
@@ -988,8 +1076,14 @@ fn ctrl_p_searches_the_registered_tree_and_retracts_hidden_results(cx: &mut Test
                 .single_hit()
                 .is_none()
         );
-        assert_eq!(app.view.read(cx).active().search().unwrap().total, Some(0));
-        assert_eq!(cx.global::<Service>().state().locations[0].count(), 3);
+        assert_eq!(
+            app.view.read(cx).active().search().unwrap().total(),
+            Some(0)
+        );
+        assert_eq!(
+            cx.global::<Service>().state().status.locations[0].verified_count,
+            Some(3)
+        );
         assert!(app.searches.is_empty());
         cx.remove_global::<Service>();
     });
@@ -1174,9 +1268,9 @@ fn refreshed_search_retires_row_inputs_even_at_the_same_path_and_position(cx: &m
         );
         w.render_frame(cx);
         app.view.update(cx, |view, cx| {
-            assert!(view.menu_session.is_some());
+            assert!(view.menu.is_open());
             view.refresh_search(view.tabs.origin(), cx);
-            assert!(view.menu_session.is_none());
+            assert!(!view.menu.is_open());
         });
         assert!(app.transfers.is_empty());
     })
@@ -1405,7 +1499,7 @@ fn select_all_resolves_offscreen_pages_before_running_file_actions(cx: &mut Test
     .unwrap();
     app.busy_after_ms(cx, 180);
     let (request, tx) = app.searches.try_recv().unwrap();
-    let count = request.limit + 2;
+    let count = 4 * request.limit + 2;
     let reply = |q: &SearchRequest| {
         page_of(
             q,
@@ -1421,7 +1515,6 @@ fn select_all_resolves_offscreen_pages_before_running_file_actions(cx: &mut Test
         w.render_frame(cx);
         w.click(("result", 0_usize), cx);
         w.press("ctrl-a", cx);
-        w.render_frame(cx);
         w.press("ctrl-c", cx);
         w.press("delete", cx);
         assert!(app.commands.is_empty() && app.transfers.is_empty());
@@ -1430,7 +1523,46 @@ fn select_all_resolves_offscreen_pages_before_running_file_actions(cx: &mut Test
     cx.run_until_parked();
     let (next, tx) = app.searches.try_recv().unwrap();
     assert_eq!(next.offset, request.limit);
+    assert!(app.searches.is_empty());
     tx.try_send(reply(&next)).unwrap();
+    cx.run_until_parked();
+    // Each accepted page advances the selection even without another frame.
+    let (middle, tx) = app.searches.try_recv().unwrap();
+    assert_eq!(middle.offset, 2 * request.limit);
+    keys(&app, cx, &["ctrl-1"]);
+    tx.try_send(reply(&middle)).unwrap();
+    cx.run_until_parked();
+    assert!(app.searches.is_empty());
+    keys(&app, cx, &["ctrl-2"]);
+
+    let (covered, tx) = app.searches.try_recv().unwrap();
+    assert_eq!(covered.offset, 3 * request.limit);
+    cx.update_window(app.window.into(), |_, w, cx| w.click("settings", cx))
+        .unwrap();
+    tx.try_send(reply(&covered)).unwrap();
+    cx.run_until_parked();
+    assert!(app.searches.is_empty());
+    keys(&app, cx, &["escape"]);
+
+    let (tail, tx) = app.searches.try_recv().unwrap();
+    assert_eq!(tail.offset, 4 * request.limit);
+    assert_eq!(tail.query_id, request.query_id);
+    assert!(app.searches.is_empty());
+    tx.try_send(tail.reply(Err(SearchError::TimedOut))).unwrap();
+    cx.run_until_parked();
+    assert!(app.searches.is_empty());
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        w.press("ctrl-c", cx);
+        assert!(app.commands.is_empty());
+        assert!(app.searches.is_empty());
+        w.click("retry-pages", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let (retry, tx) = app.searches.try_recv().unwrap();
+    assert_eq!(retry, tail);
+    tx.try_send(reply(&retry)).unwrap();
     cx.run_until_parked();
     assert!(app.commands.is_empty() && app.transfers.is_empty());
     cx.update_window(app.window.into(), |_, w, cx| {

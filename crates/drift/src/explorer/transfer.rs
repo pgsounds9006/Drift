@@ -2,7 +2,7 @@
 use super::{
     Explorer,
     clipboard::ClipboardEffect,
-    files::{Direction, Refresh},
+    files::{Direction, Refresh, TransferStatus},
 };
 use crate::{
     feedback::{Notice, action_message},
@@ -19,6 +19,16 @@ use gpui_kit::{Context, Window};
 use std::{collections::HashSet, path::Path};
 
 impl Explorer {
+    pub(crate) fn transfer_status_data(&self) -> Option<TransferStatus> {
+        self.files.status()
+    }
+
+    pub(crate) fn cancel_transfer(&self, id: u64, cx: &mut Context<Self>) {
+        if self.files.request_cancel(id) {
+            cx.notify();
+        }
+    }
+
     pub fn copy_text(&mut self, text: ClipboardText<'_>, cx: &mut Context<Self>) {
         self.copy_with_notice(text, Notice::Copied, cx);
     }
@@ -243,7 +253,7 @@ impl Explorer {
             self.refresh_folders(&folders, window, cx);
         }
         if let Some((target, _)) = edit {
-            self.queue_folder_edit(target);
+            self.queue_folder_edit(target, window, cx);
         }
         if search {
             self.refresh_search(origin, cx);

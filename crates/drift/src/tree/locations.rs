@@ -7,6 +7,7 @@ pub(crate) struct GroupEdit {
     pub id: u64,
     pub input: Entity<InputState>,
     pub _events: Subscription,
+    pub _blur: Subscription,
 }
 
 #[derive(Default)]

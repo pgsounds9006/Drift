@@ -19,6 +19,118 @@ fn revision(scope: u8, generation: u64) -> IndexRevision {
     }
 }
 
+#[test]
+fn command_acknowledges_a_revision_even_when_it_is_zero() {
+    use drift_core::v1::{IndexConfigurationResult, index_configuration_result::Outcome};
+    for revision in [0, u64::MAX] {
+        let reply = IndexConfigurationResult {
+            outcome: Some(Outcome::Revision(revision)),
+        };
+        assert_eq!(replay(&reply), reply);
+    }
+}
+
+#[test]
+fn direct_files_are_bound_to_the_analysis_and_original_totals() {
+    use drift_core::v1::{
+        AnalysisFile, AnalysisFolderRef, DirectoryError, ReadAnalysisFiles,
+        analysis_files_result::failure::Reason,
+    };
+    let scope = AnalysisFolderRef {
+        request_id: 8,
+        target_index: 2,
+        folder_id: 13,
+    };
+    let mut read = replay(&ReadAnalysisFiles {
+        scope: Some(scope),
+        path: Some(path(r"C:\folder")),
+        directory_object_id: vec![1],
+        revision: Some(revision(1, 7)),
+        direct: Some(FolderTotals {
+            files: 2,
+            logical_bytes: 7,
+            folders: 3,
+        }),
+    });
+    let file = |n, logical_bytes| AnalysisFile {
+        name: Some(path(n)),
+        logical_bytes,
+        hidden: true,
+    };
+    let entries = vec![file("one", Some(7)), file("two", None)];
+    let ok = replay(&read.listed(entries.clone()));
+    assert_eq!(ok.clone().into_files(&read).unwrap(), entries);
+    // A consumer can receive a wire result that bypassed the producer helper.
+    for name in [None, Some(path("")), Some(path("bad\0name"))] {
+        let mut received = ok.clone();
+        let Some(drift_core::v1::analysis_files_result::Outcome::Files(files)) =
+            &mut received.outcome
+        else {
+            panic!("files expected");
+        };
+        files.entries[0].name = name;
+        assert!(matches!(
+            replay(&received).into_files(&read),
+            Err(Reason::InvalidRequest(_))
+        ));
+    }
+    let mut differing = read.clone();
+    differing.direct.as_mut().unwrap().logical_bytes += 1;
+    assert!(matches!(
+        ok.clone().into_files(&differing),
+        Err(Reason::Changed(_))
+    ));
+    for code in [0, i32::MAX] {
+        assert!(matches!(
+            replay(&read.failed(Reason::Read(code))).into_files(&read),
+            Err(Reason::InvalidRequest(_))
+        ));
+    }
+    for other in [
+        AnalysisFolderRef {
+            request_id: 9,
+            ..scope
+        },
+        AnalysisFolderRef {
+            target_index: 1,
+            ..scope
+        },
+        AnalysisFolderRef {
+            folder_id: 0,
+            ..scope
+        },
+    ] {
+        assert!(matches!(
+            ok.clone().into_files(&ReadAnalysisFiles {
+                scope: Some(other),
+                ..read.clone()
+            }),
+            Err(Reason::InvalidRequest(_))
+        ));
+    }
+    for changed in [
+        vec![file("one", Some(7))],
+        vec![file("one", Some(7)), file("two", Some(1))],
+        vec![file("one", Some(u64::MAX)), file("two", Some(8))],
+    ] {
+        assert!(matches!(
+            replay(&read.listed(changed)).into_files(&read),
+            Err(Reason::Changed(_))
+        ));
+    }
+    let failure = Reason::Read(DirectoryError::AccessDenied.into());
+    assert_eq!(
+        replay(&read.failed(failure)).into_files(&read),
+        Err(failure)
+    );
+    read.directory_object_id.clear();
+    assert!(!read.valid());
+    assert!(matches!(
+        read.listed(entries).into_files(&read),
+        Err(Reason::InvalidRequest(_))
+    ));
+}
+
 fn path(name: &str) -> PathValue {
     Representation::Text(name.to_owned()).into()
 }

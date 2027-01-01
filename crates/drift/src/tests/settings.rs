@@ -808,7 +808,7 @@ fn restoring_one_settings_group_preserves_other_groups_and_manual_widths(cx: &mu
 
 #[gpui_kit::test]
 fn index_page_routes_folder_selection_and_confirms_only_index_deletion(cx: &mut TestAppContext) {
-    use crate::index::manager::{Command, Service};
+    use crate::index::manager::{Edit, Service};
     let folder = PathBuf::from(LOCAL).join("project-".repeat(25));
     let commands = cx.update(|cx| Service::fixture(cx, folder));
     let app = open(cx, &[LOCAL]);
@@ -823,9 +823,9 @@ fn index_page_routes_folder_selection_and_confirms_only_index_deletion(cx: &mut 
             "drift://settings/index"
         );
         let locale = app.view.read(cx).locale;
-        let mut state = cx.global::<Service>().state().clone();
+        let mut state = cx.global::<Service>().fixture_publication();
         for queued in [true, false] {
-            state.locations[0].queued = queued;
+            state.status.locations[0].queued = queued;
             cx.global_mut::<Service>().publish(state.clone());
             w.refresh();
             w.render_frame(cx);
@@ -835,18 +835,32 @@ fn index_page_routes_folder_selection_and_confirms_only_index_deletion(cx: &mut 
             } else {
                 text::index_verified(locale, "42".to_owned())
             };
-            assert!(w.find("index-details").label().unwrap().contains(&format!("\n{expected}  ·  ")));
+            assert!(
+                w.find("index-details")
+                    .label()
+                    .unwrap()
+                    .contains(&format!("\n{expected}  ·  "))
+            );
         }
         assert!(commands.try_recv().is_err());
         w.click("index-common-search", cx);
         w.render_frame(cx);
         w.click("index-rule-hidden", cx);
         w.click("index-apply", cx);
-        let Ok(Command::At(_, command)) = commands.try_recv() else { panic!("missing search rules") };
-        let Command::Rules(None, rules) = *command else { panic!("expected a common search rule") };
+        let command = commands.try_recv().unwrap();
+        assert_eq!(command.expected_revision, Some(0));
+        assert!(command.registration_id.is_none());
+        let Some(Edit::Rules(rules)) = command.action else {
+            panic!("expected a common search rule")
+        };
         assert!(rules.search.as_ref().unwrap().exclude_hidden);
         assert!(rules.collection.is_none());
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(app.window.into(), |_, w, cx| {
         w.render_frame(cx);
+        assert!(w.try_find("index-apply").is_none());
         assert!(w.try_find("index-collection-rules").is_none());
         w.click("index-details", cx);
         w.render_frame(cx);
@@ -856,10 +870,13 @@ fn index_page_routes_folder_selection_and_confirms_only_index_deletion(cx: &mut 
         assert!(commands.try_recv().is_err());
         w.render_frame(cx);
         w.click("index-manual", cx);
-        let Command::At(0, command) = commands.try_recv().unwrap() else { panic!("missing policy revision") };
-        assert!(matches!(*command, Command::Refresh(key, policy) if key.is_nil() && policy.watch_changes && matches!(policy.schedule,Some(crate::index::manager::Schedule::NoSchedule(_)))));
+        let command = commands.try_recv().unwrap();
+        assert_eq!(command.expected_revision,Some(0));
+        assert!(matches!(command.action, Some(Edit::Refresh(policy)) if command.registration_id == Some(vec![0;16]) && policy.watch_changes && matches!(policy.schedule,Some(crate::index::manager::Schedule::NoSchedule(_)))));
         w.click("index-sync", cx);
-        assert!(matches!(commands.try_recv(),Ok(Command::Sync(key)) if key.is_nil()));
+        let sync = commands.try_recv().unwrap();
+        assert_eq!(sync.registration_id,Some(vec![0;16]));
+        assert!(matches!(sync.action,Some(Edit::Sync(_))));
         w.click("index-details", cx);
         w.render_frame(cx);
         assert!(w.try_find("index-clear").is_none());
@@ -873,10 +890,11 @@ fn index_page_routes_folder_selection_and_confirms_only_index_deletion(cx: &mut 
         Some(vec![PathBuf::from(r"D:\sample")])
     });
     cx.run_until_parked();
-    let Command::At(0, command) = commands.try_recv().unwrap() else {
-        panic!("missing add revision")
-    };
-    assert!(matches!(*command, Command::Add(path) if path == std::path::Path::new(r"D:\sample")));
+    let command = commands.try_recv().unwrap();
+    assert_eq!(command.expected_revision, Some(0));
+    assert!(
+        matches!(command.action, Some(Edit::Add(path)) if path == crate::platform::encode(r"D:\sample".as_ref()))
+    );
     for accept in [false, true] {
         cx.update_window(app.window.into(), |_, w, cx| {
             w.render_frame(cx);
@@ -892,9 +910,8 @@ fn index_page_routes_folder_selection_and_confirms_only_index_deletion(cx: &mut 
         if accept {
             // A different window changed the covered roots while we waited.
             cx.update(|cx| {
-                let mut next = cx.global::<Service>().state().clone();
-                next.configuration.revision += 1;
-                next.status.configuration_revision = next.configuration.revision;
+                let mut next = cx.global::<Service>().fixture_publication();
+                next.advance_revision();
                 cx.global_mut::<Service>().publish(next);
             });
         }
@@ -911,10 +928,9 @@ fn index_page_routes_folder_selection_and_confirms_only_index_deletion(cx: &mut 
         .unwrap();
         cx.run_until_parked();
         if accept {
-            let Command::At(0, command) = commands.try_recv().unwrap() else {
-                panic!("must confirm only the previously displayed registrations")
-            };
-            assert!(matches!(*command, Command::Clear));
+            let command = commands.try_recv().unwrap();
+            assert_eq!(command.expected_revision, Some(0));
+            assert!(matches!(command.action, Some(Edit::Clear(_))));
         } else {
             assert!(commands.try_recv().is_err());
         }
@@ -941,30 +957,23 @@ fn index_page_routes_folder_selection_and_confirms_only_index_deletion(cx: &mut 
 
 #[gpui_kit::test]
 fn index_details_keep_their_registration_and_only_clear_the_edited_layer(cx: &mut TestAppContext) {
-    use crate::index::manager::{Command, Service};
-    use drift_core::v1::{IndexNameRules, IndexRules, index_configuration::Registration};
+    use crate::index::manager::{Edit, Service};
+    use drift_core::v1::{IndexNameRules, IndexRules};
     let first = uuid::Uuid::nil();
     let second = uuid::Uuid::from_u128(42);
     let commands = cx.update(|cx| {
         let commands = Service::fixture(cx, PathBuf::from(r"C:\Projects"));
-        let mut state = cx.global::<Service>().state().clone();
-        let mut other = state.locations[0].clone();
-        other.root = PathBuf::from(r"\\archive\Projects");
-        other.id = second;
-        state.locations.push(other);
-        state.configuration.registrations.push(Registration {
-            id: first.as_bytes().to_vec(),
-            rules: Some(IndexRules {
-                collection: Some(IndexNameRules {
-                    exclude_folders: vec![".git".into()],
-                    ..Default::default()
-                }),
-                search: Some(IndexNameRules {
-                    exclude_hidden: true,
-                    ..Default::default()
-                }),
+        let mut state = cx.global::<Service>().fixture_publication();
+        state.add_location(second, PathBuf::from(r"\\archive\Projects"));
+        state.configuration.registrations[0].rules = Some(IndexRules {
+            collection: Some(IndexNameRules {
+                exclude_folders: vec![".git".into()],
+                ..Default::default()
             }),
-            ..Default::default()
+            search: Some(IndexNameRules {
+                exclude_hidden: true,
+                ..Default::default()
+            }),
         });
         cx.global_mut::<Service>().publish(state);
         commands
@@ -987,13 +996,14 @@ fn index_details_keep_their_registration_and_only_clear_the_edited_layer(cx: &mu
         }
         w.within(gpui_kit::SharedString::from(first.to_string()))
             .click("index-sync", cx);
-        assert!(matches!(commands.try_recv(), Ok(Command::Sync(id)) if id == first));
+        let sync = commands.try_recv().unwrap();
+        assert_eq!(sync.registration_id.as_deref(),Some(first.as_bytes().as_slice()));
+        assert!(matches!(sync.action,Some(Edit::Sync(_))));
         w.within(gpui_kit::SharedString::from(second.to_string()))
             .click("index-enabled", cx);
-        let Ok(Command::At(0, command)) = commands.try_recv() else {
-            panic!("missing enable revision")
-        };
-        assert!(matches!(*command, Command::Enable(id, false) if id == second));
+        let command = commands.try_recv().unwrap();
+        assert_eq!(command.expected_revision,Some(0));
+        assert!(matches!(command.action, Some(Edit::Enable(false)) if command.registration_id.as_deref() == Some(second.as_bytes().as_slice())));
         assert!(app.view.read(cx).settings.index_page.expanded.is_empty());
         w.within(gpui_kit::SharedString::from(first.to_string()))
             .click("index-details", cx);
@@ -1006,9 +1016,9 @@ fn index_details_keep_their_registration_and_only_clear_the_edited_layer(cx: &mu
         w.render_frame(cx);
         assert!(w.find("index-watch").visible());
         assert!(commands.try_recv().is_err());
-        let mut changed = cx.global::<Service>().state().clone();
-        changed.locations.reverse();
-        changed.paused = true;
+        let mut changed = cx.global::<Service>().fixture_publication();
+        changed.configuration.registrations.reverse();
+        changed.configuration.paused = true;
         cx.global_mut::<Service>().publish(changed);
         w.refresh();
         w.render_frame(cx);
@@ -1025,15 +1035,17 @@ fn index_details_keep_their_registration_and_only_clear_the_edited_layer(cx: &mu
         w.render_frame(cx);
         w.click("index-reset-rules", cx);
         w.click("index-apply", cx);
-        let Command::At(0, command) = commands.try_recv().unwrap() else {
-            panic!("no revision")
-        };
-        let Command::Rules(Some(id), rules) = *command else {
+        let command = commands.try_recv().unwrap();
+        assert_eq!(command.expected_revision,Some(0));
+        let Some(Edit::Rules(rules)) = command.action else {
             panic!("no location")
         };
-        assert_eq!(id, first);
+        assert_eq!(command.registration_id.as_deref(),Some(first.as_bytes().as_slice()));
         assert!(rules.search.is_none());
         assert_eq!(rules.collection.unwrap().exclude_folders, [".git"]);
+    }).unwrap();
+    cx.run_until_parked();
+    cx.update_window(app.window.into(), |_, w, cx| {
         w.render_frame(cx);
         w.click("drift://settings/files", cx);
         w.click("drift://settings/index", cx);
@@ -1044,23 +1056,159 @@ fn index_details_keep_their_registration_and_only_clear_the_edited_layer(cx: &mu
     .unwrap();
 }
 
-#[gpui_kit::test]
-fn index_editors_validate_enter_before_committing_to_the_opened_location(cx: &mut TestAppContext) {
-    use crate::index::manager::{Command, Schedule, Service};
-    let root = r"\\archive\Projects";
-    let commands = cx.update(|cx| Service::fixture(cx, root.into()));
+fn open_index_editor(cx: &mut TestAppContext, buttons: &[&'static str]) -> Fixture {
     let app = open(cx, &[LOCAL]);
     cx.simulate_window_resize(app.window.into(), size(px(1080.), px(870.)));
     cx.update_window(app.window.into(), |_, w, cx| {
         w.render_frame(cx);
         w.click("settings", cx);
         w.click("drift://settings/index", cx);
-        w.click("index-details", cx);
-        w.click("index-daily", cx);
+        for &button in buttons {
+            w.click(button, cx);
+        }
         w.render_frame(cx);
     })
     .unwrap();
     cx.run_until_parked();
+    app
+}
+
+#[gpui_kit::test]
+fn index_rule_reply_belongs_to_the_open_draft(cx: &mut TestAppContext) {
+    use crate::index::manager::{Edit, Problem, Service};
+    use drift_core::v1::{IndexNameRules, IndexRules};
+    let commands = cx.update(|cx| Service::fixture(cx, LOCAL.into()));
+    let app = open_index_editor(cx, &["index-common-search"]);
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.input("cache", cx);
+        w.press("enter", cx);
+        w.press("enter", cx);
+        w.render_frame(cx);
+        assert!(w.find("index-apply").visible());
+        let original = commands.answer(Err(Problem::StaleRevision)).unwrap();
+        assert_eq!(original.expected_revision, Some(0));
+        assert!(commands.try_recv().is_err());
+        let mut next = cx.global::<Service>().fixture_publication();
+        next.advance_revision();
+        next.configuration.common = Some(IndexRules {
+            collection: Some(IndexNameRules {
+                exclude_hidden: true,
+                ..Default::default()
+            }),
+            search: None,
+        });
+        cx.global_mut::<Service>().publish(next);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        assert_eq!(
+            w.find("index-validation").label(),
+            Some(app.view.read(cx).locale.text(text::INDEX_STALE))
+        );
+        w.click("index-apply", cx);
+        let retry = commands.try_recv().unwrap();
+        assert_eq!(retry.expected_revision, Some(1));
+        let Some(Edit::Rules(rules)) = retry.action else {
+            panic!("missing rules")
+        };
+        assert!(rules.collection.unwrap().exclude_hidden);
+        assert_eq!(rules.search.unwrap().exclude_folders, ["cache"]);
+        w.click("index-cancel", cx);
+        w.render_frame(cx);
+        w.click("index-common-collection", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        assert!(w.find("index-apply").visible());
+        assert!(w.try_find("index-validation").is_none());
+        w.click("index-cancel", cx);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn index_cleanup_warning_is_separate_from_a_successful_rule_save(cx: &mut TestAppContext) {
+    use crate::index::manager::{Service, StorageProblem};
+    let commands = cx.update(|cx| Service::fixture(cx, LOCAL.into()));
+    let app = open_index_editor(cx, &["index-common-collection"]);
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.input("cache", cx);
+        w.press("enter", cx);
+        let mut next = cx.global::<Service>().fixture_publication();
+        next.advance_revision();
+        next.storage_problem = Some(StorageProblem::Cleanup);
+        commands.answer(Ok(next.configuration.revision)).unwrap();
+        cx.global_mut::<Service>().publish(next);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        assert!(w.try_find("index-apply").is_none());
+        assert_eq!(
+            w.find("index-storage-error").label(),
+            Some(app.view.read(cx).locale.text(text::INDEX_CLEANUP_ERROR))
+        );
+        let mut next = cx.global::<Service>().fixture_publication();
+        next.storage_problem = None;
+        cx.global_mut::<Service>().publish(next);
+        w.refresh();
+        w.render_frame(cx);
+        assert!(w.try_find("index-storage-error").is_none());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn index_saving_a_draft_keeps_edits_made_while_waiting(cx: &mut TestAppContext) {
+    use crate::index::manager::{Edit, Service};
+    use drift_core::v1::IndexRules;
+    let commands = cx.update(|cx| Service::fixture(cx, LOCAL.into()));
+    let app = open_index_editor(cx, &["index-common-search"]);
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.input("cache", cx);
+        w.press("enter", cx);
+        w.render_frame(cx);
+        w.click("index-reset-rules", cx);
+        let first = commands.answer(Ok(1)).unwrap();
+        assert_eq!(first.expected_revision, Some(0));
+        assert!(matches!(
+            first.action,
+            Some(Edit::Rules(IndexRules {
+                search: Some(_),
+                ..
+            }))
+        ));
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        assert!(w.try_find("index-validation").is_none());
+        w.click("index-apply", cx);
+        let second = commands.try_recv().unwrap();
+        assert_eq!(second.expected_revision, Some(1));
+        assert_eq!(second.action, Some(Edit::Rules(IndexRules::default())));
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        assert!(w.try_find("index-apply").is_none());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn index_editors_validate_enter_before_committing_to_the_opened_location(cx: &mut TestAppContext) {
+    use crate::index::manager::{Edit, Problem, Schedule, Service};
+    let root = r"\\archive\Projects";
+    let commands = cx.update(|cx| Service::fixture(cx, root.into()));
+    let app = open_index_editor(cx, &["index-details", "index-daily"]);
     cx.update_window(app.window.into(), |_, w, cx| {
         w.render_frame(cx);
         assert_eq!(w.find("index-rule-target").label(), Some(root));
@@ -1074,11 +1222,47 @@ fn index_editors_validate_enter_before_committing_to_the_opened_location(cx: &mu
         w.input("90", cx);
         w.press("enter", cx);
         w.render_frame(cx);
-        let Ok(Command::At(0, command)) = commands.try_recv() else { panic!("no schedule") };
-        assert!(matches!(*command, Command::Refresh(key, policy)
-            if key.is_nil() && policy.watch_changes && matches!(policy.schedule, Some(Schedule::IntervalMinutes(90)))));
+        let command = commands.answer(Err(Problem::StaleRevision)).unwrap();
+        assert_eq!(command.expected_revision, Some(0));
+        assert_eq!(command.registration_id, Some(vec![0; 16]));
+        assert!(matches!(command.action, Some(Edit::Refresh(policy))
+            if policy.watch_changes && policy.schedule == Some(Schedule::IntervalMinutes(90))));
         assert!(commands.try_recv().is_err());
-    }).unwrap();
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(app.window.into(), |_, w, cx| {
+        let mut next = cx.global::<Service>().fixture_publication();
+        let refresh = next.configuration.registrations[0]
+            .refresh
+            .as_mut()
+            .unwrap();
+        let original = refresh.schedule.replace(Schedule::IntervalMinutes(30));
+        next.advance_revision();
+        cx.global_mut::<Service>().publish(next.clone());
+        w.render_frame(cx);
+        w.click("index-apply", cx);
+        assert!(
+            commands.try_recv().is_err(),
+            "another window changed the schedule"
+        );
+
+        let refresh = next.configuration.registrations[0]
+            .refresh
+            .as_mut()
+            .unwrap();
+        refresh.schedule = original;
+        refresh.watch_changes = false;
+        next.advance_revision();
+        cx.global_mut::<Service>().publish(next);
+        w.render_frame(cx);
+        w.click("index-apply", cx);
+        let retry = commands.try_recv().unwrap();
+        assert_eq!(retry.expected_revision, Some(2));
+        assert!(matches!(retry.action, Some(Edit::Refresh(policy))
+            if !policy.watch_changes && policy.schedule == Some(Schedule::IntervalMinutes(90))));
+    })
+    .unwrap();
     cx.run_until_parked();
     cx.update_window(app.window.into(), |_, w, cx| {
         w.render_frame(cx);
@@ -1111,13 +1295,13 @@ fn index_editors_validate_enter_before_committing_to_the_opened_location(cx: &mu
         w.render_frame(cx);
         assert!(w.try_find("index-validation").is_none());
         w.press("enter", cx);
-        let Ok(Command::At(0, command)) = commands.try_recv() else {
-            panic!("no rules")
-        };
-        let Command::Rules(Some(key), rules) = *command else {
+        let command = commands.try_recv().unwrap();
+        assert_eq!(command.expected_revision, Some(2));
+        let Some(Edit::Rules(rules)) = command.action else {
             panic!("unexpected command")
         };
-        assert!(key.is_nil() && rules.collection.is_none());
+        assert_eq!(command.registration_id, Some(vec![0; 16]));
+        assert!(rules.collection.is_none());
         assert_eq!(rules.search.unwrap().exclude_folders, [".git", ".vs"]);
         assert!(commands.try_recv().is_err());
     })
@@ -1134,9 +1318,11 @@ fn index_watch_refresh_keeps_counts_without_listing_omissions(cx: &mut TestAppCo
         w.render_frame(cx);
         w.click("settings", cx);
         w.click("drift://settings/index", cx);
-        let mut state = cx.global::<Service>().state().clone();
-        state.locations[0]
-            .set_omissions(vec![IndexOmission::Excluded, IndexOmission::AccessDenied]);
+        let mut state = cx.global::<Service>().fixture_publication();
+        state.set_omissions(
+            0,
+            vec![IndexOmission::Excluded, IndexOmission::AccessDenied],
+        );
         let expected = text::index_verified(app.view.read(cx).locale, "42".to_owned());
         for theme in [
             gpui_kit::WindowAppearance::Light,
@@ -1145,8 +1331,8 @@ fn index_watch_refresh_keeps_counts_without_listing_omissions(cx: &mut TestAppCo
             crate::theme::apply(theme, None, cx);
             let mut bounds = None;
             for refresh in [false, true, false] {
-                state.locations[0].refreshing = refresh;
-                state.locations[0].queued = refresh;
+                state.status.locations[0].refreshing = refresh;
+                state.status.locations[0].queued = refresh;
                 cx.global_mut::<Service>().publish(state.clone());
                 w.refresh();
                 w.render_frame(cx);
@@ -1171,17 +1357,16 @@ fn index_watch_refresh_keeps_counts_without_listing_omissions(cx: &mut TestAppCo
             let locale = app.view.read(cx).locale;
             assert!(label.contains(&expected));
             assert!(!label.contains(locale.text(text::FOLDER_ACCESS_DENIED)));
-            assert_eq!(
-                cx.global::<Service>().state().locations[0]
-                    .omissions()
-                    .len(),
-                2
-            );
+            assert_eq!(cx.global::<Service>().state().omissions(0).len(), 2);
             w.click("index-details", cx);
             w.render_frame(cx);
-            state.locations[0].watching = false;
+            state.status.locations[0].watching = false;
             for enabled in [true, false] {
-                state.locations[0].refresh.watch_changes = enabled;
+                state.configuration.registrations[0]
+                    .refresh
+                    .as_mut()
+                    .unwrap()
+                    .watch_changes = enabled;
                 cx.global_mut::<Service>().publish(state.clone());
                 w.refresh();
                 w.render_frame(cx);
@@ -1189,8 +1374,12 @@ fn index_watch_refresh_keeps_counts_without_listing_omissions(cx: &mut TestAppCo
                 assert_eq!(label.contains(locale.text(text::INDEX_NO_WATCH)), enabled);
                 assert!(label.contains(&expected));
             }
-            state.locations[0].refresh.watch_changes = true;
-            state.locations[0].watching = true;
+            state.configuration.registrations[0]
+                .refresh
+                .as_mut()
+                .unwrap()
+                .watch_changes = true;
+            state.status.locations[0].watching = true;
         }
     })
     .unwrap();

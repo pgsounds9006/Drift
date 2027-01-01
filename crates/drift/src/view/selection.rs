@@ -99,7 +99,7 @@ struct PickupPress {
     origin: ListingOrigin,
     ordinal: u64,
     background: bool,
-    hit: Option<crate::search::Hit>,
+    hit: Option<crate::search::HitIdentity>,
 }
 
 #[derive(Default)]
@@ -245,13 +245,6 @@ impl RowGesture {
 }
 
 impl Explorer {
-    pub(super) fn sync_area_scroll(&mut self) {
-        if self.gesture.selecting() {
-            let origin = self.tabs.origin();
-            self.gesture.scrolled(origin, self.tabs.active());
-        }
-    }
-
     pub(super) fn indicated_selection(&self) -> &EntrySelection {
         self.gesture
             .area()
@@ -297,6 +290,17 @@ impl Explorer {
                 }
             })
         });
+        // Bubble after the list consumes the wheel, with the new offset
+        // and the same pointer, before the next selection is presented.
+        let scrolled = self.gesture.selecting().then(|| {
+            cx.listener(|view, _: &gpui_kit::ScrollEvent, _, cx| {
+                if view.gesture.selecting() {
+                    view.gesture
+                        .scrolled(view.tabs.origin(), view.tabs.active());
+                    cx.notify();
+                }
+            })
+        });
         canvas(
             |_, _, _| (),
             move |_, _, window, _| {
@@ -305,6 +309,15 @@ impl Explorer {
                         release(event, window, cx);
                     }
                 });
+                if let Some(scrolled) = scrolled {
+                    window.on_mouse_event(
+                        move |event: &gpui_kit::ScrollEvent, phase, window, cx| {
+                            if phase == DispatchPhase::Bubble {
+                                scrolled(event, window, cx);
+                            }
+                        },
+                    );
+                }
                 if let Some(motion) = motion {
                     window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
                         if phase == DispatchPhase::Capture {
@@ -322,6 +335,9 @@ impl Explorer {
             let origin = self.tabs.origin();
             let listing = self.tabs.listing_mut(origin.tab()).unwrap();
             self.gesture.handle(origin, listing, event);
+            if !self.gesture.selecting() {
+                self.request_selected_page(cx);
+            }
             cx.notify();
         }
     }
@@ -332,7 +348,7 @@ impl Explorer {
                 let Some(row) = search.hit(ordinal as usize) else {
                     return;
                 };
-                Some(row.item.clone())
+                Some(row.identity())
             }
             None => None,
         };

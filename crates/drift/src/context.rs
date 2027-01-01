@@ -116,27 +116,17 @@ impl Selection {
             if session.error().is_some() {
                 return Err(Reason::Unresolved);
             }
-            if search.total.is_none() && !session.query.is_empty() {
+            if search.total().is_none() && !session.query.is_empty() {
                 return Err(Reason::Pending);
             }
-            search.selection_status()?;
-            if search.selected.len() > ResolvedSelection::MAX_ITEMS {
+            let selected = search.selected_rows()?;
+            if selected.len() > ResolvedSelection::MAX_ITEMS {
                 return Err(Reason::TooLarge);
             }
-            let items = search
-                .selected
-                .iter()
-                .map(|(&index, selected)| {
-                    // A selected path can outlive its cached page. Never issue a
-                    // search or borrow metadata from a replacement at that offset.
-                    if let Some(row) = search
-                        .hit(index)
-                        .filter(|row| row.matches_selection(selected))
-                    {
-                        Columns::default().item(&row.item.path, &row.file)
-                    } else {
-                        filesystem::item_target(&selected.item.path, selected.item.directory).into()
-                    }
+            let items = selected
+                .map(|(hit, row)| match row {
+                    Some(row) => Columns::default().item(&hit.path, row),
+                    None => filesystem::item_target(&hit.path, hit.directory).into(),
                 })
                 .collect();
             return Ok(Self::Items(items));
@@ -629,14 +619,11 @@ pub(crate) fn listen(root: &Entity<Root>, window: &Window, cx: &mut App) {
                             .and_then(|root| root.read(cx).context_entity(cx));
                         #[cfg(not(feature = "onboarding"))]
                         let view = root.upgrade();
-                        view.map(|view| {
-                            let operation = view.update(cx, |view, cx| request.apply(view, w, cx));
-                            (view.downgrade(), operation, slot)
-                        })
+                        let view = view.ok_or_else(tools::unavailable)?;
+                        let operation = view.update(cx, |view, cx| request.apply(view, w, cx))?;
+                        Ok((view.downgrade(), operation, slot))
                     })
-                    .ok()
-                    .flatten()
-                    .ok_or_else(tools::unavailable)
+                    .map_err(|_| tools::unavailable())?
             });
             match request {
                 Ok((view, operation, slot)) => {

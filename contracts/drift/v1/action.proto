@@ -157,7 +157,11 @@ message TransferProgress {
 // Always refresh affected folders, even if no inverse can be established.
 message TransferResult {
   ActionResult result = 1;
+  // Refresh hints only. They can be empty even for a move.
   repeated PathValue source_folders = 2;
+  // Copy or move when known, including cancellation during preparation.
+  // Unspecified for other actions and before the clipboard has been read.
+  DropItems.Effect effect = 12;
   reserved 3 to 6;
   reserved "created", "trash_ids", "placed", "created_entry";
   oneof receipt {

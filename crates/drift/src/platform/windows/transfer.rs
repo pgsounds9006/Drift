@@ -93,6 +93,7 @@ fn transfer(
     if let Some(w) = &work {
         w.updates
             .control
+            .trace
             .worker
             .get_or_init(std::time::Instant::now);
     }
@@ -100,14 +101,19 @@ fn transfer(
         work.as_ref()
             .is_some_and(|w| w.updates.control.observe_cancel())
     };
-    let stopped = || {
+    let stopped = |effect: Effect| {
         Ok(TransferResult {
             result: Some(ActionResult::cancelled()),
+            effect: effect.into(),
             ..Default::default()
         })
     };
     if cancelled() {
-        return stopped();
+        return stopped(match &request {
+            Transfer::InternalDrop(drop) => drop.effect(),
+            Transfer::Drop(_) => Effect::Copy,
+            _ => Effect::Unspecified,
+        });
     }
     let (folder, paths, cut) = match request {
         // The offer is only valid during the window's drop callback.
@@ -128,7 +134,7 @@ fn transfer(
             let mut paths = Vec::with_capacity(drop.items.len());
             for item in &drop.items {
                 if cancelled() {
-                    return stopped();
+                    return stopped(drop.effect());
                 }
                 paths.push(checked_path(item, &mut verification)?);
             }
@@ -188,12 +194,9 @@ fn perform(
     mut flags: FILEOPERATION_FLAGS,
     work: Option<Work>,
 ) -> Result<TransferResult, ActionError> {
+    let effect = if moving { Effect::Move } else { Effect::Copy };
     if let Some(w) = &work {
-        let _ = w
-            .updates
-            .control
-            .effect
-            .set(if moving { Effect::Move } else { Effect::Copy });
+        let _ = w.updates.control.trace.effect.set(effect);
     }
     let destination_key = path_key(folder);
     if destination_key.is_empty() || server(folder).is_some() || sources.is_empty() {
@@ -249,6 +252,7 @@ fn perform(
     };
     Ok(TransferResult {
         result: Some(result),
+        effect: effect.into(),
         source_folders,
         receipt: Receipt::placements(report.placements(&sources, moving, &result)),
     })
@@ -402,6 +406,7 @@ fn rename(request: drift_core::v1::RenameItem) -> Result<TransferResult, ActionE
         } else {
             Receipt::placements(placement(&target, Some(&path)).into_iter().collect())
         },
+        ..Default::default()
     })
 }
 
@@ -651,6 +656,27 @@ pub fn transfers(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn cancellation_before_validation_preserves_known_effects() {
+        for effect in [Effect::Move, Effect::Copy, Effect::Unspecified] {
+            let request = if effect == Effect::Unspecified {
+                Transfer::PasteInto(Default::default())
+            } else {
+                Transfer::InternalDrop(drift_core::v1::DropItems {
+                    effect: effect.into(),
+                    ..Default::default()
+                })
+            };
+            let cancel = TransferControl::default();
+            cancel.request();
+            let work = Workers::default().work(async_channel::bounded(1).0, cancel);
+            let result = transfer(request, None, None, QUIET, Some(work)).unwrap();
+            assert_eq!(result.result, Some(ActionResult::cancelled()));
+            assert_eq!(result.effect(), effect);
+            assert!(result.source_folders.is_empty());
+        }
+    }
+
     #[test]
     fn cancel_while_preparing_shell_selection() {
         let _sta = sta::Apartment::new().unwrap();
@@ -1250,6 +1276,7 @@ mod tests {
             Err(ActionError::InvalidInput)
         );
         let reply = transfer(request(Effect::Move), None, None, QUIET, None).unwrap();
+        assert_eq!(reply.effect(), Effect::Move);
         assert_eq!(reply.result, Some(ActionResult::completed()));
         assert_eq!(reply.source_folders.len(), 2);
         assert_eq!(placements(&reply).len(), 2);
@@ -1266,6 +1293,10 @@ mod tests {
         let same = vec![moved.join("메모.txt")];
         for moving in [true, false] {
             let reply = perform(&moved, same.clone(), moving, None, QUIET, None).unwrap();
+            assert_eq!(
+                reply.effect(),
+                if moving { Effect::Move } else { Effect::Copy }
+            );
             assert_eq!(reply.result, Some(ActionResult::completed()));
             assert_eq!(fs::read(&same[0]).unwrap(), b"memo");
             if !moving {

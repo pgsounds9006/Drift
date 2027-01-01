@@ -199,7 +199,7 @@ impl Catalog {
         Ok(())
     }
 
-    pub fn move_data(&mut self, parent: Option<PathBuf>) -> Result<(), Problem> {
+    pub fn storage_target(&self, parent: Option<PathBuf>) -> Result<PathBuf, Problem> {
         let target = if let Some(parent) = parent {
             platform::index::check_root(&parent)?;
             if contains(&self.base, &parent) || contains(&self.data, &parent) {
@@ -209,9 +209,6 @@ impl Catalog {
         } else {
             self.base.clone()
         };
-        if target == self.data {
-            return Ok(());
-        }
         if target != self.base
             && self
                 .profile
@@ -221,6 +218,10 @@ impl Catalog {
         {
             return Err(Problem::Overlap);
         }
+        Ok(target)
+    }
+
+    pub fn move_data(&mut self, target: PathBuf) -> Result<(), Problem> {
         fs::create_dir_all(&target)?;
         platform::index::check_root(&target)?;
         let available = self.data_exists()?;

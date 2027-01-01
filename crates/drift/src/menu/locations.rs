@@ -156,11 +156,7 @@ impl Explorer {
                 };
                 item.accessibility_label(title).on_click(move |_, w, cx| {
                     let _ = owner.update(cx, |view, cx| {
-                        if view
-                            .menu_session
-                            .as_ref()
-                            .is_none_or(|m| m.view.entity_id() != token)
-                        {
+                        if !view.menu.owns(token) {
                             return;
                         }
                         view.close_menu(w, cx);
@@ -217,17 +213,13 @@ impl Explorer {
         });
         platform::redraw_on_change(&popup, window, cx);
         let dismiss = cx.subscribe_in(&popup, window, |this, menu, _: &DismissEvent, w, cx| {
-            if this
-                .menu_session
-                .as_ref()
-                .is_some_and(|m| m.view.entity_id() == menu.entity_id())
-            {
+            if this.menu.owns(menu.entity_id()) {
                 this.close_menu(w, cx);
             }
         });
         let focus = popup.read(cx).focus_handle(cx);
         focus.focus(window, cx);
-        self.menu_session = Some(MenuSession {
+        self.menu.current = Some(MenuSession {
             view: popup.into(),
             position,
             row_targets: None,

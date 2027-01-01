@@ -364,7 +364,6 @@ fn analysis_scope_controls_shares_and_direct_files_but_never_file_actions(cx: &m
         );
         assert!(w.try_find(("usage-toggle", 1_usize)).is_none());
         w.double_click(("usage-name", 1_usize), cx);
-        w.render_frame(cx);
         assert!(
             app.view
                 .read(cx)
@@ -373,8 +372,8 @@ fn analysis_scope_controls_shares_and_direct_files_but_never_file_actions(cx: &m
                 .value()
                 .ends_with("images")
         );
-        w.click(("analysis-branch", 1_usize), cx);
         w.render_frame(cx);
+        w.click(("analysis-branch", 1_usize), cx);
         assert!(
             app.view
                 .read(cx)
@@ -387,22 +386,25 @@ fn analysis_scope_controls_shares_and_direct_files_but_never_file_actions(cx: &m
     .unwrap();
     cx.run_until_parked();
     let (images, stale) = requested.try_recv().unwrap();
-    assert_eq!(images.object, vec![2]);
+    assert_eq!(images.directory_object_id, vec![2]);
     assert!(stale.is_closed());
     let (videos, reply) = requested.try_recv().unwrap();
-    assert_eq!(videos.path, PathBuf::from(r"C:\work\reports\videos"));
-    assert_eq!(videos.object, vec![1]);
-    assert_eq!(videos.totals.files, 2);
+    assert_eq!(
+        videos.path,
+        Some(crate::platform::encode(r"C:\work\reports\videos".as_ref()))
+    );
+    assert_eq!(videos.directory_object_id, vec![1]);
+    assert_eq!(videos.direct.unwrap().files, 2);
     reply
-        .try_send(Ok(vec![
+        .try_send(videos.listed(vec![
             File {
-                name: "a.mp4".into(),
-                bytes: Some(15),
+                name: Some(crate::platform::encode("a.mp4".as_ref())),
+                logical_bytes: Some(15),
                 hidden: false,
             },
             File {
-                name: "big.mp4".into(),
-                bytes: Some(45),
+                name: Some(crate::platform::encode("big.mp4".as_ref())),
+                logical_bytes: Some(45),
                 hidden: false,
             },
         ]))
@@ -433,7 +435,14 @@ fn analysis_scope_controls_shares_and_direct_files_but_never_file_actions(cx: &m
     scan(&app, vec![entry(10, "a.mp4"), entry(20, "big.mp4")]);
     cx.run_until_parked();
     assert_eq!(selected(&app, cx), vec![20]);
-    cx.update(|cx| assert_eq!(app.view.read(cx).path(), videos.path));
+    cx.update(|cx| {
+        assert_eq!(
+            Some(crate::platform::encode(
+                app.view.read(cx).path().as_os_str()
+            )),
+            videos.path
+        )
+    });
     keys(&app, cx, &["ctrl-w", "alt-up"]);
     cx.update_window(app.window.into(), |_, w, cx| {
         w.render_frame(cx);
@@ -450,8 +459,10 @@ fn analysis_scope_controls_shares_and_direct_files_but_never_file_actions(cx: &m
     })
     .unwrap();
     cx.run_until_parked();
-    let (_, reply) = requested.try_recv().unwrap();
-    reply.try_send(Err(Failure::Changed)).unwrap();
+    let (request, reply) = requested.try_recv().unwrap();
+    reply
+        .try_send(request.failed(Failure::Changed(Default::default())))
+        .unwrap();
     cx.run_until_parked();
     cx.update_window(app.window.into(), |_, w, cx| {
         w.render_frame(cx);
@@ -1142,14 +1153,34 @@ fn analysis_shows_finished_branches_during_scan_and_keeps_them_after_stop(cx: &m
     .unwrap();
 }
 
+fn next_usage_publication(
+    updates: &async_channel::Receiver<crate::index::manager::Publication>,
+    ready: impl Fn(&crate::index::manager::Publication) -> bool,
+) -> crate::index::manager::Publication {
+    smol::block_on(smol::future::or(
+        async {
+            loop {
+                let state = updates.recv().await.unwrap();
+                if ready(&state) {
+                    break state;
+                }
+            }
+        },
+        async {
+            smol::Timer::after(std::time::Duration::from_secs(10)).await;
+            panic!("index failed to publish");
+        },
+    ))
+}
+
 #[gpui_kit::test]
 fn passive_usage_fills_open_list_and_waiting_tab_when_index_arrives(cx: &mut TestAppContext) {
     use crate::{
-        index::manager::{Command, Service},
+        index::manager::{Service, command},
         platform,
         shortcuts::Store,
     };
-    use std::{fs, time::Duration};
+    use std::fs;
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("data");
     let folder = root.join("reports");
@@ -1203,21 +1234,8 @@ fn passive_usage_fills_open_list_and_waiting_tab_when_index_arrives(cx: &mut Tes
     });
 
     let (updates, worker) = cx.update(|cx| Service::connect(cx, tmp.path().join("index")).unwrap());
-    cx.update(|cx| Service::send(cx, Command::Add(root.clone())));
-    let state = smol::block_on(smol::future::or(
-        async {
-            loop {
-                let state = updates.recv().await.unwrap();
-                if state.usage_source(&root).is_some() {
-                    break state;
-                }
-            }
-        },
-        async {
-            smol::Timer::after(Duration::from_secs(10)).await;
-            panic!("index failed to publish");
-        },
-    ));
+    smol::block_on(cx.update(|cx| Service::submit(cx, command::add(&root)))).unwrap();
+    let state = next_usage_publication(&updates, |s| s.usage_source(&root).is_some());
     cx.update(|cx| cx.global_mut::<Service>().publish(state.clone()));
     cx.run_until_parked();
     cx.update_window(directory.window.into(), |_, w, cx| {
@@ -1231,7 +1249,10 @@ fn passive_usage_fills_open_list_and_waiting_tab_when_index_arrives(cx: &mut Tes
         assert!(v.folder_sizes.for_parent(&v.active().folder_key).is_empty());
         let analysis = restored.view.read(cx).active().analysis().unwrap();
         let tree = analysis.tree().unwrap();
-        assert_eq!(tree.files[0].name, "direct");
+        assert_eq!(
+            &*crate::index::analysis::files::name(&tree.files[0]),
+            "direct"
+        );
         assert_eq!(tree.rows.len(), 2);
         assert!(analysis.request_id() > 0);
         assert_eq!(
@@ -1247,7 +1268,7 @@ fn passive_usage_fills_open_list_and_waiting_tab_when_index_arrives(cx: &mut Tes
     .unwrap();
     assert!(restored.requests.is_empty());
     let mut paused = state;
-    paused.paused = true;
+    paused.configuration.paused = true;
     cx.update(|cx| cx.global_mut::<Service>().publish(paused));
     cx.run_until_parked();
     cx.update(|cx| {
@@ -1265,6 +1286,160 @@ fn passive_usage_fills_open_list_and_waiting_tab_when_index_arrives(cx: &mut Tes
         );
         cx.remove_global::<Service>();
     });
+    worker.join().unwrap();
+}
+
+#[gpui_kit::test]
+fn size_sort_keeps_the_last_complete_values_through_watch_refreshes(cx: &mut TestAppContext) {
+    use crate::{
+        index::manager::{Service, command},
+        platform,
+    };
+    use std::fs;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let here = root.join("here");
+    // Descending by size is the opposite of descending by name.
+    let original: Vec<_> = (0..63)
+        .map(|i| (format!("folder-{i:02}"), 62 - i))
+        .collect();
+    for (name, bytes) in &original {
+        let path = here.join(name);
+        fs::create_dir_all(&path).unwrap();
+        if *bytes > 0 {
+            fs::write(path.join("file"), vec![1; *bytes as usize]).unwrap();
+        }
+    }
+    let entries = || {
+        platform::entries(&here, || false)
+            .unwrap()
+            .enumerate()
+            .map(|(i, row)| DirectoryEntry {
+                ordinal: i as u64,
+                ..row.unwrap()
+            })
+            .collect()
+    };
+    let app = open(cx, &[&here]);
+    scan(&app, entries());
+    cx.run_until_parked();
+    let (updates, worker) = cx.update(|cx| Service::connect(cx, tmp.path().join("index")).unwrap());
+    smol::block_on(cx.update(|cx| Service::submit(cx, command::add(&root)))).unwrap();
+    let ready = || next_usage_publication(&updates, |s| s.usage_source(&here).is_some());
+    let publish =
+        |cx: &mut TestAppContext, state| cx.update(|cx| cx.global_mut::<Service>().publish(state));
+    publish(cx, ready());
+    cx.run_until_parked();
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        w.click("sort-size", cx);
+        w.render_frame(cx);
+        w.click("sort-size", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    keys(
+        &app,
+        cx,
+        &[
+            "end", "shift-up", "shift-up", "shift-up", "shift-up", "shift-up",
+        ],
+    );
+    let selection = selected(&app, cx);
+    assert_eq!(selection.len(), 6);
+    let check = |cx: &mut TestAppContext, expected: &[(String, u64)]| {
+        cx.update_window(app.window.into(), |_, w, cx| {
+            w.render_frame(cx);
+            let v = app.view.read(cx);
+            let list = v.active();
+            let sizes = list.sizes(&v.folder_sizes);
+            assert_eq!(list.rows.len(), expected.len());
+            assert_eq!(list.selection.ordinals.len(), selection.len());
+            assert!(selection.iter().all(|&i| list.selection.contains(i)));
+            for (row, (name, bytes)) in list.rows.iter().zip(expected) {
+                assert_eq!(row.name, name.as_str());
+                assert_eq!(sizes.get(row).map(|s| s.bytes), Some(*bytes));
+            }
+            let i = expected.len() - 2;
+            assert_eq!(
+                w.find(("entry-size", list.rows[i].ordinal)).label(),
+                Some(crate::listing::size_label(expected[i].1, v.locale).as_ref())
+            );
+        })
+        .unwrap();
+    };
+    check(cx, &original);
+    // A lost directory delta restarts enumeration in the same tab.
+    cx.update(|cx| {
+        app.view.update(cx, |v, cx| {
+            v.update_directory(platform::path_key(&here), None, cx)
+        })
+    });
+    cx.update(|cx| assert!(!app.view.read(cx).active().indexed_sizes.is_empty()));
+    scan(&app, entries());
+    cx.run_until_parked();
+    check(cx, &original);
+
+    let mut changed = original.clone();
+    changed.rotate_right(1);
+    changed[0].1 = 100;
+    for (mode, path, expected) in [
+        (WindowAppearance::Light, root.join("unrelated"), &original),
+        (WindowAppearance::Dark, here.join("folder-62/new"), &changed),
+    ] {
+        cx.update_window(app.window.into(), |_, w, cx| {
+            cx.set_global(crate::theme::SystemAppearance {
+                mode,
+                accent: None,
+                transparency: false,
+            });
+            app.view.update(cx, |v, cx| v.apply_appearance(w, cx));
+        })
+        .unwrap();
+        let before = cx.update(|cx| app.view.read(cx).active().rows.clone());
+        fs::write(path, [2; 100]).unwrap();
+        let updating = next_usage_publication(&updates, |s| {
+            s.status.locations.iter().any(|l| l.refreshing)
+        });
+        publish(cx, updating);
+        cx.run_until_parked();
+        check(cx, &original);
+        publish(cx, ready());
+        // A new generation is available, but its asynchronous totals haven't arrived.
+        check(cx, &original);
+        cx.run_until_parked();
+        check(cx, expected);
+        if expected == &original {
+            cx.update(|cx| {
+                assert!(std::sync::Arc::ptr_eq(
+                    &before,
+                    &app.view.read(cx).active().rows
+                ))
+            });
+        }
+    }
+    // Pause after the ascending sort starts. Its obsolete result would put
+    // folder-61 (1 byte) first, before the alphabetical fallback takes over.
+    let _guard = cx.update(|cx| {
+        cx.observe(&app.view, |view, cx| {
+            assert_ne!(view.read(cx).active().rows[0].name, "folder-61");
+        })
+    });
+    cx.update(|cx| {
+        app.view
+            .update(cx, |v, cx| v.sort(crate::listing::Column::Size, cx));
+        let mut paused = cx.global::<Service>().fixture_publication();
+        paused.configuration.paused = true;
+        cx.global_mut::<Service>().publish(paused);
+    });
+    cx.run_until_parked();
+    cx.update(|cx| {
+        let list = app.view.read(cx).active();
+        assert!(list.indexed_sizes.is_empty());
+        assert_eq!(list.rows[0].name, "folder-00");
+    });
+    cx.update(|cx| cx.remove_global::<Service>());
     worker.join().unwrap();
 }
 
@@ -1551,6 +1726,8 @@ fn analysis_tab_address_survives_rescan_and_restart_restores_only_targets(cx: &m
     choose(&app, cx, ("entry-name", 0_u64).into(), false);
     let (request, tx) = calls.try_recv().unwrap();
     assert!(!request.force_rescan);
+    let root = format!(r"{LOCAL}\reports");
+    cx.update(|cx| assert_eq!(app.view.read(cx).address.read(cx).value().as_ref(), root));
     // Closing the source only removes the return link.
     keys(&app, cx, &["ctrl-1", "ctrl-w"]);
     assert!(!tx.is_closed());
@@ -1579,7 +1756,6 @@ fn analysis_tab_address_survives_rescan_and_restart_restores_only_targets(cx: &m
         assert_eq!(result.roots[0].observed_unix_ms, 1_750_000_000_000);
         v.internal_address().unwrap().to_string()
     });
-    let root = format!(r"{LOCAL}\reports");
     assert!(uri.starts_with("drift://tabs/"));
     cx.update_window(app.window.into(), |_, w, cx| {
         w.render_frame(cx);
@@ -1710,6 +1886,12 @@ fn analysis_tab_address_survives_rescan_and_restart_restores_only_targets(cx: &m
     let restored = open_with_store(cx, &[] as &[&str], Some(store()));
     let scans = mock_analysis(&restored, cx);
     cx.run_until_parked();
+    cx.update(|cx| {
+        assert_eq!(
+            restored.view.read(cx).address.read(cx).value().as_ref(),
+            root
+        )
+    });
     cx.update_window(restored.window.into(), |_, w, cx| {
         w.render_frame(cx);
         let v = restored.view.read(cx);
@@ -1788,6 +1970,7 @@ fn disconnected_analysis_can_retry_the_same_targets_in_the_open_tab(cx: &mut Tes
 #[gpui_kit::test]
 fn analysis_of_current_folder_can_be_stopped_before_a_late_reply(cx: &mut TestAppContext) {
     let app = open(cx, &[LOCAL]);
+    cx.simulate_window_resize(app.window.into(), size(px(1280.), px(860.)));
     let calls = mock_analysis(&app, cx);
     scan(
         &app,
@@ -1804,8 +1987,45 @@ fn analysis_of_current_folder_can_be_stopped_before_a_late_reply(cx: &mut TestAp
         request.folders[0].path,
         Some(crate::platform::encode(LOCAL.as_ref()))
     );
+    tx.try_send(FolderAnalysisEvent {
+        request_id: request.request_id,
+        target_index: 0,
+        update: Some(Update::Progress(AnalysisProgress {
+            visited: 1,
+            measurements: vec![],
+            preview: Some(drift_core::v1::AnalysisPreview {
+                direct: Some(FolderTotals {
+                    folders: 1,
+                    ..Default::default()
+                }),
+                observed: Some(FolderTotals {
+                    folders: 1,
+                    ..Default::default()
+                }),
+                branches: vec![drift_core::v1::AnalysisBranch {
+                    folder_id: 1,
+                    name: Some(crate::platform::encode("sub".as_ref())),
+                    observed: Some(FolderTotals::default()),
+                    ..Default::default()
+                }],
+            }),
+        })),
+    })
+    .unwrap();
+    cx.run_until_parked();
     cx.update_window(app.window.into(), |_, w, cx| {
         w.render_frame(cx);
+        w.click(("analysis-branch", 1_usize), cx);
+        assert_eq!(
+            app.view.read(cx).address.read(cx).value().as_ref(),
+            format!(r"{LOCAL}\sub")
+        );
+        w.click("analysis-stop", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(app.window.into(), |_, w, cx| {
+        assert_eq!(app.view.read(cx).address.read(cx).value().as_ref(), LOCAL);
         w.press("ctrl-w", cx);
     })
     .unwrap();
@@ -1827,7 +2047,7 @@ fn analysis_of_current_folder_can_be_stopped_before_a_late_reply(cx: &mut TestAp
 fn set_usage_analysis_replaces_only_its_own_targets_and_reports_verified_sizes(
     cx: &mut TestAppContext,
 ) {
-    use super::context::{items, tool, tool_result};
+    use super::context::{apply_tool, items, tool, tool_result};
     use serde_json::json;
     let app = open(cx, &[LOCAL]);
     let calls = mock_analysis(&app, cx);
@@ -1849,13 +2069,7 @@ fn set_usage_analysis_replaces_only_its_own_targets_and_reports_verified_sizes(
     ] {
         assert!(tool(name, args).is_err());
     }
-    let run = |args, cx: &mut TestAppContext| {
-        let prepared = tool(name, args).unwrap();
-        cx.update_window(app.window.into(), |_, w, cx| {
-            app.view.update(cx, |v, cx| prepared.apply(v, w, cx))
-        })
-        .unwrap()
-    };
+    let run = |args, cx: &mut TestAppContext| apply_tool(&app, name, args, cx);
     let folder = cx.update(|cx| {
         let v = app.view.read(cx);
         format!("drift://tabs/{}-{}", v.window_id, v.tabs.active_id())
@@ -1865,17 +2079,17 @@ fn set_usage_analysis_replaces_only_its_own_targets_and_reports_verified_sizes(
     assert!(calls.is_empty());
     let opened = run(json!({"paths":[a]}), cx);
     let (first, old) = calls.try_recv().unwrap();
-    let crate::context::mcp::tools::Operation::Usage {
-        ref uri,
-        request_id,
-        ref observation,
+    let op = opened.as_ref().unwrap();
+    let crate::explorer::TabExecution::Analysis {
+        run: started,
+        observation,
         ..
-    } = opened
+    } = &op.execution
     else {
         panic!()
     };
-    let id = uri.clone();
-    let original = format!("{id}/items?generation={request_id}&offset=0");
+    let id = op.uri.clone();
+    let original = format!("{id}/items?generation={}&offset=0", started.generation);
     old.try_send(progress(first.request_id, 0, 4, vec![]))
         .unwrap();
     old.try_send(progress(first.request_id, 0, 9, vec![]))
@@ -1907,9 +2121,8 @@ fn set_usage_analysis_replaces_only_its_own_targets_and_reports_verified_sizes(
     tx.try_send(progress(request.request_id, 1, 2, vec![]))
         .unwrap();
     cx.run_until_parked();
-    let crate::context::mcp::tools::Operation::Usage {
-        ref observation, ..
-    } = replaced
+    let crate::explorer::TabExecution::Analysis { observation, .. } =
+        &replaced.as_ref().unwrap().execution
     else {
         panic!()
     };
@@ -1965,29 +2178,20 @@ fn set_usage_analysis_replaces_only_its_own_targets_and_reports_verified_sizes(
 
 #[gpui_kit::test]
 fn cancelling_a_tool_scan_does_not_stop_a_replacement_or_another_tab(cx: &mut TestAppContext) {
-    use super::context::{tool, tool_result};
-    use crate::context::mcp::tools::Operation;
+    use super::context::{apply_tool, tool_result};
     use serde_json::json;
     let app = open(cx, &[LOCAL]);
     let calls = mock_analysis(&app, cx);
     scan(&app, vec![]);
     cx.run_until_parked();
     let dir = tempfile::tempdir().unwrap();
-    let run = |args, cx: &mut TestAppContext| {
-        let prepared = tool("set_usage_analysis", args).unwrap();
-        cx.update_window(app.window.into(), |_, w, cx| {
-            app.view.update(cx, |v, cx| prepared.apply(v, w, cx))
-        })
-        .unwrap()
-    };
+    let run = |args, cx: &mut TestAppContext| apply_tool(&app, "set_usage_analysis", args, cx);
     let first = run(json!({"paths":[dir.path()]}), cx);
-    let stale = first.target().unwrap();
-    let Operation::Usage { ref uri, .. } = first else {
-        panic!()
-    };
+    let op = first.as_ref().unwrap();
+    let stale = op.target().unwrap();
     let (_, old) = calls.try_recv().unwrap();
-    let second = run(json!({"id":uri, "paths":[dir.path()]}), cx);
-    let cancel = second.target().unwrap();
+    let second = run(json!({"id":op.uri, "paths":[dir.path()]}), cx);
+    let cancel = second.as_ref().unwrap().target().unwrap();
     let (_, pending) = calls.try_recv().unwrap();
     let other = run(json!({"paths":[dir.path()]}), cx);
     let (other_request, active) = calls.try_recv().unwrap();

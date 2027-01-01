@@ -603,6 +603,51 @@ fn copy_uses_committed_location_and_tabs_stay_interactive_during_a_scan(cx: &mut
 }
 
 #[gpui_kit::test]
+fn address_hint_keeps_the_path_and_copy_target_in_place(cx: &mut TestAppContext) {
+    use gpui_kit::{Modifiers, WindowAppearance};
+
+    for location in [
+        LOCAL.to_owned(),
+        format!(r"{}\{}", LOCAL, "긴 경로".repeat(60)),
+    ] {
+        let app = open(cx, &[location]);
+        cx.update_window(app.window.into(), |_, w, cx| {
+            for mode in [WindowAppearance::Light, WindowAppearance::Dark] {
+                crate::theme::apply(mode, None, cx);
+                w.render_frame(cx);
+                w.hover("path", cx);
+                let end = |cx: &gpui_kit::App| {
+                    let input = app.view.read(cx).address.read(cx);
+                    let end = input.text().len();
+                    input.range_to_bounds(&(end..end)).unwrap()
+                };
+                let path = end(cx);
+                let copy = w.find("copy").bounds();
+                assert!(w.try_find("address-key").is_none());
+                w.change_modifiers(
+                    Modifiers {
+                        control: true,
+                        ..Default::default()
+                    },
+                    cx,
+                );
+                let key = w.find("address-key");
+                assert_eq!(key.label(), Some("L"));
+                assert!(key.bounds().left() >= copy.right());
+                assert!(key.bounds().right() <= w.find("path-bar").bounds().right() - px(12.));
+                assert_eq!(end(cx), path);
+                assert_eq!(w.find("copy").bounds(), copy);
+                w.change_modifiers(Modifiers::default(), cx);
+                assert!(w.try_find("address-key").is_none());
+                assert_eq!(w.find("copy").bounds(), copy);
+                assert_eq!(end(cx), path);
+            }
+        })
+        .unwrap();
+    }
+}
+
+#[gpui_kit::test]
 fn confirming_a_lossy_address_does_not_redirect_navigation_or_copy(cx: &mut TestAppContext) {
     use std::os::windows::ffi::OsStringExt;
     let name = std::ffi::OsString::from_wide(&[0x61, 0xd800]);

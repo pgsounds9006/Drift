@@ -43,10 +43,13 @@ impl Manager {
         let folder = root(loc);
         let binding = binding(&self.catalog.profile, loc);
         self.catalog.ensure_data()?;
+        if self.pending_cleanup.contains(&key) {
+            self.remove_data(key)?;
+        }
         let file = self.catalog.file(key);
         let db = match Checkpoint::open(&file) {
             Err(Error::Corrupt) => {
-                self.catalog.remove_data(key)?;
+                self.remove_data(key)?;
                 Checkpoint::open(&file)?
             }
             other => other?,

@@ -3,7 +3,7 @@
 use super::Explorer;
 use crate::{
     filesystem,
-    index::manager::Service,
+    index::manager::{Service, Usage},
     listing::{Column, Sizes, analysis::Analysis},
 };
 use gpui_kit::Context;
@@ -40,23 +40,40 @@ impl Explorer {
                 return;
             }
             analysis.reports().first().map(|report| report.path.clone())
-        } else if list.is_directory() && list.showing_current_scan() && tab.snapshot().is_some() {
+        } else if list.is_directory() && tab.snapshot().is_some() {
             tab.location().and_then(filesystem::path)
         } else {
             None
         };
         let Some(path) = path else { return };
-        let source = cx
+        let usage = cx
             .try_global::<Service>()
-            .and_then(|service| service.state().usage_source(&path));
-        if list.usage_source == source {
+            .and_then(|service| service.usage(&path, list.usage_source.as_ref()));
+        let source = match usage {
+            Some(Usage::Refreshing) => {
+                list.usage_read = None;
+                return;
+            }
+            Some(Usage::Ready(source)) => Some(source),
+            None => None,
+        };
+        if list.usage_source == source && (source.is_none() || list.usage_read.is_some()) {
             return;
         }
-        // Withdraw stale values everywhere, but don't wake background
-        // locations for each new generation. Activation will read them.
-        let source = source.filter(|_| active);
-        list.usage_source = source.clone();
+        let same_index = list
+            .usage_source
+            .as_ref()
+            .zip(source.as_ref())
+            .is_some_and(|(old, new)| old.same_index(new));
         list.usage_read = None;
+        // Keep watching for withdrawals while the old snapshot is visible.
+        // Only load new totals for the active, current listing.
+        let read = active && (!list.is_directory() || list.showing_current_scan());
+        if !read && same_index {
+            return;
+        }
+        let source = source.filter(|_| read);
+        list.usage_source = source.clone();
         if let Some(session) = tab.analysis() {
             if let Some(source) = source
                 && let Some(reply) = source.clone().restore(id, session.folders.clone())
@@ -79,6 +96,7 @@ impl Explorer {
                         {
                             Self::order_analysis(id, analysis, cx);
                             list.usage_source = None;
+                            cx.emit(super::ListingEvent::AnalysisLocation(id));
                             cx.notify();
                         }
                     });
@@ -89,6 +107,7 @@ impl Explorer {
 
         let scan = list.scan_id;
         if let Some(source) = source {
+            let previous = list.indexed_sizes.clone();
             let reply = source.clone().totals(path);
             list.usage_read = Some(cx.spawn(async move |view, cx| {
                 let Some(totals) = receive(reply).await else {
@@ -96,26 +115,30 @@ impl Explorer {
                 };
                 let sizes = cx
                     .background_executor()
-                    .spawn(async move { Sizes::indexed(totals) })
+                    .spawn(async move { previous.updated_index(totals) })
                     .await;
                 let _ = view.update(cx, |this, cx| {
-                    if this.tabs.listing(id).is_some_and(|list| {
-                        list.scan_id == scan && list.usage_source.as_ref() == Some(&source)
-                    }) {
+                    if let Some(list) = this.tabs.listing_mut(id)
+                        && list.scan_id == scan
+                        && list.usage_source.as_ref() == Some(&source)
+                        && list.usage_read.is_some()
+                    {
                         this.replace_indexed_sizes(id, sizes, cx);
                     }
                 });
             }));
         }
-        self.replace_indexed_sizes(id, Sizes::default(), cx);
+        if !same_index {
+            self.replace_indexed_sizes(id, Sizes::default(), cx);
+        }
     }
 
     fn replace_indexed_sizes(&mut self, id: u64, sizes: Sizes, cx: &mut Context<Self>) {
         let list = self.tabs.listing_mut(id).unwrap();
-        if sizes.is_empty() && list.indexed_sizes.is_empty() {
+        let previous = std::mem::replace(&mut list.indexed_sizes, sizes);
+        if previous.same_indexed_amounts(&list.indexed_sizes) {
             return;
         }
-        list.indexed_sizes = sizes;
         list.column_metrics.set(None);
         if list.sort.column == Column::Size {
             self.refresh_size_order(id, cx);

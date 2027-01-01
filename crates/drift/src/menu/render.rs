@@ -28,7 +28,7 @@ pub(crate) fn removal_demo(
 ) -> Entity<PopupMenu> {
     PopupMenu::build(window, cx, |menu, window, cx| {
         let mut menu = popup(window, cx, menu);
-        for (name, command) in local_actions(MenuKind::Folder, Some(true)) {
+        for (name, command) in local_actions(MenuKind::Folder, Some(true), true, None, &[]) {
             let hint = if matches!(command, Command::Unpin) {
                 RowHint::Pointer {
                     target: target.clone(),
@@ -443,9 +443,7 @@ impl Selection {
                                 };
                             if let Some(page) = &mut page {
                                 let _ = selection.owner.update(cx, |view, cx| {
-                                    if view.menu_session.as_ref().is_none_or(|s| {
-                                        s.view.entity_id() != selection.menu.entity_id()
-                                    }) {
+                                    if !view.menu.owns(selection.menu.entity_id()) {
                                         return;
                                     }
                                     view.settings.context_menu.observe_children(

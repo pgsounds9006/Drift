@@ -152,7 +152,7 @@ impl TransferResult {
                 folder: Some(folder),
                 entry,
             })),
-            source_folders: Vec::new(),
+            ..Default::default()
         }
     }
 }

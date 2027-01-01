@@ -423,6 +423,8 @@ trash-busy = Wait for the current file operation to finish before restoring
 folder-created = Folder created
 move-cancelled = Move canceled
 copy-cancelled = Copy canceled
+transfer-cancelled = Transfer canceled
+transfer-done = Transfer complete
 move-done = Move complete
 copy-operation-done = Copy complete
 
@@ -647,6 +649,7 @@ index-clear-hint = Indexing will pause. Your files and registered locations will
 index-invalid = Invalid location. To exclude a folder, choose a subfolder of the registered location.
 index-overlap = These locations overlap. Choose folders that do not contain one another.
 index-error = Could not read or save the index or registrations. Check the storage folder and permissions.
+index-cleanup-error = Could not delete the old index data. Check the storage folder permissions and close any programs using the index files.
 index-changed = The folder identity changed. Check the location, then remove and add it again.
 index-stale = File index settings have changed. Review the current settings and try again.
 index-busy = Another Drift instance manages the index. Change settings there.

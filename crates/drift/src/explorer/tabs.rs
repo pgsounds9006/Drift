@@ -13,8 +13,8 @@ use drift_core::{
     transition,
     v1::{
         ActionError, DirectoryEvent, DirectoryPatch, Effect, EndAnalysis, Event, FilterRecent,
-        Outcome, SavedTabs, SearchStatus, SessionState, SnapshotRef, StartSearch, Tab,
-        event::Action, saved_tab::Content,
+        Outcome, SavedTabs, SearchSession, SearchStatus, SessionState, SnapshotRef, StartSearch,
+        Tab, event::Action, saved_tab::Content,
     },
 };
 use gpui_kit::{Context, Task, Window};
@@ -47,6 +47,31 @@ impl LiveTab {
             last_active: 0,
         }
     }
+}
+
+#[test]
+fn opening_the_active_history_tab_succeeds_without_changing_the_id() {
+    let mut tabs = Tabs::default();
+    let location = crate::filesystem::location(std::path::Path::new(r"C:\example"));
+    tabs.apply(Action::OpenTab(location)).unwrap();
+    let first = tabs
+        .apply(Action::OpenRecent(Default::default()))
+        .unwrap()
+        .target;
+    let again = tabs
+        .apply(Action::OpenRecent(Default::default()))
+        .unwrap()
+        .target;
+    assert_eq!(first, again);
+    let before = tabs.state.clone();
+    assert_eq!(
+        tabs.apply(Action::ActivateTab(u64::MAX)).err(),
+        Some(Outcome::TabNotFound)
+    );
+    assert_eq!(tabs.state, before);
+    tabs.state.last_id = u64::MAX - 1;
+    assert_eq!(tabs.check_id_capacity(2), Err(Outcome::IdExhausted));
+    assert_eq!(tabs.check_id_capacity(1), Ok(()));
 }
 
 pub(super) struct TabChange {
@@ -149,40 +174,54 @@ impl Tabs {
         }
     }
 
-    fn transition(&mut self, action: Action) -> Option<Vec<Effect>> {
+    // Check a multi-step command before committing its first transition.
+    // No other command can allocate IDs during one window update.
+    pub(super) fn check_id_capacity(&self, count: u64) -> Result<(), Outcome> {
+        self.state
+            .last_id
+            .checked_add(count)
+            .map(|_| ())
+            .ok_or(Outcome::IdExhausted)
+    }
+
+    fn transition(&mut self, action: Action) -> Result<Vec<Effect>, Outcome> {
         let result = transition(
             std::mem::take(&mut self.state),
             Event {
                 action: Some(action),
             },
         );
-        let applied = result.outcome() == Outcome::Applied;
+        let outcome = result.outcome();
         self.state = result.state.expect("transition returns a session");
-        applied.then_some(result.effects)
+        match outcome {
+            Outcome::Applied => Ok(result.effects),
+            rejected => Err(rejected),
+        }
     }
 
     // Background traffic never reconciles tab membership or emits UI commands.
     // Keep this private so a caller cannot discard the effects of a navigation.
-    fn update(&mut self, action: Action) -> Option<()> {
+    fn update(&mut self, action: Action) -> Result<(), Outcome> {
         let effects = self.transition(action)?;
         debug_assert!(effects.is_empty());
-        Some(())
+        Ok(())
     }
 
-    pub(crate) fn replace_collection(
+    pub(super) fn replace_collection(
         &mut self,
         change: drift_core::v1::ReplaceCollection,
-    ) -> Option<()> {
-        self.update(Action::ReplaceCollection(change))
+    ) -> Result<u64, Outcome> {
+        self.update(Action::ReplaceCollection(change))?;
+        Ok(self.state.last_id)
     }
 
     pub(super) fn accept_directory(&mut self, event: DirectoryEvent) -> bool {
-        self.update(Action::Directory(event)).is_some()
+        self.update(Action::Directory(event)).is_ok()
     }
 
     pub(crate) fn patch(&mut self, patch: DirectoryPatch) -> Option<&mut Listing> {
         let id = patch.tab_id;
-        self.update(Action::PatchDirectory(patch))?;
+        self.update(Action::PatchDirectory(patch)).ok()?;
         self.listing_mut(id)
     }
 
@@ -191,10 +230,11 @@ impl Tabs {
     pub(crate) fn start_search(
         &mut self,
         request: StartSearch,
-    ) -> Option<(SnapshotId, &mut Listing)> {
+    ) -> Result<(&SearchSession, &mut Listing), Outcome> {
         let id = request.tab_id;
         self.update(Action::StartSearch(request))?;
-        Some((SnapshotId::Query(self.state.last_id), self.listing_mut(id)?))
+        let (tab, listing) = self.pair_mut(id).ok_or(Outcome::InvalidState)?;
+        Ok((tab.search().ok_or(Outcome::InvalidState)?, listing))
     }
 
     pub(crate) fn filter_recent(
@@ -202,28 +242,32 @@ impl Tabs {
         id: u64,
         filter: String,
     ) -> Option<(SnapshotId, &mut Listing)> {
-        self.update(Action::FilterRecent(FilterRecent { tab_id: id, filter }))?;
+        self.update(Action::FilterRecent(FilterRecent { tab_id: id, filter }))
+            .ok()?;
         Some((SnapshotId::Query(self.state.last_id), self.listing_mut(id)?))
     }
 
     pub(crate) fn search_status(&mut self, status: SearchStatus) {
-        self.update(Action::SearchStatus(status));
+        let _ = self.update(Action::SearchStatus(status));
     }
 
     pub(super) fn replace_analysis(
         &mut self,
         change: drift_core::v1::ReplaceAnalysis,
-    ) -> Option<()> {
+    ) -> Result<(), Outcome> {
         let id = change.tab_id;
         self.update(Action::ReplaceAnalysis(change))?;
         // Drop the scan, pending file reads, tree and selection as one unit.
-        *self.listing_mut(id)?.analysis_mut()? = Analysis::default();
-        Some(())
+        *self
+            .listing_mut(id)
+            .and_then(Listing::analysis_mut)
+            .ok_or(Outcome::InvalidState)? = Analysis::default();
+        Ok(())
     }
 
-    pub(super) fn start_analysis(&mut self, id: u64) -> Option<u64> {
+    pub(super) fn start_analysis(&mut self, id: u64) -> Result<u64, Outcome> {
         self.update(Action::StartAnalysis(id))?;
-        Some(self.state.last_id)
+        Ok(self.state.last_id)
     }
 
     pub(super) fn pending_analysis(&mut self, id: u64, request_id: u64) -> Option<&mut Analysis> {
@@ -233,7 +277,8 @@ impl Tabs {
     }
 
     pub(super) fn end_analysis(&mut self, tab_id: u64, request_id: u64) -> Option<&mut Listing> {
-        self.update(Action::EndAnalysis(EndAnalysis { tab_id, request_id }))?;
+        self.update(Action::EndAnalysis(EndAnalysis { tab_id, request_id }))
+            .ok()?;
         self.listing_mut(tab_id)
     }
 
@@ -245,7 +290,7 @@ impl Tabs {
         }
     }
 
-    pub(super) fn apply(&mut self, action: Action) -> Option<TabChange> {
+    pub(super) fn apply(&mut self, action: Action) -> Result<TabChange, Outcome> {
         let previous = self.active_id();
         let closed = match &action {
             Action::CloseTab(id) => Some(*id),
@@ -293,7 +338,7 @@ impl Tabs {
         if new_location && id == previous {
             self.active_mut().discard_forward();
         }
-        Some(TabChange {
+        Ok(TabChange {
             effects,
             target: target.unwrap_or(id),
             active,

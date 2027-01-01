@@ -213,11 +213,17 @@ impl Explorer {
         true
     }
 
-    pub(super) fn queue_folder_edit(&mut self, target: ItemTarget) {
+    pub(super) fn queue_folder_edit(
+        &mut self,
+        target: ItemTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.rename.queue(target, self.tabs.active());
+        self.edit_created(window, cx);
     }
 
-    pub(crate) fn edit_created(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn edit_created(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !matches!(self.rename, Rename::Waiting { .. })
             || !self.active().pending.current()
             || matches!(

@@ -95,6 +95,7 @@ impl Incoming {
         let copied = result == ActionResult::completed();
         let _ = reply.try_send(TransferResult {
             result: Some(result),
+            effect: drift_core::v1::drop_items::Effect::Copy.into(),
             ..Default::default()
         });
         if copied {

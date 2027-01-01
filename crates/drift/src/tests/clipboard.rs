@@ -248,6 +248,7 @@ fn paste_waits_for_cut_and_refreshes_both_folders_without_following_focus(cx: &m
     send.try_send(drift_core::v1::TransferResult {
         result: Some(ActionResult::cancelled()),
         source_folders: vec![crate::platform::encode(source.as_ref())],
+        effect: drift_core::v1::drop_items::Effect::Move.into(),
         ..Default::default()
     })
     .unwrap();

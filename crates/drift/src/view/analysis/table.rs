@@ -270,13 +270,14 @@ impl Explorer {
             }
             Entry::File(idx) => {
                 let file = &tree.files[idx];
-                let path = tree.path(tree.scope.unwrap()).join(&file.name);
+                let name = files::name(file);
+                let path = tree.path(tree.scope.unwrap()).join(&name);
                 let value = file
-                    .bytes
+                    .logical_bytes
                     .map(|b| size_label(b, locale))
                     .unwrap_or_else(|| "—".into());
                 (
-                    file.name.to_string_lossy().into_owned(),
+                    name.to_string_lossy().into_owned(),
                     path.to_string_lossy().into_owned(),
                     self.usage_icon(&path, false, file.hidden, p),
                     value,

@@ -269,19 +269,26 @@ impl Explorer {
                 {
                     return;
                 }
-                match event {
-                    InputEvent::PressEnter { .. } if !input.read(cx).is_composing() => {
-                        this.finish_group_name(true, true, window, cx);
-                    }
-                    InputEvent::Blur => this.finish_group_name(true, false, window, cx),
-                    _ => {}
+                if matches!(event, InputEvent::PressEnter { .. }) && !input.read(cx).is_composing()
+                {
+                    this.finish_group_name(true, true, window, cx);
                 }
+            },
+        );
+        // The virtual row can disappear before the input emits Blur. The
+        // focus subscription lives as long as this edit, independent of rows.
+        let blur = cx.on_blur(
+            &input.read(cx).focus_handle(cx),
+            window,
+            |view, window, cx| {
+                view.finish_group_name(true, false, window, cx);
             },
         );
         self.tree.group_edit = Some(GroupEdit {
             id,
             input: input.clone(),
             _events: events,
+            _blur: blur,
         });
         self.tree.replace_places(&self.host.places, cx);
         self.tree.reveal_shortcut(id, cx);
@@ -322,23 +329,5 @@ impl Explorer {
             self.tree.reveal_shortcut(edit.id, cx);
         }
         cx.notify();
-    }
-
-    pub(crate) fn sync_location_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // An input scrolled out of the virtual list loses its mouse and
-        // Blur listeners before focus moves to the next control.
-        if self
-            .tree
-            .group_edit
-            .as_ref()
-            .is_some_and(|edit| !edit.input.read(cx).focus_handle(cx).is_focused(window))
-        {
-            self.finish_group_name(true, false, window, cx);
-        }
-        if self.menu_session.is_none()
-            && !self.tree.state.read(cx).focus_handle(cx).is_focused(window)
-        {
-            self.tree.clear_marks();
-        }
     }
 }

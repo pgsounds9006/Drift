@@ -15,6 +15,7 @@ pub(super) fn complete_drop(app: &Fixture, expected: Effect) -> drift_core::v1::
             } else {
                 vec![]
             },
+            effect: expected.into(),
             ..Default::default()
         })
         .unwrap();
@@ -619,11 +620,11 @@ fn new_folder_edits_the_name_returned_by_the_worker(cx: &mut TestAppContext) {
     );
     cx.run_until_parked();
     cx.update_window(app.window.into(), |_, w, cx| {
-        w.render_frame(cx);
         let v = app.view.read(cx);
         assert_eq!(v.active().selection.single(), Some(7));
         assert_eq!(v.rename.edit().unwrap().path, path);
         assert!(v.active().filter().is_none());
+        w.render_frame(cx);
         w.press("escape", cx);
         assert!(app.view.read(cx).rename.edit().is_none());
         assert!(app.transfers.is_empty());
@@ -1044,7 +1045,12 @@ fn transfer_progress_follows_the_operation_across_tabs_and_queued_copies(cx: &mu
     .unwrap();
     report(&second, u32::MAX - 1, u32::MAX);
     cx.run_until_parked();
-    cx.update(|cx| assert_eq!(app.view.read(cx).transfer_status_data().0, Some(25)));
+    cx.update(|cx| {
+        let job = app.view.read(cx).transfer_status_data().unwrap();
+        assert_eq!(job.id, 0);
+        assert_eq!(job.percent, Some(25));
+        assert!(job.stopping);
+    });
     // An open or late progress sender must not delay a terminal result.
     finish
         .try_send(TransferResult {
@@ -1054,6 +1060,14 @@ fn transfer_progress_follows_the_operation_across_tabs_and_queued_copies(cx: &mu
         .unwrap();
     cx.run_until_parked();
     assert!(first.is_closed());
+    // A late click from the previous frame must not affect the next job.
+    app.view.update(cx, |view, cx| {
+        view.cancel_transfer(0, cx);
+        let job = view.transfer_status_data().unwrap();
+        assert_eq!(job.id, 1);
+        assert!(!job.stopping);
+        assert!(!cancel_second.requested());
+    });
     cx.update_window(app.window.into(), |_, w, cx| {
         w.render_frame(cx);
         assert_eq!(
@@ -1097,6 +1111,58 @@ fn transfer_progress_follows_the_operation_across_tabs_and_queued_copies(cx: &mu
         ));
     })
     .unwrap();
+}
+
+#[gpui_kit::test]
+fn cancellation_without_source_folders_uses_only_the_request_or_resolved_effect(
+    cx: &mut TestAppContext,
+) {
+    for (requested, resolved, expected) in [
+        (
+            Some(Effect::Move),
+            Effect::Unspecified,
+            text::MOVE_CANCELLED,
+        ),
+        (
+            Some(Effect::Copy),
+            Effect::Unspecified,
+            text::COPY_CANCELLED,
+        ),
+        (None, Effect::Unspecified, text::TRANSFER_CANCELLED),
+        (None, Effect::Move, text::MOVE_CANCELLED),
+        (None, Effect::Copy, text::COPY_CANCELLED),
+    ] {
+        let app = open(cx, &[LOCAL]);
+        scan(&app, vec![]);
+        cx.run_until_parked();
+        let request = match requested {
+            Some(effect) => Transfer::InternalDrop(drift_core::v1::DropItems {
+                effect: effect.into(),
+                ..Default::default()
+            }),
+            None => Transfer::PasteInto(Default::default()),
+        };
+        cx.update_window(app.window.into(), |_, w, cx| {
+            app.view
+                .update(cx, |view, cx| view.transfer(request, w, cx));
+        })
+        .unwrap();
+        let (_, reply) = app.transfers.try_recv().unwrap();
+        reply
+            .try_send(drift_core::v1::TransferResult {
+                result: Some(ActionResult::cancelled()),
+                effect: resolved.into(),
+                ..Default::default()
+            })
+            .unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert!(matches!(
+                app.view.read(cx).feedback.notice(),
+                Some(crate::feedback::Notice::Message(actual)) if actual == expected
+            ))
+        });
+    }
 }
 
 #[gpui_kit::test]

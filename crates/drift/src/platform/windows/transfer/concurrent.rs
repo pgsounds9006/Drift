@@ -243,11 +243,11 @@ mod tests {
         assert_eq!(fs::read(unrelated).unwrap(), b"unrelated");
         assert!(!disabled);
         assert!(concurrent);
-        assert!(deletion.shell.get().is_some());
-        assert!(cancel.worker.get().is_some());
-        assert!(cancel.shell.get().is_some());
-        assert!(cancel.progress.get().is_some());
-        assert!(cancel.cancel_observed.get() >= cancel.cancel_requested.get());
+        assert!(deletion.trace.shell.get().is_some());
+        assert!(cancel.trace.worker.get().is_some());
+        assert!(cancel.trace.shell.get().is_some());
+        assert!(cancel.trace.progress.get().is_some());
+        assert!(cancel.trace.cancel_observed.get() >= cancel.trace.cancel_requested.get());
         assert!(target.join("source").read_dir().unwrap().count() < 2048);
         assert_eq!(source.read_dir().unwrap().count(), 2048);
         let status = copy.unwrap().unwrap().result.unwrap();

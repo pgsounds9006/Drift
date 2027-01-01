@@ -113,7 +113,13 @@ impl Explorer {
             .flex_1()
     }
 
-    fn title_input(&self, p: Palette, window: &Window, cx: &Context<Self>) -> AnyElement {
+    fn title_input(
+        &self,
+        p: Palette,
+        show_keys: bool,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> AnyElement {
         let listing = self.active();
         let query = listing
             .field
@@ -128,7 +134,19 @@ impl Explorer {
             .read(cx)
             .focus_handle(cx)
             .is_focused(window);
-        let bar = Self::title_field("path-bar", editing, p, cx);
+        // Reserve the same trailing space when the badge is hidden. Clamp the
+        // copy overlay to this inset as well, even for a scrolled path.
+        let right = p.design.input_padding + keys::SLOT * p.zoom + ICON_GAP;
+        let mut bar = Self::title_field("path-bar", editing, p, cx).pr(right);
+        if show_keys && let Some(binding) = self.settings.keyboard.map.badge(Control::Address) {
+            bar = bar.child(
+                horizontal()
+                    .absolute()
+                    .right(p.design.input_padding)
+                    .h_full()
+                    .child(keys::badge("address-key", binding, false, p)),
+            );
+        }
 
         if !editing
             && self.page.is_none()
@@ -212,7 +230,7 @@ impl Explorer {
             // Keep the input width and scroll offset stable across hover and edit.
             .child(div().w(COPY_SIZE).flex_shrink_0())
             .when(!editing, |bar| {
-                bar.child(self.path_copy(p.design.input_padding, cx))
+                bar.child(self.path_copy(p.design.input_padding, right, cx))
             })
             .test_support();
         if let Some(analysis) = analysis {
@@ -267,7 +285,7 @@ impl Explorer {
                     bar.child(group)
                 },
             )
-            .child(self.title_input(p, window, cx))
+            .child(self.title_input(p, show_keys, window, cx))
             .when(crate::settings::update::Updates::ready(cx), |bar| {
                 bar.child(
                     horizontal()
@@ -360,7 +378,12 @@ impl Explorer {
             .child(self.copy_control(cx))
     }
 
-    fn path_copy(&self, padding: Pixels, cx: &Context<Self>) -> impl IntoElement + use<> {
+    fn path_copy(
+        &self,
+        left: Pixels,
+        right: Pixels,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
         let input = self.address.input().clone();
         let button = self.copy_slot(cx);
         // Lay out after the input so a location change or resize uses the
@@ -388,7 +411,7 @@ impl Explorer {
         .absolute()
         .top_0()
         .bottom_0()
-        .left(padding)
-        .right(padding)
+        .left(left)
+        .right(right)
     }
 }

@@ -86,16 +86,20 @@ pub(super) fn bindings(doc: &toml::Table) -> Result<Keymap, String> {
 
 fn with_defaults(overrides: Entries) -> Result<Keymap, String> {
     let mut entries = toml::from_str::<Entries>(DEFAULTS).map_err(|e| e.to_string())?;
-    // Older profiles could use Alt+1..9 for other actions. Only inherit a new
-    // location default if that combination is free. Explicit conflicts still fail.
+    // Older profiles could already use Alt+1..9 or Ctrl+D. Only inherit these
+    // new shortcuts when free. Two explicit assignments still conflict.
+    let assigned = |key: &str| {
+        overrides
+            .values()
+            .flatten()
+            .any(|k| k.eq_ignore_ascii_case(key))
+    };
     entries.retain(|name, keys| {
-        !name.starts_with("location_")
-            || overrides.contains_key(name)
-            || !overrides
-                .values()
-                .flatten()
-                .any(|key| key.eq_ignore_ascii_case(&keys[0]))
+        !name.starts_with("location_") || overrides.contains_key(name) || !assigned(&keys[0])
     });
+    if let Some(delete) = entries.get_mut("delete") {
+        delete.retain(|key| key != "Ctrl+D" || !assigned(key));
+    }
     for (name, keys) in overrides {
         let slot = entries.get_mut(&name).ok_or_else(|| name.clone())?;
         *slot = keys;
@@ -288,13 +292,29 @@ mod tests {
         }
     }
 
+    fn parse(input: &str) -> Result<Keymap, String> {
+        bindings(&format!("[keybindings]\n{input}").parse().unwrap())
+    }
+
+    #[test]
+    fn delete_alias_yields_to_existing_bindings_without_hiding_explicit_conflicts() {
+        let map = parse("new_tab = ['ctrl+d']").unwrap();
+        assert_eq!(
+            map.lookup("d", true, false, false).unwrap().command(),
+            Command::NewTab
+        );
+        assert_eq!(map.primary(Command::Delete).unwrap().chord(), "Delete");
+        let map = parse("delete = ['Delete']").unwrap();
+        assert!(map.lookup("d", true, false, false).is_none());
+        assert!(parse("new_tab = ['Ctrl+D']\ndelete = ['Delete', 'Ctrl+D']").is_err());
+    }
+
     #[test]
     fn aliases_round_trip_and_invalid_overrides_are_rejected() {
         assert_eq!(
             bindings(&template().parse().unwrap()).unwrap(),
             *DEFAULT_MAP
         );
-        let parse = |input: &str| bindings(&format!("[keybindings]\n{input}").parse().unwrap());
         assert_eq!(
             parse(r#"undo_delete = ["Ctrl+K"]"#),
             parse(r#"undo = ["Ctrl+K"]"#)

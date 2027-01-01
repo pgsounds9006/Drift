@@ -98,5 +98,6 @@ pub(super) fn return_items(
         result: Some(result),
         source_folders: parents.into_iter().map(|p| encode(p.as_os_str())).collect(),
         receipt: Receipt::placements(placed),
+        ..Default::default()
     })
 }

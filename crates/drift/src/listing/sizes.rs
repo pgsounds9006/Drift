@@ -178,7 +178,7 @@ impl FolderSizes {
         }
         Sizes {
             manual: self.0.get(&parent_key(parent)).cloned(),
-            indexed: None,
+            ..Sizes::default()
         }
     }
 }
@@ -186,36 +186,35 @@ impl FolderSizes {
 #[derive(Clone, Default)]
 pub(crate) struct Sizes {
     manual: Option<Arc<Entries>>,
-    indexed: Option<Arc<Entries>>,
+    indexed: Option<Arc<HashMap<Key, u64>>>,
+    indexed_at: i64,
 }
 
 impl Sizes {
-    pub fn indexed(totals: crate::index::analysis::usage::Totals) -> Self {
+    // Compare on the reader's executor, not during a frame. A new observation
+    // time updates the tooltip but doesn't replace the sort input.
+    pub fn updated_index(&self, totals: crate::index::analysis::usage::Totals) -> Self {
         if totals.entries.is_empty() || totals.observed_ms <= 0 {
             return Self::default();
         }
         let entries = totals
             .entries
             .into_iter()
-            .map(|(identity, bytes)| {
-                (
-                    identity_key(&identity),
-                    MeasuredSize {
-                        bytes,
-                        observed_ms: totals.observed_ms,
-                        status: SizeStatus {
-                            freshness: Freshness::Current,
-                            unread: false,
-                            denied: false,
-                        },
-                    },
-                )
-            })
+            .map(|(identity, bytes)| (identity_key(&identity), bytes))
             .collect();
+        let amounts = match &self.indexed {
+            Some(previous) if **previous == entries => previous.clone(),
+            _ => Arc::new(entries),
+        };
         Self {
             manual: None,
-            indexed: Some(Arc::new(entries)),
+            indexed: Some(amounts),
+            indexed_at: totals.observed_ms,
         }
+    }
+
+    pub fn same_indexed_amounts(&self, other: &Self) -> bool {
+        same_map(&self.indexed, &other.indexed)
     }
 
     pub fn get(&self, row: &Row) -> Option<MeasuredSize> {
@@ -226,11 +225,22 @@ impl Sizes {
         let key = row
             .size_identity
             .get_or_init(|| Box::new(identity_key(identity)));
-        self.indexed
+        if let Some(bytes) = self
+            .indexed
             .as_ref()
             .and_then(|entries| entries.get(key.as_ref()))
-            .or_else(|| self.manual.as_ref()?.get(key.as_ref()))
-            .copied()
+        {
+            return Some(MeasuredSize {
+                bytes: *bytes,
+                observed_ms: self.indexed_at,
+                status: SizeStatus {
+                    freshness: Freshness::Current,
+                    unread: false,
+                    denied: false,
+                },
+            });
+        }
+        self.manual.as_ref()?.get(key.as_ref()).copied()
     }
     pub fn is_empty(&self) -> bool {
         self.manual.is_none() && self.indexed.is_none()
@@ -247,6 +257,7 @@ impl super::Listing {
     pub(crate) fn sizes(&self, manual: &FolderSizes) -> Sizes {
         let mut sizes = manual.for_parent(&self.folder_key);
         sizes.indexed = self.indexed_sizes.indexed.clone();
+        sizes.indexed_at = self.indexed_sizes.indexed_at;
         sizes
     }
 
@@ -276,16 +287,19 @@ impl From<Sort> for DirectoryOrder {
     }
 }
 
+fn same_map<T>(left: &Option<Arc<T>>, right: &Option<Arc<T>>) -> bool {
+    match (left, right) {
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
 impl DirectoryOrder {
     pub fn matches(&self, other: &Self) -> bool {
-        let same = |left: &Option<Arc<Entries>>, right: &Option<Arc<Entries>>| match (left, right) {
-            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-            (None, None) => true,
-            _ => false,
-        };
         self.sort == other.sort
-            && same(&self.sizes.indexed, &other.sizes.indexed)
-            && same(&self.sizes.manual, &other.sizes.manual)
+            && self.sizes.same_indexed_amounts(&other.sizes)
+            && same_map(&self.sizes.manual, &other.sizes.manual)
     }
 
     pub(super) fn compare(&self, a: &Row, b: &Row) -> Ordering {

@@ -232,9 +232,8 @@ impl Analysis {
         }
     }
 
-    pub fn file_request(&self) -> Option<(u64, Node, files::Request)> {
-        let tree = self.tree()?;
-        Some((tree.result.request_id, tree.scope?, tree.file_request()?))
+    pub fn file_request(&self) -> Option<files::Request> {
+        self.tree()?.file_request()
     }
 
     pub fn loading(&self) -> bool {
@@ -245,16 +244,26 @@ impl Analysis {
         self.reading = Some(task);
     }
 
-    pub fn accept_files(&mut self, request: u64, scope: Node, reply: files::Reply) -> bool {
+    pub fn accept_files(
+        &mut self,
+        expected: files::Scope,
+        reply: Result<Vec<files::File>, files::Failure>,
+    ) -> bool {
         let Some(tree) = self.tree.as_mut() else {
             return false;
         };
-        if tree.result.request_id != request || tree.scope != Some(scope) || self.reading.is_none()
+        let scope = Node(expected.target_index as usize, expected.folder_id as usize);
+        if tree.result.request_id != expected.request_id
+            || tree.scope != Some(scope)
+            || self.reading.is_none()
         {
             return false;
         }
         self.reading = None;
-        tree.accept_files(reply);
+        match reply {
+            Ok(entries) => tree.files = entries.into(),
+            Err(reason) => tree.failure = Some(reason),
+        }
         true
     }
 
@@ -286,6 +295,12 @@ impl Analysis {
         matches!(self.state, State::Interrupted(Interruption::Failed))
     }
 
+    // A tab knows its target before its first report or restored tree exists.
+    pub fn single_target(targets: &[ItemTarget]) -> Option<PathBuf> {
+        let [target] = targets else { return None };
+        platform::decode(target.path.as_ref()?).map(PathBuf::from)
+    }
+
     pub fn prepare(targets: &[ItemTarget]) -> Option<Vec<Report>> {
         if targets.is_empty() {
             return None;
@@ -314,7 +329,7 @@ impl Analysis {
             return None;
         }
         let mut tree = Breakdown::new(restored.result);
-        tree.accept_files(Ok(restored.files));
+        tree.files = restored.files.into();
         Some(tree)
     }
 
