@@ -845,7 +845,6 @@ impl Render for Explorer {
             .child(
                 horizontal()
                     .id("status-bar")
-                    .test_support()
                     .absolute()
                     .bottom_0()
                     .left(tab_edge)
@@ -883,9 +882,7 @@ impl Render for Explorer {
                                 })),
                         )
                     })
-                    .when(self.transferring(), |bar| {
-                        bar.child(self.transfer_status(p, cx))
-                    })
+                    .when(self.transferring(), |bar| self.transfer_status(bar, p, cx))
                     .when_some(self.feedback.notice(), |el, notice| match notice {
                         Notice::Message(message) => el.child(
                             status_text("notice-text", self.locale.text(message)).test_support(),
@@ -910,7 +907,8 @@ impl Render for Explorer {
                     .when(
                         self.page.is_none() && self.active().trash().is_some(),
                         |bar| bar.child(self.trash_controls(cx)),
-                    ),
+                    )
+                    .test_support(),
             )
             // Let the resize handle take precedence over title-bar dragging and the status bar.
             .child(self.divider(Divider::Tabs, tab_edge, p.design, cx))

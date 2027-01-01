@@ -5,7 +5,7 @@ features = [
   { ko = "설정 → Drift 정보에서 ‘기록 복사’를 누르면 이 창의 최근 파일 작업 진단 기록을 클립보드에 복사합니다. 파일명과 경로는 제외하며 창을 닫으면 앱에서 기록을 지웁니다.", en = "Choose Settings → About Drift → Copy log to copy recent file operation diagnostics for this window. Drift excludes file names and paths and clears its log when the window closes." },
 ]
 fixes = [
-  { ko = "창을 좁혀도 상태 표시줄의 ‘전송 취소’ 버튼과 안내 문구가 겹치지 않도록 했습니다.", en = "The Cancel transfer button no longer overlaps notices in a narrow window." },
+  { ko = "창을 좁혀도 상태 표시줄의 ‘전송 취소’ 버튼이 잘리거나 안내 문구와 겹치지 않도록 했습니다.", en = "The Cancel transfer button no longer gets cut off or overlaps notices in a narrow window." },
   { ko = "여러 파일을 복사하거나 이동할 때 준비 중에도 항목 사이에서 취소 요청을 확인합니다.", en = "When copying or moving multiple files, Drift now checks for cancellation between items during preparation." },
 ]
 improvements = [

@@ -1011,21 +1011,31 @@ fn transfer_progress_follows_the_operation_across_tabs_and_queued_copies(cx: &mu
     cx.simulate_window_resize(app.window.into(), size(px(540.), px(320.)));
     cx.update_window(app.window.into(), |_, w, cx| {
         w.press("ctrl-a", cx);
-        for zoom in [100, 125] {
-            app.view.update(cx, |view, cx| {
-                view.settings.values.ui_scale = Some(zoom);
-                view.panes.tabs = px(320.);
-                view.notify(
-                    crate::feedback::Notice::Message(text::TRANSFER_PATH_BUSY),
-                    cx,
+        for locale in crate::localization::Locale::all() {
+            app.view
+                .update(cx, |view, cx| view.change_language(locale.tag(), w, cx));
+            for zoom in [100, 125] {
+                app.view.update(cx, |view, cx| {
+                    view.settings.values.ui_scale = Some(zoom);
+                    view.panes.tabs = px(320.);
+                    view.notify(
+                        crate::feedback::Notice::Message(text::TRANSFER_PATH_BUSY),
+                        cx,
+                    );
+                    cx.notify();
+                });
+                w.render_frame(cx);
+                let cancel = w.find(("cancel-transfer", 0_u64));
+                assert_eq!(cancel.label(), Some(locale.text(text::TRANSFER_CANCEL)));
+                let button = cancel.bounds();
+                let bar = w.find("status-bar").bounds();
+                assert!(
+                    button.right() <= bar.right(),
+                    "{} {zoom}%: {button:?} in {bar:?}",
+                    locale.tag()
                 );
-                cx.notify();
-            });
-            w.render_frame(cx);
-            let button = w.find(("cancel-transfer", 0_u64)).bounds();
-            let bar = w.find("status-bar").bounds();
-            assert!(button.right() <= bar.right());
-            assert!(button.right() <= w.find("notice-text").bounds().left());
+                assert!(button.right() <= w.find("notice-text").bounds().left());
+            }
         }
         w.click(("cancel-transfer", 0_u64), cx);
         assert!(cancel_first.requested());

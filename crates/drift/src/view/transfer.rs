@@ -169,17 +169,15 @@ fn offer(paths: Paths, _cx: &mut App) -> Option<ExternalDragPayload> {
 impl Explorer {
     pub(super) fn transfer_status(
         &self,
+        bar: Stateful<Div>,
         p: Palette,
         cx: &Context<Self>,
-    ) -> impl IntoElement + use<> {
+    ) -> Stateful<Div> {
         let (percent, cancel) = self.transfer_status_data();
         let stopping = cancel.as_ref().is_some_and(|(_, c)| c.requested());
-        // Keep the intrinsic minimum of the controls. Only the label and
-        // progress bar can give up space to a neighbouring notice.
-        div()
-            .flex()
-            .flex_row()
-            .items_center()
+        // Only the label and meter shrink. Let the outer bar reserve space
+        // for the percentage and cancel button alongside other status items.
+        let progress = horizontal()
             .id("transfer-status")
             .test_support()
             .gap(GROUP_GAP)
@@ -200,7 +198,10 @@ impl Explorer {
                         .w(px(72.) * p.zoom)
                         .min_w_0(),
                 )
-                .child(
+            });
+        bar.child(progress)
+            .when_some(percent, |row, percent| {
+                row.child(
                     status_text("transfer-percent", platform::region::percent(percent))
                         .w(px(38.) * p.zoom)
                         .flex_shrink_0()
